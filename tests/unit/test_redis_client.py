@@ -146,6 +146,39 @@ class TestRedisFromUrlSocketTimeout(unittest.TestCase):
         )
 
 
+class TestRedisFromUrlMaintNotifications(unittest.TestCase):
+    '''redis-py 8 sends CLIENT MAINT_NOTIFICATIONS on every RESP3
+    connect. Dragonfly answers it with a syntax error (counted in its
+    error stats), and only Redis Enterprise/Cloud uses the
+    notifications, so the shared client does not send the command.'''
+
+    def test_connections_skip_maint_notifications_handshake(
+        self,
+    ) -> None:
+        client = redis_from_url(
+            'redis://localhost:6379/0', component='test',
+        )
+        pool = client.connection_pool
+        self.assertIsNone(pool._maint_notifications_pool_handler)
+        conn = pool.make_connection()
+        config = conn.maint_notifications_config
+        self.assertTrue(config is None or not config.enabled)
+
+    def test_caller_config_wins(self) -> None:
+        from redis.maint_notifications import MaintNotificationsConfig
+
+        config: MaintNotificationsConfig = MaintNotificationsConfig(
+            enabled='auto',
+        )
+        client = redis_from_url(
+            'redis://localhost:6379/0?protocol=3', component='test',
+            maint_notifications_config=config,
+        )
+        self.assertIsNotNone(
+            client.connection_pool._maint_notifications_pool_handler,
+        )
+
+
 class TestRedisBusyRetry(unittest.IsolatedAsyncioTestCase):
 
     async def test_command_recovers_after_dataset_loading(self) -> None:

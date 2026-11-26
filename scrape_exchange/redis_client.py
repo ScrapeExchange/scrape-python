@@ -439,6 +439,15 @@ def redis_from_url(
     # map, takes longer than that, so keep 7.x behaviour unless the
     # caller or the DSN (?socket_timeout=) sets a timeout.
     kwargs.setdefault('socket_timeout', None)
+    # redis-py 8 sends CLIENT MAINT_NOTIFICATIONS on every RESP3
+    # connect. Only Redis Enterprise/Cloud uses it; Dragonfly answers
+    # with a syntax error that shows up in its error stats.
+    if 'maint_notifications_config' not in kwargs:
+        from redis.maint_notifications import MaintNotificationsConfig
+
+        kwargs['maint_notifications_config'] = MaintNotificationsConfig(
+            enabled=False,
+        )
     pool_cls: Any = (
         _retrying_pool_class(aioredis) if connect_retry
         else aioredis.BlockingConnectionPool
