@@ -22,6 +22,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from scrape_exchange.scraper_metrics import (
+    METRIC_VIDEO_UPCOMING_CLAIM_LAG,
+    METRIC_VIDEO_UPCOMING_DEFERRED,
+    METRIC_VIDEO_UPCOMING_RELEASED,
+)
 from scrape_exchange.video_scrape_queue import VideoState
 
 from .youtube_video_innertube import (
@@ -32,8 +37,6 @@ from .youtube_video_innertube import (
 
 if TYPE_CHECKING:
     import redis.asyncio as aioredis
-
-    from prometheus_client import Counter, Gauge
 
     from scrape_exchange.video_scrape_queue import VideoScrapeQueue
     from tools.yt_video_scrape import VideoSettings
@@ -454,27 +457,6 @@ class ReleaseStats:
     errors: int = 0
 
 
-def _release_metrics() -> 'tuple[Gauge, Counter, Gauge]':
-    '''
-    The release loop's metrics, imported late.
-
-    They live next to the other video-scraper metrics in
-    :mod:`tools.yt_video_scrape`; importing that module at load time
-    would be circular, because it imports this one.
-    '''
-
-    from tools.yt_video_scrape import (
-        VIDEO_UPCOMING_CLAIM_LAG_SECONDS,
-        VIDEO_UPCOMING_DEFERRED,
-        VIDEO_UPCOMING_RELEASED,
-    )
-
-    deferred: Gauge = VIDEO_UPCOMING_DEFERRED
-    released: Counter = VIDEO_UPCOMING_RELEASED
-    lag: Gauge = VIDEO_UPCOMING_CLAIM_LAG_SECONDS
-    return deferred, released, lag
-
-
 def _decode_member(member: Any) -> str:
     '''A claimed member as text, whether or not replies are decoded.'''
 
@@ -513,11 +495,9 @@ async def _publish_release_metrics(
     '''
 
     try:
-        deferred: Gauge
-        released: Counter
-        lag_gauge: Gauge
-        deferred, released, lag_gauge = _release_metrics()
-        deferred.set(int(await redis.zcard(UPCOMING_KEY)))
+        METRIC_VIDEO_UPCOMING_DEFERRED.set(
+            int(await redis.zcard(UPCOMING_KEY)),
+        )
         counters: tuple[tuple[str, int], ...] = (
             ('released', stats.released),
             ('already_queued', stats.already_queued),
@@ -527,7 +507,9 @@ async def _publish_release_metrics(
         )
         for result, count in counters:
             if count:
-                released.labels(result=result).inc(count)
+                METRIC_VIDEO_UPCOMING_RELEASED.labels(
+                    result=result,
+                ).inc(count)
         lag: float = 0.0
         oldest: list[Any] = await redis.zrange(
             UPCOMING_KEY, 0, 0, withscores=True,
@@ -535,7 +517,7 @@ async def _publish_release_metrics(
         if oldest:
             score: float = float(oldest[0][1])
             lag = max(0.0, now - score)
-        lag_gauge.set(lag)
+        METRIC_VIDEO_UPCOMING_CLAIM_LAG.set(lag)
     except Exception:
         logging.warning(
             'Failed to publish the upcoming release metrics',

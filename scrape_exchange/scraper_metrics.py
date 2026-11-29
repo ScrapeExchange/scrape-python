@@ -136,6 +136,29 @@ METRIC_BACKLOG_PRIORITY_UNSUPPORTED: Counter = Counter(
 )
 
 # ---------------------------------------------------------------------------
+# video_upcoming_deferred / video_upcoming_released_total /
+# video_upcoming_claim_lag_seconds
+#   The delayed set of upcoming premieres and live streams in Dragonfly:
+#   how many wait, what each release pass did with the due ones, and how
+#   far past its due time the oldest one is. They live here, not in the
+#   video scraper tool, because the release loop in
+#   scrape_exchange/youtube/upcoming.py updates them.
+# ---------------------------------------------------------------------------
+METRIC_VIDEO_UPCOMING_DEFERRED: Gauge = Gauge(
+    'video_upcoming_deferred',
+    'Upcoming videos waiting in the delayed set.',
+)
+METRIC_VIDEO_UPCOMING_RELEASED: Counter = Counter(
+    'video_upcoming_released_total',
+    'Outcomes of the upcoming release loop, by result.',
+    ['result'],
+)
+METRIC_VIDEO_UPCOMING_CLAIM_LAG: Gauge = Gauge(
+    'video_upcoming_claim_lag_seconds',
+    'Seconds the oldest due upcoming video is past its due time.',
+)
+
+# ---------------------------------------------------------------------------
 # bulk_upload_duplicates_total
 #   Records the bulk API reported as duplicates: scrape.exchange already
 #   had them. It is the signal that the uploader sent a video the

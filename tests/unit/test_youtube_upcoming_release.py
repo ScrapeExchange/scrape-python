@@ -323,5 +323,62 @@ class TestReleaseLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
 
 
+class TestReleaseMetrics(unittest.IsolatedAsyncioTestCase):
+    '''The release metrics live in the library, so the scraper running
+    as ``__main__`` never has to be imported a second time.'''
+
+    async def test_release_publishes_metrics(self) -> None:
+        from scrape_exchange.scraper_metrics import (
+            METRIC_VIDEO_UPCOMING_CLAIM_LAG,
+            METRIC_VIDEO_UPCOMING_DEFERRED,
+            METRIC_VIDEO_UPCOMING_RELEASED,
+        )
+        redis: fakeredis.aioredis.FakeRedis = _fake_redis()
+        await redis.zadd(UPCOMING_KEY, {
+            'due': _NOW - 1, 'later1': _NOW + 100,
+            'later2': _NOW + 200,
+        })
+        queue: _ScriptedQueue = _ScriptedQueue({'due': 'queued'})
+        before: float = METRIC_VIDEO_UPCOMING_RELEASED.labels(
+            result='already_queued',
+        )._value.get()
+
+        await release_due(redis, queue, _POLICY, _NOW)
+
+        self.assertEqual(
+            METRIC_VIDEO_UPCOMING_DEFERRED._value.get(), 2,
+        )
+        self.assertEqual(
+            METRIC_VIDEO_UPCOMING_RELEASED.labels(
+                result='already_queued',
+            )._value.get(),
+            before + 1,
+        )
+        self.assertEqual(
+            METRIC_VIDEO_UPCOMING_CLAIM_LAG._value.get(), 0.0,
+        )
+
+    def test_upcoming_does_not_import_the_scraper_tool(self) -> None:
+        '''Importing ``tools.yt_video_scrape`` from the library would
+        load a second copy of the running script and register its
+        Prometheus metrics twice.'''
+        import subprocess
+        import sys
+        code: str = (
+            'import asyncio, sys\n'
+            'import fakeredis.aioredis\n'
+            'from scrape_exchange.youtube import upcoming as u\n'
+            'r = fakeredis.aioredis.FakeRedis(decode_responses=True)\n'
+            'asyncio.run(u._publish_release_metrics(\n'
+            '    r, u.ReleaseStats(released=1), 0.0))\n'
+            "assert 'tools.yt_video_scrape' not in sys.modules\n"
+        )
+        result: subprocess.CompletedProcess[str] = subprocess.run(
+            [sys.executable, '-c', code],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
