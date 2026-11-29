@@ -604,6 +604,58 @@ lease expires and is scraped again.
 `queue_connection_errors_total` counts both, labelled
 `operation="pop"` and `operation="update"`.
 
+### Priority lane: RSS-found videos first
+
+When the RSS scraper finds a new video it does not put it at the back
+of the video queue. With `RSS_PRIORITY_ENQUEUE` (default `true`) the
+video goes to the queue's priority lane, which workers drain before
+the ordinary backlog. A fresh upload is therefore scraped within
+minutes instead of waiting behind weeks of older IDs. Set
+`RSS_PRIORITY_ENQUEUE=false` to queue new videos at the back like any
+other work. Expired leases and due upcoming videos are also returned
+to the priority lane.
+
+Its depth is `backlog_lane_length{queue="youtube:video",lane="priority"}`.
+An alert fires when that stays above one million for an hour: the
+priority producers are outrunning the scrapers, and ordinary backlog
+is being starved.
+
+### Upcoming premieres and live streams
+
+A scheduled premiere or a live stream that has not started yet is not
+a failure. The video scraper records it in Dragonfly and scrapes it
+again later:
+
+- `youtube:video:upcoming` — sorted set of delayed video IDs; the score
+  is the due time in epoch seconds.
+- `youtube:video:upcoming:count` — hash of video ID to the number of
+  times that video has been deferred.
+
+Every `VIDEO_UPCOMING_RELEASE_INTERVAL_SECONDS` (default `60`) each
+video scraper claims the due entries and returns them to the priority
+lane. A claim lasts 600 seconds, so a scraper that crashes or is
+redeployed between claiming and requeueing does not lose the video:
+another scraper claims it again after that window. A video deferred
+more than `VIDEO_UPCOMING_MAX_DEFERRALS` times is marked unavailable
+rather than deferred forever.
+
+The settings, all optional:
+
+- `VIDEO_UPCOMING_RESCRAPE_DELAY_SECONDS` (default `86400`, one day) —
+  how long after the scheduled start to scrape the video again. The
+  delay lets the broadcast finish and the recording settle.
+- `VIDEO_UPCOMING_UNKNOWN_RETRY_SECONDS` (default `604800`, seven
+  days) — how long to wait before retrying an upcoming video whose
+  start time YouTube did not provide.
+- `VIDEO_UPCOMING_MAX_DEFERRALS` (default `5`) — how many times one
+  video may be deferred before it is given up as unavailable.
+- `VIDEO_UPCOMING_RELEASE_INTERVAL_SECONDS` (default `60`) — how often
+  each scraper checks the delayed set for due videos.
+
+The deferred set's size is `video_upcoming_deferred`; releases are
+counted in `video_upcoming_released_total{result}` and the age of the
+oldest overdue claim in `video_upcoming_claim_lag_seconds`.
+
 ### Two backends, two cost profiles
 
 - **InnerTube only (default).** Async I/O all the way

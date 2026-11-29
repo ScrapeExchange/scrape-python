@@ -539,3 +539,62 @@ groups:
             Commands return errors (disk full, I/O error or a poisoned
             change log). Check free space on the data directory and the
             server logs; restart once the cause is fixed.
+
+      - alert: BacklogPriorityLaneLarge
+        expr: backlog_lane_length{lane="priority"} > 1e6
+        for: 1h
+        labels:
+          severity: warning
+          scraper: video
+        annotations:
+          summary: >-
+            Priority lane on {{ $labels.queue }} holds over one million
+            videos
+          description: >-
+            Newly found RSS videos and released upcoming videos go to
+            the front of the queue, and consumers drain that lane
+            first. A priority lane this large means producers are
+            outrunning scrapers or the release loop is dumping work
+            faster than it can be scraped; ordinary backlog is being
+            starved. Check the RSS enqueue rate, the video scrape
+            rate, and `video_upcoming_released_total` by result.
+
+      - alert: BacklogLoadingTooLong
+        expr: backlog_loading == 1
+        for: 15m
+        labels:
+          severity: warning
+          scraper: video
+        annotations:
+          summary: >-
+            backlog-server is still opening {{ $labels.queue }} after
+            15 minutes
+          description: >-
+            While a queue opens, the server answers every command with
+            `-LOADING` and omits that queue's other metrics, so
+            producers and scrapers cannot make progress. A WAL replay
+            this slow usually means a large queue directory on slow
+            storage or a damaged change log. Check the server logs for
+            the `queue opened` line, the data directory's disk, and
+            free space. Do not restart the server again while it is
+            replaying.
+
+      - alert: VideoUpcomingReleaseStuck
+        expr: video_upcoming_claim_lag_seconds > 3600
+        for: 30m
+        labels:
+          severity: warning
+          scraper: video
+        annotations:
+          summary: >-
+            Upcoming video release is stuck one hour behind schedule
+          description: >-
+            A due upcoming video was claimed (a 10-minute lease) but
+            not returned to the priority lane, so the oldest due video
+            has been waiting an hour past its due time. The release
+            loop is crashing or cannot reach the queue or Dragonfly.
+            Check the video scraper logs for upstream release errors,
+            the Dragonfly keys `youtube:video:upcoming` and
+            `youtube:video:upcoming:count`, and the
+            `video_upcoming_released_total` results `error` and
+            `unknown`.
