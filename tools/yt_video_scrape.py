@@ -95,6 +95,7 @@ from scrape_exchange.youtube.youtube_video import (
 from scrape_exchange.youtube.youtube_video_innertube import (
     YouTubeBotDetectionError,
     YouTubeVideoUnavailableError,
+    YouTubeVideoUpcomingError,
 )
 from scrape_exchange.backlog_server_queue import (
     BacklogServerVideoScrapeQueue,
@@ -170,7 +171,6 @@ _ERROR_PATTERNS: list[tuple[str, list[str]]] = [
         'sign in to confirm your age',
         "available to this channel's members on level",
         'members-only content',
-        'this live event will begin in',
         'this live event has ended',
         'live stream recording is not available',
         'music premium',
@@ -183,9 +183,10 @@ _ERROR_PATTERNS: list[tuple[str, list[str]]] = [
         'uploader',
         'offline.',
     ]),
-    ('premiere', [
-        'premieres',
-        'premiere',
+    ('upcoming', [
+        'premieres in',
+        'premiere will begin',
+        'this live event will begin in',
     ]),
     ('transient', [
         'offline',
@@ -275,6 +276,8 @@ def _classify_scrape_error(exc: BaseException) -> str:
 
     if isinstance(exc, YouTubeBotDetectionError):
         return 'bot_detection'
+    if isinstance(exc, YouTubeVideoUpcomingError):
+        return 'upcoming'
     if isinstance(exc, YouTubeVideoUnavailableError):
         return 'unavailable'
     if _is_bind_failure(exc):
@@ -295,7 +298,10 @@ _TRANSIENT_REASONS: frozenset[str] = frozenset({
     'rate_limit', 'transient', 'bind_failed', 'bot_detection',
 })
 _UNAVAILABLE_REASONS: frozenset[str] = frozenset({
-    'unavailable', 'premiere',
+    # Until the upcoming defer path exists (a later change), an
+    # upcoming video still ends in VideoState.UNAVAILABLE, labelled
+    # 'upcoming' so the reason survives for the release loop.
+    'unavailable', 'upcoming',
 })
 
 
@@ -819,7 +825,7 @@ async def _scrape_one_queued(
       bot_detection) retry up to
       ``video_transient_max_attempts`` with ``bump_attempts``
       between each; exhaustion marks FAILED.
-    - Unavailable reasons (unavailable / premiere) mark
+    - Unavailable reasons (unavailable / upcoming) mark
       UNAVAILABLE immediately.
     - Anything else marks FAILED immediately.
 

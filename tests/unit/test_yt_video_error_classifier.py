@@ -171,7 +171,7 @@ class TestUnavailableClassification(unittest.TestCase):
     def test_live_event_will_begin(self) -> None:
         self.assertEqual(
             classify('ERROR: This live event will begin in 2 hours'),
-            'unavailable',
+            'upcoming',
         )
 
     def test_live_event_has_ended(self) -> None:
@@ -240,19 +240,19 @@ class TestUnavailableClassification(unittest.TestCase):
         )
 
 
-class TestPremiereClassification(unittest.TestCase):
+class TestUpcomingClassification(unittest.TestCase):
 
     def test_premieres_uppercase(self) -> None:
         '''Regression: was dead before the fix.'''
         self.assertEqual(
             classify('ERROR: Premieres in 30 minutes'),
-            'premiere',
+            'upcoming',
         )
 
     def test_premiere_singular(self) -> None:
         self.assertEqual(
-            classify('ERROR: This is a Premiere'),
-            'premiere',
+            classify('ERROR: Premiere will begin in 20 minutes'),
+            'upcoming',
         )
 
 
@@ -401,7 +401,7 @@ class TestDeadPatternGuard(unittest.TestCase):
         Prometheus label values stay in sync with the code.'''
         expected: set[str] = {
             'rate_limit', 'bot_detection', 'missing_data',
-            'unavailable', 'premiere', 'transient',
+            'unavailable', 'upcoming', 'transient',
         }
         actual: set[str] = {
             reason for reason, _ in yt_video_scrape._ERROR_PATTERNS
