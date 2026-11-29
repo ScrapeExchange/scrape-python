@@ -218,7 +218,7 @@ impl From<&ServeConfig> for OwnerTimers {
 
 fn op_name(r: &Request) -> &'static str {
     match r {
-        Request::Add(_) => "ADD",
+        Request::Add { .. } => "ADD",
         Request::Force(_) => "FORCE",
         Request::Pop { .. } => "POP",
         Request::Touch { .. } => "TOUCH",
@@ -240,10 +240,10 @@ fn handle(
 ) -> Result<Reply, QueueError> {
     let ts: u32 = unix_now();
     Ok(match req {
-        Request::Add(ids) => {
+        Request::Add { ids, lane } => {
             let mut out: Vec<bool> = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(q.add(id, ts)?);
+                out.push(q.add_to(id, ts, lane)?);
             }
             Reply::Added(out)
         }

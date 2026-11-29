@@ -373,10 +373,23 @@ impl Queue {
 
     /// Queue a new ID; false if it is already known in any state.
     pub fn add(&mut self, id: u64, ts: u32) -> Result<bool, QueueError> {
+        self.add_to(id, ts, LaneId::Main)
+    }
+
+    /// Queue an unknown *id* at the back of *lane*. Known IDs, in any
+    /// state, are left where they are.
+    ///
+    /// :returns: true when *id* was new.
+    pub fn add_to(
+        &mut self,
+        id: u64,
+        ts: u32,
+        lane: LaneId,
+    ) -> Result<bool, QueueError> {
         if self.known.get(id).is_some() {
             return Ok(false);
         }
-        self.put_append(id, queued(false), ts, LaneId::Main)?;
+        self.put_append(id, queued(false), ts, lane)?;
         Ok(true)
     }
 
@@ -730,6 +743,46 @@ mod tests {
             query.iter().map(|id| q.state(*id)).collect();
         assert_eq!(q.states(&query), want);
         assert_eq!(want[2], None);
+    }
+
+    #[test]
+    fn add_to_priority_appends_to_priority_lane() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.add(1, 0).unwrap();
+        assert!(q.add_to(2, 0, LaneId::Priority).unwrap());
+        let i: QueueInfo = q.info();
+        assert_eq!((i.lane_main, i.lane_priority), (1, 1));
+        let got: Vec<PopItem> = q.pop(10, L, Instant::now()).unwrap();
+        assert_eq!(ids(&got), vec![(2, false), (1, false)]);
+    }
+
+    #[test]
+    fn add_to_priority_ignores_known_id() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.add(1, 0).unwrap();
+        q.add(2, 0).unwrap();
+        q.complete(2, 0).unwrap();
+        assert!(!q.add_to(1, 0, LaneId::Priority).unwrap());
+        assert!(!q.add_to(2, 0, LaneId::Priority).unwrap());
+        let i: QueueInfo = q.info();
+        assert_eq!((i.lane_main, i.lane_priority), (2, 0));
+        assert_eq!(q.state(2), Some(State::Scraped));
+    }
+
+    #[test]
+    fn add_to_priority_survives_reopen() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        {
+            let mut q: Queue = q(&d);
+            q.add_to(7, 0, LaneId::Priority).unwrap();
+            q.sync().unwrap();
+        }
+        let mut q: Queue = q(&d);
+        assert_eq!(q.info().lane_priority, 1);
+        let got: Vec<PopItem> = q.pop(10, L, Instant::now()).unwrap();
+        assert_eq!(ids(&got), vec![(7, false)]);
     }
 
     #[test]

@@ -17,7 +17,10 @@ use crate::resp::Value;
 /// One operation for a queue's owner task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    Add(Vec<u64>),
+    Add {
+        ids: Vec<u64>,
+        lane: LaneId,
+    },
     Force(u64),
     Pop {
         n: usize,
@@ -265,16 +268,22 @@ async fn backlog(op: &str, args: &[Vec<u8>], c: &Ctx) -> Value {
     };
     let req: Request = match op {
         "ADD" => {
-            if rest.is_empty() {
+            let (lane, id_args): (LaneId, &[Vec<u8>]) = match rest {
+                [kw, tail @ ..] if upper(kw) == "PRIORITY" => {
+                    (LaneId::Priority, tail)
+                }
+                _ => (LaneId::Main, rest),
+            };
+            if id_args.is_empty() {
                 return wrong_args();
             }
             let enc: Vec<Option<u64>> =
-                rest.iter().map(|b| one_id(b)).collect();
+                id_args.iter().map(|b| one_id(b)).collect();
             let ids: Vec<u64> = enc.iter().flatten().copied().collect();
             let added: Vec<bool> = if ids.is_empty() {
                 Vec::new()
             } else {
-                match q.ops.call(Request::Add(ids)).await {
+                match q.ops.call(Request::Add { ids, lane }).await {
                     Reply::Added(v) => v,
                     other => return reply_value(other, q.codec),
                 }
@@ -481,7 +490,7 @@ mod tests {
         fn call(&self, req: Request) -> BoxReply<'_> {
             self.seen.lock().unwrap().push(req.clone());
             let r: Reply = match req {
-                Request::Add(ids) => {
+                Request::Add { ids, .. } => {
                     Reply::Added(ids.iter().map(|i| i % 2 == 0).collect())
                 }
                 Request::Pop { .. } => Reply::Popped(vec![
@@ -609,6 +618,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_priority_keyword_parses_lane() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.ADD",
+                "youtube:video",
+                "priority",
+                "AAAAAAAAAAE",
+                "AAAAAAAAAAI",
+            ],
+        )
+        .await;
+        let Value::Array(Some(items)) = v else {
+            panic!("not an array: {v:?}");
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            fake.seen.lock().unwrap()[0],
+            Request::Add {
+                ids: vec![1, 2],
+                lane: LaneId::Priority,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn add_without_keyword_uses_main() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        run(
+            &c,
+            &mut conn,
+            &["BACKLOG.ADD", "youtube:video", "AAAAAAAAAAE"],
+        )
+        .await;
+        assert_eq!(
+            fake.seen.lock().unwrap()[0],
+            Request::Add {
+                ids: vec![1],
+                lane: LaneId::Main,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn add_priority_without_ids_is_wrong_args() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value =
+            run(&c, &mut conn, &["BACKLOG.ADD", "youtube:video", "PRIORITY"])
+                .await;
+        assert!(matches!(v, Value::Error(_)), "{v:?}");
+        assert!(fake.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn add_reports_invalid_per_id() {
         let (c, fake) = ctx(None);
         let mut conn: ConnState = ConnState::default();
@@ -633,7 +701,13 @@ mod tests {
                 Value::Int(0),
             ]))
         );
-        assert_eq!(fake.seen.lock().unwrap()[0], Request::Add(vec![0, 1]));
+        assert_eq!(
+            fake.seen.lock().unwrap()[0],
+            Request::Add {
+                ids: vec![0, 1],
+                lane: LaneId::Main,
+            }
+        );
         let e: &QueueEntry = &c.queues["youtube:video"];
         assert_eq!(e.invalid_ids.load(Ordering::Relaxed), 1);
     }
