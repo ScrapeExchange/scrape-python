@@ -150,6 +150,35 @@ pub fn lock_dir(dir: &Path) -> io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// WAL records per replay chunk whose base pages are prefetched
+/// together.
+pub(crate) const REPLAY_PREFETCH_CHUNK: usize = 65_536;
+
+/// How often replay logs its progress.
+const REPLAY_PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
+/// Ask the kernel for the base pages the records in *chunk* will look
+/// up. Only distinct IDs that are not in the active delta can reach
+/// the base. The lookup results are thrown away: this is purely a
+/// read-ahead hint, so it cannot change what replay produces.
+fn prefetch_chunk_pages(known: &KnownSet, chunk: &[(u64, Record)]) {
+    let mut seen: std::collections::HashSet<u64> =
+        std::collections::HashSet::new();
+    let mut ids: Vec<u64> = Vec::new();
+    for (_, r) in chunk {
+        let id: u64 = match *r {
+            Record::Put { id, .. } | Record::PutAppend { id, .. } => id,
+            Record::Append { .. } => continue,
+        };
+        if !known.in_active(id) && seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    if !ids.is_empty() {
+        let _ = known.base().get_many(&ids);
+    }
+}
+
 pub struct Queue {
     _lock: std::fs::File,
     dir: PathBuf,
@@ -188,6 +217,18 @@ impl Queue {
     /// checkpointed generation, cut lanes back to the checkpoint and
     /// replay the change log.
     pub fn open(dir: &Path, params: QueueParams) -> Result<Queue, QueueError> {
+        Queue::open_with(dir, params, Some(REPLAY_PREFETCH_CHUNK))
+    }
+
+    /// [`Queue::open`] with the WAL replay chunk size chosen by the
+    /// caller. `None` applies records one by one with no prefetch, the
+    /// way replay worked before prefetching; tests use it as the
+    /// reference.
+    pub(crate) fn open_with(
+        dir: &Path,
+        params: QueueParams,
+        prefetch_chunk: Option<usize>,
+    ) -> Result<Queue, QueueError> {
         std::fs::create_dir_all(dir)?;
         let lock: std::fs::File = lock_dir(dir)?;
         if dir.join(IMPORTING).exists() {
@@ -254,24 +295,69 @@ impl Queue {
         };
         let records: Vec<(u64, Record)> = replay(&wal_dir, c.replay_from_lsn)?;
         q.replayed = records.len();
-        for (lsn, r) in records {
-            let in_lane: bool = lsn < c.lanes_as_of_lsn;
-            match r {
-                Record::Put { id, meta, ts } => q.known.put(id, meta, ts),
-                Record::Append { lane, id } => {
-                    if !in_lane {
-                        q.lane_mut(lane).append(id)?;
-                    }
+        q.apply_records(&records, c.lanes_as_of_lsn, prefetch_chunk)?;
+        Ok(q)
+    }
+
+    /// Apply replayed WAL records in order. With *prefetch_chunk*, the
+    /// base pages that each chunk's records will look up are requested
+    /// from the kernel first, so the reads run in parallel instead of
+    /// one page fault at a time. The prefetch changes nothing else:
+    /// records are applied exactly as without it.
+    fn apply_records(
+        &mut self,
+        records: &[(u64, Record)],
+        lanes_as_of_lsn: u64,
+        prefetch_chunk: Option<usize>,
+    ) -> Result<(), QueueError> {
+        let chunk: usize = prefetch_chunk.unwrap_or(records.len()).max(1);
+        let started: Instant = Instant::now();
+        let mut last_log: Instant = started;
+        let mut applied: usize = 0;
+        for part in records.chunks(chunk) {
+            if prefetch_chunk.is_some() {
+                prefetch_chunk_pages(&self.known, part);
+            }
+            for (lsn, r) in part {
+                self.apply_record(*lsn, r, lanes_as_of_lsn)?;
+            }
+            applied += part.len();
+            if last_log.elapsed() >= REPLAY_PROGRESS_EVERY {
+                last_log = Instant::now();
+                tracing::info!(
+                    queue_dir = %self.dir.display(),
+                    applied,
+                    total = records.len(),
+                    elapsed_secs = started.elapsed().as_secs_f64(),
+                    "replay progress"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_record(
+        &mut self,
+        lsn: u64,
+        r: &Record,
+        lanes_as_of_lsn: u64,
+    ) -> Result<(), QueueError> {
+        let in_lane: bool = lsn < lanes_as_of_lsn;
+        match *r {
+            Record::Put { id, meta, ts } => self.known.put(id, meta, ts),
+            Record::Append { lane, id } => {
+                if !in_lane {
+                    self.lane_mut(lane).append(id)?;
                 }
-                Record::PutAppend { id, meta, ts, lane } => {
-                    q.known.put(id, meta, ts);
-                    if !in_lane {
-                        q.lane_mut(lane).append(id)?;
-                    }
+            }
+            Record::PutAppend { id, meta, ts, lane } => {
+                self.known.put(id, meta, ts);
+                if !in_lane {
+                    self.lane_mut(lane).append(id)?;
                 }
             }
         }
-        Ok(q)
+        Ok(())
     }
 
     /// Records replayed by the last [`Queue::open`].
@@ -743,6 +829,89 @@ mod tests {
             query.iter().map(|id| q.state(*id)).collect();
         assert_eq!(q.states(&query), want);
         assert_eq!(want[2], None);
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e: std::fs::DirEntry = e.unwrap();
+            let dst: PathBuf = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &dst);
+            } else {
+                std::fs::copy(e.path(), &dst).unwrap();
+            }
+        }
+    }
+
+    /// A data directory with a base generation of 3000 IDs and a WAL
+    /// of more than 3000 records since it, including runs of several
+    /// records for the same ID.
+    fn replay_fixture(dir: &Path) {
+        let mut q: Queue = Queue::open(dir, params()).unwrap();
+        for id in 0..3000u64 {
+            q.add(id * 7, 0).unwrap();
+        }
+        let job: crate::compaction::CompactionJob =
+            q.start_compaction().unwrap();
+        let info: crate::base::BaseInfo = crate::compaction::run(&job).unwrap();
+        if let Some(c) = q.finish_compaction(info).unwrap() {
+            c.run().unwrap();
+        }
+        for id in 3000..6000u64 {
+            let lane: LaneId = if id % 3 == 0 {
+                LaneId::Priority
+            } else {
+                LaneId::Main
+            };
+            q.add_to(id * 7, 1, lane).unwrap();
+        }
+        // Runs of records for one ID, for base IDs and new IDs alike.
+        for id in [14u64, 700, 21_007, 35_000] {
+            q.mark(id, State::Failed, Reason::Transient, 2).unwrap();
+            q.requeue(id, LaneId::Priority, 3).unwrap();
+            q.mark(id, State::Unavailable, Reason::Upcoming, 4).unwrap();
+            q.requeue(id, LaneId::Main, 5).unwrap();
+            q.complete(id, 6).unwrap();
+        }
+        for id in 100..400u64 {
+            q.complete(id * 7, 7).unwrap();
+        }
+        q.sync().unwrap();
+    }
+
+    fn snapshot(q: &mut Queue) -> (QueueInfo, Vec<(u64, u32)>, Vec<u64>) {
+        let mut ts: Vec<(u64, u32)> = q
+            .known
+            .terminal_ts()
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        ts.sort_unstable();
+        let info: QueueInfo = q.info();
+        let popped: Vec<u64> = q
+            .pop(100, L, Instant::now())
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        (info, ts, popped)
+    }
+
+    #[test]
+    fn replay_with_prefetch_matches_plain_replay() {
+        let a: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let b: tempfile::TempDir = tempfile::tempdir().unwrap();
+        replay_fixture(a.path());
+        copy_dir(a.path(), b.path());
+        let mut plain: Queue =
+            Queue::open_with(a.path(), params(), None).unwrap();
+        let mut chunked: Queue =
+            Queue::open_with(b.path(), params(), Some(1000)).unwrap();
+        assert!(plain.replayed() > 3000, "{}", plain.replayed());
+        assert_eq!(plain.replayed(), chunked.replayed());
+        assert!(plain.info().base_entries >= 3000);
+        assert_eq!(snapshot(&mut plain), snapshot(&mut chunked));
     }
 
     #[test]

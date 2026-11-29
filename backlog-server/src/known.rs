@@ -39,6 +39,12 @@ impl KnownSet {
         self.base.get(id)
     }
 
+    /// True when *id* has a record in the active delta, so a lookup
+    /// never reaches the frozen delta or the base.
+    pub fn in_active(&self, id: u64) -> bool {
+        self.active.contains_key(&id)
+    }
+
     /// [`KnownSet::get`] for many IDs: the in-memory layers answer
     /// first, and the IDs only the base can answer go to
     /// [`Base::get_many`] as one batch.
