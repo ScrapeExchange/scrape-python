@@ -177,11 +177,16 @@ sum by (reason) (increase(scrape_failures_total{scraper="video_scraper"}[1h]))
 ```
 
 Recognised `reason` values include `rate_limit`, `transient`,
-`unavailable`, `premiere`, `other`. `rate_limit` climbing while
+`unavailable`, `upcoming`, `other`. `rate_limit` climbing while
 throughput is flat = per-IP ceiling hit; scaling `video_num_processes`
 **down** (not up) is usually the right move. See
 `_classify_yt_dlp_error` in `tools/yt_video_scrape.py` for the
 substring → reason table.
+
+- `video_upcoming_deferred`, `video_upcoming_released_total{result}` and
+  `video_upcoming_claim_lag_seconds` track deferred premieres and live
+  streams; `backlog_lane_length{lane="priority"}` shows how much
+  RSS-found work is waiting ahead of the backlog.
 
 ### 4. Bottleneck isolation (video)
 
