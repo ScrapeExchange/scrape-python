@@ -102,6 +102,7 @@ from scrape_exchange.youtube.upcoming import (
     UpcomingPolicy,
     clear_upcoming_count,
     defer_upcoming,
+    release_loop,
     scheduled_ts_from_text,
     upcoming_policy_from_settings,
 )
@@ -1295,6 +1296,13 @@ async def _queue_driven_loop(
             for i in range(concurrency)
         ],
     ]
+    if redis is not None:
+        tasks.append(
+            asyncio.create_task(
+                release_loop(redis, queue, upcoming_policy),
+                name='video-upcoming-release',
+            ),
+        )
     try:
         await asyncio.gather(*tasks)
     finally:
@@ -1369,6 +1377,19 @@ VIDEO_QUEUE_OUTCOMES: Counter = Counter(
     'video_queue_outcomes_total',
     'Outcomes per scrape attempt.',
     ['outcome'],
+)
+VIDEO_UPCOMING_DEFERRED: Gauge = Gauge(
+    'video_upcoming_deferred',
+    'Upcoming videos waiting in the delayed set.',
+)
+VIDEO_UPCOMING_RELEASED: Counter = Counter(
+    'video_upcoming_released_total',
+    'Outcomes of the upcoming release loop, by result.',
+    ['result'],
+)
+VIDEO_UPCOMING_CLAIM_LAG_SECONDS: Gauge = Gauge(
+    'video_upcoming_claim_lag_seconds',
+    'Seconds the oldest due upcoming video is past its due time.',
 )
 VIDEO_PRIVACY_OUTCOMES: Counter = Counter(
     'youtube_video_privacy_outcomes_total',

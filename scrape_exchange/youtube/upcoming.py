@@ -12,8 +12,11 @@ microformat, or the human-readable reason, so the scraper can
 rescrape the video once it has aired.
 '''
 
+import asyncio
 import logging
+import random
 import re
+import time
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -29,6 +32,8 @@ from .youtube_video_innertube import (
 
 if TYPE_CHECKING:
     import redis.asyncio as aioredis
+
+    from prometheus_client import Counter, Gauge
 
     from scrape_exchange.video_scrape_queue import VideoScrapeQueue
     from tools.yt_video_scrape import VideoSettings
@@ -419,3 +424,239 @@ async def clear_upcoming_count(
             exc_info=True,
             extra={'video_id': video_id},
         )
+
+
+# Claim one batch of due members in a single step. Members whose
+# score is at most ``now`` (ARGV[1]) move to ``claim_until``
+# (ARGV[2]) with ZADD XX, so a crash after the claim leaves them in
+# the set and they come up again when the claim window expires. The
+# claim is the only place due members are selected; there is no
+# separate ZRANGEBYSCORE in Python.
+CLAIM_LUA: str = '''
+local ids = redis.call(
+  'ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[3]
+)
+for i = 1, #ids do
+  redis.call('ZADD', KEYS[1], 'XX', ARGV[2], ids[i])
+end
+return ids
+'''
+
+
+@dataclass
+class ReleaseStats:
+    '''Counts from one pass of the release loop.'''
+
+    released: int = 0
+    already_queued: int = 0
+    done: int = 0
+    unknown: int = 0
+    errors: int = 0
+
+
+def _release_metrics() -> 'tuple[Gauge, Counter, Gauge]':
+    '''
+    The release loop's metrics, imported late.
+
+    They live next to the other video-scraper metrics in
+    :mod:`tools.yt_video_scrape`; importing that module at load time
+    would be circular, because it imports this one.
+    '''
+
+    from tools.yt_video_scrape import (
+        VIDEO_UPCOMING_CLAIM_LAG_SECONDS,
+        VIDEO_UPCOMING_DEFERRED,
+        VIDEO_UPCOMING_RELEASED,
+    )
+
+    deferred: Gauge = VIDEO_UPCOMING_DEFERRED
+    released: Counter = VIDEO_UPCOMING_RELEASED
+    lag: Gauge = VIDEO_UPCOMING_CLAIM_LAG_SECONDS
+    return deferred, released, lag
+
+
+def _decode_member(member: Any) -> str:
+    '''A claimed member as text, whether or not replies are decoded.'''
+
+    if isinstance(member, bytes):
+        return member.decode()
+    return str(member)
+
+
+async def _claim_due(
+    redis: 'aioredis.Redis',
+    policy: UpcomingPolicy,
+    now: float,
+) -> list[str]:
+    '''Claim up to ``policy.batch`` due members with one Lua script.'''
+
+    raw: list[Any] = await redis.eval(
+        CLAIM_LUA,
+        1,
+        UPCOMING_KEY,
+        str(int(now)),
+        str(int(now) + policy.claim_window_s),
+        str(policy.batch),
+    )
+    claimed: list[str] = [_decode_member(member) for member in raw]
+    return claimed
+
+
+async def _publish_release_metrics(
+    redis: 'aioredis.Redis',
+    stats: ReleaseStats,
+    now: float,
+) -> None:
+    '''
+    Refresh the three release metrics. Failures are logged only: a
+    metrics outage must not fail the release pass.
+    '''
+
+    try:
+        deferred: Gauge
+        released: Counter
+        lag_gauge: Gauge
+        deferred, released, lag_gauge = _release_metrics()
+        deferred.set(int(await redis.zcard(UPCOMING_KEY)))
+        counters: tuple[tuple[str, int], ...] = (
+            ('released', stats.released),
+            ('already_queued', stats.already_queued),
+            ('done', stats.done),
+            ('unknown', stats.unknown),
+            ('error', stats.errors),
+        )
+        for result, count in counters:
+            if count:
+                released.labels(result=result).inc(count)
+        lag: float = 0.0
+        oldest: list[Any] = await redis.zrange(
+            UPCOMING_KEY, 0, 0, withscores=True,
+        )
+        if oldest:
+            score: float = float(oldest[0][1])
+            lag = max(0.0, now - score)
+        lag_gauge.set(lag)
+    except Exception:
+        logging.warning(
+            'Failed to publish the upcoming release metrics',
+            exc_info=True,
+        )
+
+
+async def release_due(
+    redis: 'aioredis.Redis',
+    queue: 'VideoScrapeQueue',
+    policy: UpcomingPolicy,
+    now: float,
+) -> ReleaseStats:
+    '''
+    Release the upcoming videos that are due into the priority lane.
+
+    The claim is atomic. Per claimed video, the queue state decides:
+
+    - ``unavailable`` or ``failed``: ``unmark(priority=True)``; a
+      ``True`` reply removes the member and counts ``released``, a
+      ``False`` reply removes it and counts ``already_queued``;
+    - ``queued``: a lease or force already owes a scrape, so remove
+      the member and count ``already_queued``;
+    - ``scraped`` or ``uploaded``: remove the member and its deferral
+      count;
+    - no state: remove the member and log it.
+
+    Any exception while reconciling one video leaves its claim in
+    place, so the claim window retries it. The member is never
+    removed before a successful reply.
+    '''
+
+    stats: ReleaseStats = ReleaseStats()
+    claimed: list[str] = await _claim_due(redis, policy, now)
+    if not claimed:
+        await _publish_release_metrics(redis, stats, now)
+        return stats
+
+    names: dict[str, str | None] = await queue.get_state_names(claimed)
+    for video_id in claimed:
+        name: str | None = names.get(video_id)
+        try:
+            if name in ('unavailable', 'failed'):
+                requeued: bool = await queue.unmark(
+                    video_id, priority=True,
+                )
+                await redis.zrem(UPCOMING_KEY, video_id)
+                if requeued:
+                    stats.released += 1
+                else:
+                    stats.already_queued += 1
+            elif name == 'queued':
+                await redis.zrem(UPCOMING_KEY, video_id)
+                stats.already_queued += 1
+            elif name in ('scraped', 'uploaded'):
+                await redis.zrem(UPCOMING_KEY, video_id)
+                await redis.hdel(UPCOMING_COUNT_KEY, video_id)
+                stats.done += 1
+            else:
+                await redis.zrem(UPCOMING_KEY, video_id)
+                stats.unknown += 1
+                logging.info(
+                    'Released upcoming video unknown to the queue',
+                    extra={'video_id': video_id},
+                )
+        except Exception:
+            stats.errors += 1
+            logging.warning(
+                'Failed to release upcoming video; leaving its claim '
+                'for the next pass',
+                exc_info=True,
+                extra={'video_id': video_id},
+            )
+
+    await _publish_release_metrics(redis, stats, now)
+    return stats
+
+
+async def release_loop(
+    redis: 'aioredis.Redis',
+    queue: 'VideoScrapeQueue',
+    policy: UpcomingPolicy,
+) -> None:
+    '''
+    Release due upcoming videos forever, every release interval plus
+    0-15 seconds of jitter.
+
+    An exception from one pass is logged and the loop survives; only
+    cancellation ends it, cleanly.
+    '''
+
+    while True:
+        try:
+            stats: ReleaseStats = await release_due(
+                redis, queue, policy, time.time(),
+            )
+            if (
+                stats.released
+                or stats.already_queued
+                or stats.done
+                or stats.unknown
+                or stats.errors
+            ):
+                logging.info(
+                    'Upcoming release pass finished',
+                    extra={
+                        'released': stats.released,
+                        'already_queued': stats.already_queued,
+                        'done': stats.done,
+                        'unknown': stats.unknown,
+                        'errors': stats.errors,
+                    },
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.warning(
+                'Upcoming release pass failed; retrying next tick',
+                exc_info=True,
+            )
+        await asyncio.sleep(
+            policy.release_interval_s + random.uniform(0, 15),
+        )
+
