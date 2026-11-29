@@ -189,6 +189,49 @@ class TestRedisBusyRetry(unittest.IsolatedAsyncioTestCase):
             command.await_args_list[0], command.await_args_list[1],
         )
 
+    def test_backlog_loading_reply_parses_as_loading(self) -> None:
+        '''backlog-server answers ``-LOADING backlog-server is loading
+        <queue>`` while it opens a queue at startup. redis-py must turn
+        exactly that reply into BusyLoadingError, or the busy retry
+        below never sees it.'''
+        from redis._parsers.base import BaseParser
+        from redis.exceptions import BusyLoadingError
+
+        err: Exception = BaseParser.parse_error(
+            'LOADING backlog-server is loading youtube:video',
+        )
+        self.assertIsInstance(err, BusyLoadingError)
+
+    async def test_backlog_client_retries_loading_reply(self) -> None:
+        from redis.asyncio import Redis
+        from redis.exceptions import BusyLoadingError
+
+        loading: BusyLoadingError = BusyLoadingError(
+            'backlog-server is loading youtube:video',
+        )
+        command: AsyncMock = AsyncMock(
+            side_effect=[loading, loading, [1]],
+        )
+        with (
+            patch.object(Redis, 'execute_command', command),
+            patch.dict(os.environ, {
+                'REDIS_BUSY_RETRIES': '0',
+                'REDIS_BUSY_RETRY_BASE_SECONDS': '0',
+            }, clear=True),
+        ):
+            client: Redis = backlog_redis_from_url(
+                'redis://localhost:6390/0', component='backlog-test',
+            )
+            try:
+                result: list[int] = await client.execute_command(
+                    'BACKLOG.ADD', 'youtube:video', 'dQw4w9WgXcQ',
+                )
+            finally:
+                await client.aclose()
+
+        self.assertEqual(result, [1])
+        self.assertEqual(command.await_count, 3)
+
     async def test_dataset_loading_retries_past_busy_retry_count(
         self,
     ) -> None:

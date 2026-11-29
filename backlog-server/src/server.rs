@@ -46,16 +46,30 @@ const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 type Envelope = (Request, oneshot::Sender<Reply>);
 
-/// Client side of a queue's owner task.
+/// Client side of a queue's owner task. Until the queue has been
+/// opened there is no owner, and every command is answered `LOADING`.
 pub struct QueueHandle {
-    tx: mpsc::Sender<Envelope>,
+    queue: String,
+    tx: std::sync::OnceLock<mpsc::Sender<Envelope>>,
+}
+
+impl QueueHandle {
+    fn loading(queue: &str) -> QueueHandle {
+        QueueHandle {
+            queue: queue.to_string(),
+            tx: std::sync::OnceLock::new(),
+        }
+    }
 }
 
 impl QueueOps for QueueHandle {
     fn call(&self, req: Request) -> BoxReply<'_> {
         Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
-            if self.tx.send((req, tx)).await.is_err() {
+            let Some(tx) = self.tx.get() else {
+                return Reply::Loading(self.queue.clone());
+            };
+            let (otx, rx) = oneshot::channel();
+            if tx.send((req, otx)).await.is_err() {
                 return Reply::Err("queue stopped".into());
             }
             rx.await
@@ -69,6 +83,10 @@ pub struct Running {
     pub addr: SocketAddr,
     pub metrics_addr: SocketAddr,
     stop: watch::Sender<bool>,
+    /// Number of queues opened so far, or the error that stopped the
+    /// server while opening one.
+    loaded: watch::Receiver<Result<usize, String>>,
+    queue_count: usize,
     join: JoinHandle<Result<()>>,
 }
 
@@ -77,6 +95,28 @@ impl Running {
     pub async fn shutdown(self) -> Result<()> {
         let _ = self.stop.send(true);
         self.join.await.context("server task panicked")?
+    }
+
+    /// Wait until every queue is open. Fails if opening one failed.
+    pub async fn ready(&mut self) -> Result<()> {
+        let n: usize = self.queue_count;
+        let got = self
+            .loaded
+            .wait_for(|l| l.as_ref().map_or(true, |c| *c >= n))
+            .await
+            .map_err(|_| anyhow::anyhow!("server stopped while loading"))?;
+        match &*got {
+            Ok(_) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+
+    /// Resolves when a queue failed to open, with that error.
+    async fn load_failed(&mut self) -> String {
+        match self.loaded.wait_for(|l| l.is_err()).await {
+            Ok(v) => v.as_ref().err().cloned().unwrap_or_default(),
+            Err(_) => std::future::pending().await,
+        }
     }
 }
 
@@ -94,10 +134,18 @@ fn unix_now_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Run until SIGTERM or SIGINT, then shut down cleanly.
+/// Run until SIGTERM or SIGINT, then shut down cleanly. The listeners
+/// are up before the queues are open; until then every queue command
+/// is answered `LOADING`, which clients wait out.
 pub async fn run(cfg: ServeConfig) -> Result<()> {
-    let r: Running = start(cfg).await?;
-    shutdown_signal().await;
+    let mut r: Running = start_loading(cfg, None).await?;
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        e = r.load_failed() => {
+            let _ = r.shutdown().await;
+            anyhow::bail!("opening a queue failed: {e}");
+        }
+    }
     info!("shutdown requested");
     r.shutdown().await
 }
@@ -113,47 +161,57 @@ async fn shutdown_signal() {
     }
 }
 
-/// Open every queue, bind both listeners and start serving.
+/// Open every queue, bind both listeners and start serving; returns
+/// once every queue is open. Tests and tools that need a ready server
+/// use this; [`run`] uses [`start_loading`].
 pub async fn start(cfg: ServeConfig) -> Result<Running> {
+    let mut r: Running = start_loading(cfg, None).await?;
+    if let Err(e) = r.ready().await {
+        let _ = r.shutdown().await;
+        return Err(e);
+    }
+    Ok(r)
+}
+
+/// [`start_loading`] whose queue opens each wait for one message on
+/// *gate* first, so a test can look at the server while it loads.
+#[cfg(test)]
+async fn start_with_open_gate(
+    cfg: ServeConfig,
+    gate: std::sync::mpsc::Receiver<()>,
+) -> Result<Running> {
+    start_loading(cfg, Some(Arc::new(std::sync::Mutex::new(gate)))).await
+}
+
+type OpenGate = Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>;
+
+/// Bind both listeners and start serving at once, then open every
+/// queue in the background. A queue that is not open yet answers
+/// `LOADING` and is reported only by `backlog_loading` on /metrics.
+/// `Queue::open` blocks, so it runs on the blocking pool; it cannot be
+/// aborted, and a shutdown during the load waits for it to finish.
+pub async fn start_loading(
+    cfg: ServeConfig,
+    gate: Option<OpenGate>,
+) -> Result<Running> {
     let declared = cfg.validate()?;
     check_data_dir(&cfg.data_dir)?;
     let (stop, stop_rx) = watch::channel(false);
     let mut queues: HashMap<String, QueueEntry> = HashMap::new();
     let mut all_metrics: Vec<Arc<QueueMetrics>> = Vec::new();
-    let mut owners: Vec<JoinHandle<()>> = Vec::new();
+    let mut pending: Vec<(String, Arc<QueueHandle>, Arc<QueueMetrics>)> =
+        Vec::new();
     for (name, codec) in declared {
-        let dir: PathBuf = cfg.queue_dir(&name);
-        let q: Queue = Queue::open(&dir, cfg.queue_params())
-            .with_context(|| format!("opening queue {name}"))?;
-        let i = q.info();
-        info!(
-            queue = %name,
-            replayed = q.replayed(),
-            generation = i.generation,
-            base_entries = i.base_entries,
-            queued = i.counts[0],
-            "queue opened"
-        );
         let m: Arc<QueueMetrics> = Arc::new(QueueMetrics::new(&name));
-        m.set_info(i);
-        m.refresh_disk(&dir);
-        let (tx, rx) = mpsc::channel::<Envelope>(CHANNEL_BOUND);
-        let snapshot_root: PathBuf = cfg.data_dir.join("snapshots");
-        owners.push(tokio::spawn(owner(
-            name.clone(),
-            q,
-            rx,
-            m.clone(),
-            OwnerTimers::from(&cfg),
-            snapshot_root,
-            stop_rx.clone(),
-        )));
-        let mut entry: QueueEntry =
-            QueueEntry::new(codec, Arc::new(QueueHandle { tx }));
+        m.set_loading(true);
+        let h: Arc<QueueHandle> = Arc::new(QueueHandle::loading(&name));
+        let mut entry: QueueEntry = QueueEntry::new(codec, h.clone());
         entry.invalid_ids = m.invalid_ids.clone();
-        queues.insert(name, entry);
-        all_metrics.push(m);
+        queues.insert(name.clone(), entry);
+        all_metrics.push(m.clone());
+        pending.push((name, h, m));
     }
+    let queue_count: usize = pending.len();
     let ctx: Arc<Ctx> = Arc::new(Ctx {
         queues,
         password: cfg.password.clone(),
@@ -182,12 +240,90 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
         cfg.max_connections as u64,
         stop_rx.clone(),
     ));
+    let (loaded_tx, loaded_rx) = watch::channel::<Result<usize, String>>(Ok(0));
+    let loaded_tx: Arc<watch::Sender<Result<usize, String>>> =
+        Arc::new(loaded_tx);
+    let owners: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut loaders: Vec<JoinHandle<()>> = Vec::new();
+    for (name, handle, m) in pending {
+        let dir: PathBuf = cfg.queue_dir(&name);
+        let params: QueueParams = cfg.queue_params();
+        let timers: OwnerTimers = OwnerTimers::from(&cfg);
+        let snapshot_root: PathBuf = cfg.data_dir.join("snapshots");
+        let gate: Option<OpenGate> = gate.clone();
+        let stop_rx: watch::Receiver<bool> = stop_rx.clone();
+        let stop_tx: watch::Sender<bool> = stop.clone();
+        let loaded_tx = loaded_tx.clone();
+        let owners = owners.clone();
+        loaders.push(tokio::spawn(async move {
+            let opened = tokio::task::spawn_blocking(move || {
+                if let Some(g) = gate {
+                    let _ = g.lock().map(|rx| rx.recv());
+                }
+                Queue::open(&dir, params)
+            })
+            .await;
+            let q: Queue = match opened {
+                Ok(Ok(q)) => q,
+                Ok(Err(e)) => {
+                    let msg: String = format!("opening queue {name}: {e}");
+                    error!(queue = %name, error = %e, "queue open failed");
+                    let _ = loaded_tx.send_replace(Err(msg));
+                    let _ = stop_tx.send(true);
+                    return;
+                }
+                Err(e) => {
+                    let msg: String = format!("opening queue {name}: {e}");
+                    error!(queue = %name, error = %e, "queue open panicked");
+                    let _ = loaded_tx.send_replace(Err(msg));
+                    let _ = stop_tx.send(true);
+                    return;
+                }
+            };
+            let i = q.info();
+            info!(
+                queue = %name,
+                replayed = q.replayed(),
+                generation = i.generation,
+                base_entries = i.base_entries,
+                queued = i.counts[0],
+                "queue opened"
+            );
+            m.set_info(i);
+            m.refresh_disk(q.dir());
+            let (tx, rx) = mpsc::channel::<Envelope>(CHANNEL_BOUND);
+            let task: JoinHandle<()> = tokio::spawn(owner(
+                name.clone(),
+                q,
+                rx,
+                m.clone(),
+                timers,
+                snapshot_root,
+                stop_rx,
+            ));
+            owners.lock().unwrap_or_else(|e| e.into_inner()).push(task);
+            let _ = handle.tx.set(tx);
+            m.set_loading(false);
+            loaded_tx.send_modify(|l| {
+                if let Ok(c) = l {
+                    *c += 1;
+                }
+            });
+        }));
+    }
     let mut wait = stop_rx;
     let join: JoinHandle<Result<()>> = tokio::spawn(async move {
         let _ = wait.wait_for(|s| *s).await;
         let _ = accept.await;
         let _ = mserve.await;
-        for o in owners {
+        for l in loaders {
+            let _ = l.await;
+        }
+        let started: Vec<JoinHandle<()>> = std::mem::take(
+            &mut *owners.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        for o in started {
             o.await.context("queue owner panicked")?;
         }
         info!("stopped");
@@ -197,6 +333,8 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
         addr,
         metrics_addr,
         stop,
+        loaded: loaded_rx,
+        queue_count,
         join,
     })
 }
@@ -667,6 +805,61 @@ mod tests {
         let mut out: String = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commands_get_loading_until_queue_opens() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let r: Running = start_with_open_gate(test_cfg(d.path()), gate_rx)
+            .await
+            .unwrap();
+        let mut s: TcpStream = TcpStream::connect(r.addr).await.unwrap();
+        assert_eq!(roundtrip(&mut s, b"PING\r\n").await, b"+PONG\r\n");
+        let info: &[u8] = b"BACKLOG.INFO youtube:video\r\n";
+        assert_eq!(
+            roundtrip(&mut s, info).await,
+            b"-LOADING backlog-server is loading youtube:video\r\n".to_vec()
+        );
+        let m: String = http_get(r.metrics_addr, "/metrics").await;
+        assert!(
+            m.contains("backlog_loading{queue=\"youtube:video\"} 1"),
+            "{m}"
+        );
+        assert!(!m.contains("backlog_items{queue=\"youtube:video\""), "{m}");
+        gate_tx.send(()).unwrap();
+        let deadline: Instant = Instant::now() + Duration::from_secs(5);
+        loop {
+            let got: Vec<u8> = roundtrip(&mut s, info).await;
+            if !got.starts_with(b"-LOADING") {
+                assert!(got.starts_with(b"*"), "{got:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "queue never opened");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let m: String = http_get(r.metrics_addr, "/metrics").await;
+        assert!(
+            m.contains("backlog_loading{queue=\"youtube:video\"} 0"),
+            "{m}"
+        );
+        assert!(m.contains("backlog_items{queue=\"youtube:video\""), "{m}");
+        drop(s);
+        r.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_fails_when_a_queue_cannot_open() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let cfg: ServeConfig = test_cfg(d.path());
+        let qdir: PathBuf = cfg.queue_dir("youtube:video");
+        std::fs::create_dir_all(&qdir).unwrap();
+        std::fs::write(qdir.join(crate::queue::IMPORTING), b"").unwrap();
+        let err: anyhow::Error = match start(cfg).await {
+            Ok(_) => panic!("start succeeded"),
+            Err(e) => e,
+        };
+        assert!(format!("{err:#}").contains("youtube:video"), "{err:#}");
     }
 
     #[tokio::test]

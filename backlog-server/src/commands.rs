@@ -59,6 +59,8 @@ pub enum Reply {
     Info(QueueInfo),
     Path(String),
     Err(String),
+    /// The queue is still being opened at startup.
+    Loading(String),
 }
 
 pub type BoxReply<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
@@ -453,6 +455,9 @@ fn reply_value(r: Reply, codec: Codec) -> Value {
         Reply::Info(i) => info_value(&i),
         Reply::Path(p) => bulk(&p),
         Reply::Err(e) => Value::Error(format!("ERR io: {e}")),
+        Reply::Loading(q) => {
+            Value::Error(format!("LOADING backlog-server is loading {q}"))
+        }
     }
 }
 
@@ -615,6 +620,15 @@ mod tests {
         };
         assert!(m.contains(&(bulk("proto"), Value::Int(3))));
         assert_eq!(conn.proto, 3);
+    }
+
+    #[test]
+    fn loading_reply_bytes() {
+        let v: Value =
+            reply_value(Reply::Loading("q".into()), Codec::YoutubeVideo);
+        let mut out: Vec<u8> = Vec::new();
+        crate::resp::encode(&v, &mut out);
+        assert_eq!(out, b"-LOADING backlog-server is loading q\r\n");
     }
 
     #[tokio::test]
