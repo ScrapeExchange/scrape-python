@@ -1,0 +1,140 @@
+{
+  "playabilityStatus": {
+    "status": "LIVE_STREAM_OFFLINE",
+    "reason": "Premieres in 11 days",
+    "playableInEmbed": true,
+    "liveStreamability": {
+      "liveStreamabilityRenderer": {
+        "videoId": "rAPyqueZel4",
+        "broadcastId": "1",
+        "offlineSlate": {
+          "liveStreamOfflineSlateRenderer": {
+            "scheduledStartTime": "1796945400",
+            "mainText": {
+              "runs": [
+                {
+                  "text": "Premieres in "
+                },
+                {
+                  "text": "11 days"
+                }
+              ]
+            },
+            "subtitleText": {
+              "runs": [
+                {
+                  "text": "December 10 at 3:30 PM PST"
+                }
+              ]
+            },
+            "thumbnail": {
+              "thumbnails": [
+                {
+                  "url": "https://i.ytimg.com/vi/rAPyqueZel4/default.jpg?sqp=-oaymwEkCHgQWvKriqkDGvABAfgB_gSAAugCigIMCAAQARhyIEcoNjAP&rs=AOn4CLCxWimd-8ZIYCH5hVBa1tM8LeWKvw",
+                  "width": 120,
+                  "height": 90
+                },
+                {
+                  "url": "https://i.ytimg.com/vi/rAPyqueZel4/mqdefault.jpg?sqp=-oaymwEmCMACELQB8quKqQMa8AEB-AH-BIAC6AKKAgwIABABGHIgRyg2MA8=&rs=AOn4CLA8XrgGci76QH7aCBv9p83dwel_5Q",
+                  "width": 320,
+                  "height": 180
+                },
+                {
+                  "url": "https://i.ytimg.com/vi/rAPyqueZel4/hqdefault.jpg?sqp=-oaymwEmCOADEOgC8quKqQMa8AEB-AH-BIAC6AKKAgwIABABGHIgRyg2MA8=&rs=AOn4CLAXdQYj0d3GT7tL_WtIDbsLvR-_mg",
+                  "width": 480,
+                  "height": 360
+                },
+                {
+                  "url": "https://i.ytimg.com/vi/rAPyqueZel4/sddefault.jpg?sqp=-oaymwEmCIAFEOAD8quKqQMa8AEB-AH-BIAC6AKKAgwIABABGHIgRyg2MA8=&rs=AOn4CLCyd5VRnRghS07cuk2vUuWnZgIVqA",
+                  "width": 640,
+                  "height": 480
+                }
+              ]
+            },
+            "offlineSlateStyle": "OFFLINE_SLATE_STYLE_ABSTRACT"
+          }
+        },
+        "pollDelayMs": "30000"
+      }
+    },
+    "miniplayer": {
+      "miniplayerRenderer": {
+        "playbackMode": "PLAYBACK_MODE_ALLOW",
+        "enableStashedPlayback": false
+      }
+    }
+  },
+  "videoDetails": {
+    "videoId": "rAPyqueZel4",
+    "title": "Los Chalchaleros ft Sergio Denis   Luna Tucumana",
+    "lengthSeconds": "0",
+    "keywords": [
+      "los chalchaleros",
+      "los manseros santiagueños",
+      "los tucu tucu",
+      "los fronterizos",
+      "los nocheros",
+      "abel pintos",
+      "luciano pereyra",
+      "soledad",
+      "los cantores del alba",
+      "los quilla huasi",
+      "los cantores de quilla huasi",
+      "chaqueños palavecino",
+      "jose larralde",
+      "argentino luna",
+      "jorge cafrune",
+      "jorge rojas",
+      "roberto rimoldi fraga",
+      "daniel toro",
+      "hernan figueroa reyes",
+      "horacio guarany",
+      "los huayra",
+      "campedrinos",
+      "peteco carabajal",
+      "amboe",
+      "los tekis",
+      "los 3 del rio",
+      "las voces de oran",
+      "carlos torres vila"
+    ],
+    "channelId": "UCZf1nfBWFHTRrMvV9IMlxhQ",
+    "isOwnerViewing": false,
+    "shortDescription": "",
+    "isCrawlable": true,
+    "thumbnail": {
+      "thumbnails": [
+        {
+          "url": "https://i.ytimg.com/vi/rAPyqueZel4/default.jpg?sqp=-oaymwEkCHgQWvKriqkDGvABAfgB_gSAAugCigIMCAAQARhyIEcoNjAP&rs=AOn4CLCxWimd-8ZIYCH5hVBa1tM8LeWKvw",
+          "width": 120,
+          "height": 90
+        },
+        {
+          "url": "https://i.ytimg.com/vi/rAPyqueZel4/mqdefault.jpg?sqp=-oaymwEmCMACELQB8quKqQMa8AEB-AH-BIAC6AKKAgwIABABGHIgRyg2MA8=&rs=AOn4CLA8XrgGci76QH7aCBv9p83dwel_5Q",
+          "width": 320,
+          "height": 180
+        },
+        {
+          "url": "https://i.ytimg.com/vi/rAPyqueZel4/hqdefault.jpg?sqp=-oaymwEmCOADEOgC8quKqQMa8AEB-AH-BIAC6AKKAgwIABABGHIgRyg2MA8=&rs=AOn4CLAXdQYj0d3GT7tL_WtIDbsLvR-_mg",
+          "width": 480,
+          "height": 360
+        },
+        {
+          "url": "https://i.ytimg.com/vi/rAPyqueZel4/sddefault.jpg?sqp=-oaymwEmCIAFEOAD8quKqQMa8AEB-AH-BIAC6AKKAgwIABABGHIgRyg2MA8=&rs=AOn4CLCyd5VRnRghS07cuk2vUuWnZgIVqA",
+          "width": 640,
+          "height": 480
+        }
+      ]
+    },
+    "isUpcoming": true,
+    "allowRatings": true,
+    "viewCount": "1",
+    "author": "Los Chalchaleros",
+    "isLowLatencyLiveStream": false,
+    "isPrivate": false,
+    "isUnpluggedCorpus": false,
+    "latencyClass": "MDE_STREAM_OPTIMIZATIONS_RENDERER_LATENCY_NORMAL",
+    "isLiveContent": false,
+    "isTvfilmVideo": false
+  }
+}
