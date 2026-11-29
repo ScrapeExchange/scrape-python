@@ -152,22 +152,23 @@ class TestBacklogServerQueue(unittest.IsolatedAsyncioTestCase):
         ])
 
     async def test_unmark_priority_sends_keyword(self) -> None:
-        queue, fake = make([1])
-        await queue.unmark('dQw4w9WgXcQ', priority=True)
+        queue, fake = make([1, 0])
+        self.assertTrue(
+            await queue.unmark('dQw4w9WgXcQ', priority=True),
+        )
         self.assertEqual(fake.calls, [
             ('BACKLOG.REQUEUE', QUEUE, 'dQw4w9WgXcQ', 'PRIORITY'),
         ])
-
-    async def test_unmark_priority_strips_legacy_reply(self) -> None:
-        before: float = METRIC_BACKLOG_PRIORITY_UNSUPPORTED._value.get()
-        queue, _ = make([[-1, 1]])
-        with self.assertLogs(
-            'scrape_exchange.backlog_server_queue', level='WARNING',
-        ):
-            await queue.unmark('dQw4w9WgXcQ', priority=True)
-        self.assertEqual(
-            METRIC_BACKLOG_PRIORITY_UNSUPPORTED._value.get(), before + 1,
+        self.assertFalse(
+            await queue.unmark('dQw4w9WgXcQ', priority=True),
         )
+
+    async def test_unmark_without_priority_returns_reply(self) -> None:
+        queue, fake = make([1])
+        self.assertTrue(await queue.unmark('dQw4w9WgXcQ'))
+        self.assertEqual(fake.calls, [
+            ('BACKLOG.REQUEUE', QUEUE, 'dQw4w9WgXcQ'),
+        ])
 
     async def test_upcoming_is_a_known_reason(self) -> None:
         self.assertEqual(normalize_reason('upcoming'), 'upcoming')

@@ -389,7 +389,7 @@ class VideoScrapeQueue(ABC):
     @abstractmethod
     async def unmark(
         self, video_id: str, *, priority: bool = False,
-    ) -> None: ...
+    ) -> bool: ...
 
     @abstractmethod
     async def bump_attempts(
@@ -656,14 +656,12 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
         ``channel_url`` argument is accepted for compatibility but
         not stored; it is derivable from the handle or ID.
 
-        A ``priority`` video is scored 0 so the queue's ascending
-        pop order serves it before every normal (timestamp-scored)
-        video.
+        ``priority`` is accepted and ignored: this backend has a
+        single lane, and its score is the enqueue time.
         '''
         if not video_id:
             raise ValueError('empty video_id')
         now: float = time.time()
-        score: float = 0.0 if priority else now
         added: int = int(await self._redis.eval(
             _ENQUEUE_LUA, 6,
             self._k_queue(),
@@ -677,7 +675,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
                 channel_handle=channel_handle,
                 channel_is_verified=channel_is_verified,
             ),
-            str(int(score)),
+            str(int(now)),
         ))
         return added == 1
 
@@ -862,23 +860,20 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
 
     async def unmark(
         self, video_id: str, *, priority: bool = False,
-    ) -> None:
-        '''Return a terminal record to the queue.
-
-        With *priority* it is scored 0 so it is popped before normal
-        entries, matching the backlog server's priority lane.
-        '''
+    ) -> bool:
+        '''Return a terminal record to the queue. ``priority`` is
+        accepted and ignored (single lane). Always returns True.'''
         base: str = await self._terminal_base(video_id)
-        score: float = 0.0 if priority else time.time()
         await self._redis.eval(
             _UNMARK_LUA, 6,
             self._k_qmeta(video_id),
             self._k_meta(video_id),
             self._k_queue(),
             *self._k_terminal(),
-            video_id, str(score),
+            video_id, str(time.time()),
             base or pack_qmeta(source=''),
         )
+        return True
 
     async def bump_attempts(
         self, video_id: str, *, last_error: str,

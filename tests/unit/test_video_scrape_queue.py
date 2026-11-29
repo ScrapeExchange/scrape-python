@@ -705,34 +705,47 @@ class TestUnmark(_RedisQueueTestBase):
 
 
 class TestPriority(_RedisQueueTestBase):
+    '''The Redis backend has one lane, so ``priority`` is accepted
+    and ignored: the score stays the enqueue time.'''
 
-    async def test_priority_enqueue_uses_zero_score(self) -> None:
+    async def test_enqueue_priority_ignored(self) -> None:
+        before: float = time.time()
+        await self.queue.enqueue('normal', source='rss')
         added: bool = await self.queue.enqueue(
-            'aaa', source='rss', priority=True,
+            'urgent', source='rss', priority=True,
         )
         self.assertTrue(added)
         score: float | None = await self.redis.zscore(
+            'youtube:video:queue', 'urgent',
+        )
+        self.assertIsNotNone(score)
+        self.assertGreaterEqual(score, int(before))
+        self.assertEqual(
+            await self.queue.pop(2), ['normal', 'urgent'],
+        )
+
+    async def test_enqueue_many_priority_ignored(self) -> None:
+        before: float = time.time()
+        added: int = await self.queue.enqueue_many(
+            ['aaa', 'bbb'], source='rss', priority=True,
+        )
+        self.assertEqual(added, 2)
+        score: float | None = await self.redis.zscore(
             'youtube:video:queue', 'aaa',
         )
-        self.assertEqual(score, 0.0)
+        self.assertGreaterEqual(score, int(before))
 
-    async def test_priority_pops_before_normal(self) -> None:
-        await self.queue.enqueue('normal', source='rss')
-        await self.queue.enqueue('urgent', source='rss', priority=True)
-        self.assertEqual(
-            await self.queue.pop(2), ['urgent', 'normal'],
-        )
-
-    async def test_priority_unmark_uses_zero_score(self) -> None:
+    async def test_unmark_returns_true(self) -> None:
+        before: float = time.time()
         await self.queue.enqueue('aaa', source='rss')
         await self.queue.mark(
             'aaa', state=VideoState.FAILED,
         )
-        await self.queue.unmark('aaa', priority=True)
+        self.assertTrue(await self.queue.unmark('aaa', priority=True))
         score: float | None = await self.redis.zscore(
             'youtube:video:queue', 'aaa',
         )
-        self.assertEqual(score, 0.0)
+        self.assertGreaterEqual(score, int(before))
         self.assertEqual(
             await self.queue.get_state('aaa'), VideoState.QUEUED,
         )

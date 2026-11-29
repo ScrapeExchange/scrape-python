@@ -71,7 +71,7 @@ def normalize_reason(last_error: str | None) -> str:
 
 
 def _strip_legacy_priority_reply(
-    reply: Any, expected: int | None = None,
+    reply: Any, expected: int,
 ) -> list[Any]:
     '''Drop the leading -1 an old backlog server returns for PRIORITY.
 
@@ -80,8 +80,7 @@ def _strip_legacy_priority_reply(
     ahead of the real IDs' results. New servers return exactly
     *expected* values. The legacy shape is detected by length *and*
     a negative leading value, so a genuine invalid-ID result (a one
-    element ``[-1]``) is not mistaken for it. Without *expected* the
-    length test is skipped, but a lone value is still left alone.
+    element ``[-1]``) is not mistaken for it.
 
     The unsupported command is counted and warned about once per
     process; the caller still gets the real IDs' results.
@@ -90,10 +89,7 @@ def _strip_legacy_priority_reply(
     values: list[Any] = (
         list(reply) if isinstance(reply, (list, tuple)) else [reply]
     )
-    if expected is not None:
-        if len(values) != expected + 1:
-            return values
-    elif len(values) < 2:
+    if len(values) != expected + 1:
         return values
     try:
         leading: int = int(values[0])
@@ -344,13 +340,17 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
 
     async def unmark(
         self, video_id: str, *, priority: bool = False,
-    ) -> None:
+    ) -> bool:
+        '''Return a terminal video to the queue, to the priority lane
+        when *priority* is set. Every deployed server already accepts
+        ``REQUEUE … PRIORITY``, so no legacy reply handling is needed.
+        Returns the server's answer: False when the video was not in
+        a terminal state.'''
         args: tuple[str, ...] = (
             (video_id, 'PRIORITY') if priority else (video_id,)
         )
         reply: Any = await self._cmd('REQUEUE', *args)
-        if priority:
-            _strip_legacy_priority_reply(reply, 1)
+        return int(reply) == 1
 
     async def bump_attempts(
         self, video_id: str, *, last_error: str,
