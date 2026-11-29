@@ -704,6 +704,40 @@ class TestUnmark(_RedisQueueTestBase):
         self.assertIsNone(force)
 
 
+class TestPriority(_RedisQueueTestBase):
+
+    async def test_priority_enqueue_uses_zero_score(self) -> None:
+        added: bool = await self.queue.enqueue(
+            'aaa', source='rss', priority=True,
+        )
+        self.assertTrue(added)
+        score: float | None = await self.redis.zscore(
+            'youtube:video:queue', 'aaa',
+        )
+        self.assertEqual(score, 0.0)
+
+    async def test_priority_pops_before_normal(self) -> None:
+        await self.queue.enqueue('normal', source='rss')
+        await self.queue.enqueue('urgent', source='rss', priority=True)
+        self.assertEqual(
+            await self.queue.pop(2), ['urgent', 'normal'],
+        )
+
+    async def test_priority_unmark_uses_zero_score(self) -> None:
+        await self.queue.enqueue('aaa', source='rss')
+        await self.queue.mark(
+            'aaa', state=VideoState.FAILED,
+        )
+        await self.queue.unmark('aaa', priority=True)
+        score: float | None = await self.redis.zscore(
+            'youtube:video:queue', 'aaa',
+        )
+        self.assertEqual(score, 0.0)
+        self.assertEqual(
+            await self.queue.get_state('aaa'), VideoState.QUEUED,
+        )
+
+
 class TestForceEnqueue(_RedisQueueTestBase):
 
     async def test_absent_adds_with_force(self) -> None:

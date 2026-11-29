@@ -124,6 +124,18 @@ METRIC_BACKLOG_UPLOADED_API_FALLBACK: Counter = Counter(
 )
 
 # ---------------------------------------------------------------------------
+# backlog_priority_unsupported_total
+#   Priority operations an old backlog server answered by treating the
+#   PRIORITY keyword as an unparseable ID. The client strips the leading
+#   -1 and still applies the real IDs' results, so the work is not lost;
+#   the counter measures how long the upgrade takes.
+# ---------------------------------------------------------------------------
+METRIC_BACKLOG_PRIORITY_UNSUPPORTED: Counter = Counter(
+    'backlog_priority_unsupported_total',
+    'Priority commands answered by a backlog server without PRIORITY.',
+)
+
+# ---------------------------------------------------------------------------
 # bulk_upload_duplicates_total
 #   Records the bulk API reported as duplicates: scrape.exchange already
 #   had them. It is the signal that the uploader sent a video the

@@ -3,10 +3,14 @@
 import unittest
 from typing import Any
 
+import scrape_exchange.backlog_server_queue as backlog_queue_module
 from scrape_exchange.backlog_server_queue import (
     BacklogServerUnsupported,
     BacklogServerVideoScrapeQueue,
     normalize_reason,
+)
+from scrape_exchange.scraper_metrics import (
+    METRIC_BACKLOG_PRIORITY_UNSUPPORTED,
 )
 from scrape_exchange.video_scrape_queue import (
     VideoScrapeQueueEntry,
@@ -41,6 +45,9 @@ def make(
 
 
 class TestBacklogServerQueue(unittest.IsolatedAsyncioTestCase):
+
+    def setUp(self) -> None:
+        backlog_queue_module._PRIORITY_WARNED = False
 
     async def test_pop_entries_carries_force(self) -> None:
         queue, fake = make([[['aaaaaaaaaaA', 0], ['bbbbbbbbbbA', 1]]])
@@ -97,6 +104,82 @@ class TestBacklogServerQueue(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(added, 3)
         self.assertEqual(len(fake.calls), 2)
+
+    async def test_enqueue_priority_sends_keyword(self) -> None:
+        queue, fake = make([[1]])
+        self.assertTrue(await queue.enqueue(
+            'dQw4w9WgXcQ', source='rss', priority=True,
+        ))
+        self.assertEqual(fake.calls, [
+            ('BACKLOG.ADD', QUEUE, 'PRIORITY', 'dQw4w9WgXcQ'),
+        ])
+
+    async def test_enqueue_priority_strips_legacy_reply(self) -> None:
+        before: float = METRIC_BACKLOG_PRIORITY_UNSUPPORTED._value.get()
+        queue, _ = make([[-1, 1], [-1, 0]])
+        with self.assertLogs(
+            'scrape_exchange.backlog_server_queue', level='WARNING',
+        ) as logs:
+            self.assertTrue(await queue.enqueue(
+                'dQw4w9WgXcQ', source='rss', priority=True,
+            ))
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn('PRIORITY', logs.records[0].getMessage())
+        self.assertEqual(
+            METRIC_BACKLOG_PRIORITY_UNSUPPORTED._value.get(), before + 1,
+        )
+        with self.assertNoLogs(
+            'scrape_exchange.backlog_server_queue', level='WARNING',
+        ):
+            self.assertFalse(await queue.enqueue(
+                'dQw4w9WgXcQ', source='rss', priority=True,
+            ))
+        self.assertEqual(
+            METRIC_BACKLOG_PRIORITY_UNSUPPORTED._value.get(), before + 2,
+        )
+
+    async def test_enqueue_many_priority_strips_legacy_reply(
+        self,
+    ) -> None:
+        ids: list[str] = ['a' * 11, 'b' * 11, 'c' * 11]
+        queue, fake = make([[-1, 1, 0]])
+        added: int = await queue.enqueue_many(
+            ids, source='channel', priority=True,
+        )
+        self.assertEqual(added, 1)
+        self.assertEqual(fake.calls, [
+            ('BACKLOG.ADD', QUEUE, 'PRIORITY', *ids),
+        ])
+
+    async def test_unmark_priority_sends_keyword(self) -> None:
+        queue, fake = make([1])
+        await queue.unmark('dQw4w9WgXcQ', priority=True)
+        self.assertEqual(fake.calls, [
+            ('BACKLOG.REQUEUE', QUEUE, 'dQw4w9WgXcQ', 'PRIORITY'),
+        ])
+
+    async def test_unmark_priority_strips_legacy_reply(self) -> None:
+        before: float = METRIC_BACKLOG_PRIORITY_UNSUPPORTED._value.get()
+        queue, _ = make([[-1, 1]])
+        with self.assertLogs(
+            'scrape_exchange.backlog_server_queue', level='WARNING',
+        ):
+            await queue.unmark('dQw4w9WgXcQ', priority=True)
+        self.assertEqual(
+            METRIC_BACKLOG_PRIORITY_UNSUPPORTED._value.get(), before + 1,
+        )
+
+    async def test_upcoming_is_a_known_reason(self) -> None:
+        self.assertEqual(normalize_reason('upcoming'), 'upcoming')
+        queue, fake = make(['OK'])
+        await queue.mark(
+            'dQw4w9WgXcQ', state=VideoState.UNAVAILABLE,
+            last_error='upcoming',
+        )
+        self.assertEqual(fake.calls, [
+            ('BACKLOG.MARK', QUEUE, 'dQw4w9WgXcQ', 'unavailable',
+             'upcoming'),
+        ])
 
     async def test_mark_normalizes_reason(self) -> None:
         queue, fake = make(['OK'])
