@@ -1,10 +1,12 @@
 '''Tests for the RSS scraper's video scrape request handoff.'''
 
 import importlib.util
+import os
 import sys
 import unittest
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 from unittest import mock
 
 
@@ -39,6 +41,7 @@ class TestQueueVideoForScrape(
 
     async def asyncSetUp(self) -> None:
         self.module: ModuleType = _load_yt_rss_scrape()
+        os.environ.pop('RSS_PRIORITY_ENQUEUE', None)
 
     def _video(self, video_id: str) -> mock.MagicMock:
         v: mock.AsyncMock = mock.AsyncMock()
@@ -72,6 +75,7 @@ class TestQueueVideoForScrape(
             channel_handle='hh',
             channel_url=None,
             channel_is_verified=None,
+            priority=False,
         )
         video.from_innertube.assert_not_awaited()
         video.to_file.assert_not_awaited()
@@ -132,6 +136,39 @@ class TestQueueVideoForScrape(
             video_queue=queue,
         )
         self.assertEqual(self._new_count(), before)
+
+    def _settings(self) -> Any:
+        return self.module.RssSettings(
+            _env_file=None, _cli_parse_args=[],
+        )
+
+    async def test_rss_enqueue_passes_priority_true(self) -> None:
+        settings: Any = self._settings()
+        self.assertTrue(settings.rss_priority_enqueue)
+        queue: mock.AsyncMock = self._queue()
+        await self.module._queue_video_for_scrape(
+            self._video('vid_p'), channel_handle='hh',
+            video_queue=queue,
+            priority=settings.rss_priority_enqueue,
+        )
+        kwargs: dict[str, object] = queue.enqueue.await_args.kwargs
+        self.assertIs(kwargs['priority'], True)
+
+    async def test_rss_enqueue_priority_disabled(self) -> None:
+        os.environ['RSS_PRIORITY_ENQUEUE'] = 'false'
+        try:
+            settings: Any = self._settings()
+        finally:
+            os.environ.pop('RSS_PRIORITY_ENQUEUE', None)
+        self.assertFalse(settings.rss_priority_enqueue)
+        queue: mock.AsyncMock = self._queue()
+        await self.module._queue_video_for_scrape(
+            self._video('vid_q'), channel_handle='hh',
+            video_queue=queue,
+            priority=settings.rss_priority_enqueue,
+        )
+        kwargs: dict[str, object] = queue.enqueue.await_args.kwargs
+        self.assertIs(kwargs['priority'], False)
 
 
 if __name__ == '__main__':
