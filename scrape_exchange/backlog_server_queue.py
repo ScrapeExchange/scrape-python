@@ -21,6 +21,7 @@ import redis.asyncio as aioredis
 
 from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.scraper_metrics import (
+    METRIC_BACKLOG_PRIORITY_UNSUPPORTED,
     METRIC_BACKLOG_UPLOADED_API_FALLBACK,
 )
 from scrape_exchange.video_scrape_queue import (
@@ -43,11 +44,15 @@ DEFAULT_EXCHANGE_URL: str = 'https://scrape.exchange'
 # Reason codes the server stores; anything else is stored as 'other'.
 REASON_CODES: frozenset[str] = frozenset({
     'none', 'rate_limit', 'transient', 'unavailable', 'premiere',
-    'bind_failed', 'bot_detection', 'rate_limit_wait',
+    'upcoming', 'bind_failed', 'bot_detection', 'rate_limit_wait',
     'retries_exhausted', 'operator', 'other',
 })
 
 _RETRIES_EXHAUSTED_PREFIX: str = 'transient retries exhausted'
+
+# One warning per process: a fleet rollout leaves some old servers for
+# a while, and an operator needs the hint once, not once per command.
+_PRIORITY_WARNED: bool = False
 
 
 class BacklogServerUnsupported(NotImplementedError):
@@ -63,6 +68,43 @@ def normalize_reason(last_error: str | None) -> str:
     if last_error in REASON_CODES:
         return last_error
     return 'other'
+
+
+def _strip_legacy_priority_reply(
+    reply: Any, expected: int,
+) -> list[Any]:
+    '''Drop the leading -1 an old backlog server returns for PRIORITY.
+
+    Old servers parse every argument of ``BACKLOG.ADD`` as an ID, so
+    ``PRIORITY`` becomes an unparseable ID and is answered with -1
+    ahead of the real IDs' results. New servers return exactly
+    *expected* values. The legacy shape is detected by length *and*
+    a negative leading value, so a genuine invalid-ID result (a one
+    element ``[-1]``) is not mistaken for it.
+
+    The unsupported command is counted and warned about once per
+    process; the caller still gets the real IDs' results.
+    '''
+    global _PRIORITY_WARNED
+    values: list[Any] = (
+        list(reply) if isinstance(reply, (list, tuple)) else [reply]
+    )
+    if len(values) != expected + 1:
+        return values
+    try:
+        leading: int = int(values[0])
+    except (TypeError, ValueError):
+        return values
+    if leading >= 0:
+        return values
+    METRIC_BACKLOG_PRIORITY_UNSUPPORTED.inc()
+    if not _PRIORITY_WARNED:
+        _LOGGER.warning(
+            'backlog-server does not support PRIORITY; using the '
+            'default lane (upgrade the server)',
+        )
+        _PRIORITY_WARNED = True
+    return values[1:]
 
 
 def _text(value: Any) -> str:
@@ -155,13 +197,23 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
         channel_handle: str | None = None,
         channel_url: str | None = None,
         channel_is_verified: bool | None = None,
+        priority: bool = False,
     ) -> bool:
         '''Queue *video_id* unless it is already known. Channel and
-        source context are accepted for compatibility but not stored.'''
+        source context are accepted for compatibility but not stored.
+
+        With *priority* the ID goes to the server's priority lane.
+        '''
         if not video_id:
             raise ValueError('empty video_id')
-        reply: list[Any] = await self._cmd('ADD', video_id)
-        result: int = int(reply[0])
+        args: tuple[str, ...] = (
+            ('PRIORITY', video_id) if priority else (video_id,)
+        )
+        reply: list[Any] = await self._cmd('ADD', *args)
+        values: list[Any] = reply
+        if priority:
+            values = _strip_legacy_priority_reply(reply, 1)
+        result: int = int(values[0])
         if result < 0:
             raise ValueError(f'invalid video_id: {video_id}')
         return result == 1
@@ -175,6 +227,7 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
         channel_handle: str | None = None,
         channel_is_verified: bool | None = None,
         chunk_size: int = ENQUEUE_MANY_CHUNK_SIZE,
+        priority: bool = False,
     ) -> int:
         '''Queue every ID that is not already known, *chunk_size* per
         command. Malformed IDs are skipped and logged.
@@ -190,9 +243,15 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
         start: int
         for start in range(0, len(video_ids), chunk_size):
             chunk: list[str] = video_ids[start:start + chunk_size]
-            reply: list[Any] = await self._cmd('ADD', *chunk)
+            args: tuple[str, ...] = (
+                ('PRIORITY', *chunk) if priority else tuple(chunk)
+            )
+            reply: list[Any] = await self._cmd('ADD', *args)
+            values: list[Any] = reply
+            if priority:
+                values = _strip_legacy_priority_reply(reply, len(chunk))
             value: Any
-            for value in reply:
+            for value in values:
                 result: int = int(value)
                 if result == 1:
                     added += 1
@@ -279,8 +338,19 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
             'MARK', video_id, state.value, normalize_reason(last_error),
         )
 
-    async def unmark(self, video_id: str) -> None:
-        await self._cmd('REQUEUE', video_id)
+    async def unmark(
+        self, video_id: str, *, priority: bool = False,
+    ) -> bool:
+        '''Return a terminal video to the queue, to the priority lane
+        when *priority* is set. Every deployed server already accepts
+        ``REQUEUE … PRIORITY``, so no legacy reply handling is needed.
+        Returns the server's answer: False when the video was not in
+        a terminal state.'''
+        args: tuple[str, ...] = (
+            (video_id, 'PRIORITY') if priority else (video_id,)
+        )
+        reply: Any = await self._cmd('REQUEUE', *args)
+        return int(reply) == 1
 
     async def bump_attempts(
         self, video_id: str, *, last_error: str,

@@ -443,6 +443,18 @@ class RssSettings(YouTubeScraperSettings):
             'to transient YouTube soft-bans.'
         ),
     )
+    rss_priority_enqueue: bool = Field(
+        default=True,
+        validation_alias=AliasChoices(
+            'RSS_PRIORITY_ENQUEUE', 'rss_priority_enqueue',
+        ),
+        description=(
+            'Put newly found videos at the front of the video '
+            'scrape queue so they are scraped within minutes '
+            'instead of weeks. Set to false to queue them '
+            'behind the backlog.'
+        ),
+    )
     had_feed_file: str = Field(
         default='yt-rss-reader-had-feed.txt',
         validation_alias=AliasChoices(
@@ -1163,6 +1175,8 @@ async def _queue_video_for_scrape(
     video: YouTubeVideo,
     channel_handle: str,
     video_queue: VideoScrapeQueue,
+    *,
+    priority: bool = False,
 ) -> str | None:
     '''
     Enqueue a video id onto the Redis-backed video scrape queue so
@@ -1173,6 +1187,8 @@ async def _queue_video_for_scrape(
         for logging.
     :param video_queue: Redis-backed scrape queue the video scraper
         consumes from.
+    :param priority: Put a newly seen video in the queue's priority
+        lane instead of behind the backlog.
     '''
 
     video_id: str = str(video.video_id)
@@ -1205,6 +1221,7 @@ async def _queue_video_for_scrape(
             channel_handle=video_channel_handle,
             channel_url=video_channel_url,
             channel_is_verified=video_channel_is_verified,
+            priority=priority,
         )
     except Exception as exc:
         logging.warning(
@@ -1789,6 +1806,7 @@ async def process_channel(
             *[
                 _queue_video_for_scrape(
                     video, channel_handle, video_queue,
+                    priority=settings.rss_priority_enqueue,
                 )
                 for video in new_videos
             ],

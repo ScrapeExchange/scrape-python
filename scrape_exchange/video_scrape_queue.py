@@ -364,6 +364,7 @@ class VideoScrapeQueue(ABC):
         channel_handle: str | None = None,
         channel_url: str | None = None,
         channel_is_verified: bool | None = None,
+        priority: bool = False,
     ) -> bool: ...
 
     @abstractmethod
@@ -386,7 +387,9 @@ class VideoScrapeQueue(ABC):
     ) -> None: ...
 
     @abstractmethod
-    async def unmark(self, video_id: str) -> None: ...
+    async def unmark(
+        self, video_id: str, *, priority: bool = False,
+    ) -> bool: ...
 
     @abstractmethod
     async def bump_attempts(
@@ -647,10 +650,15 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
         channel_handle: str | None = None,
         channel_url: str | None = None,
         channel_is_verified: bool | None = None,
+        priority: bool = False,
     ) -> bool:
         '''Queue *video_id* unless it is already known. The
         ``channel_url`` argument is accepted for compatibility but
-        not stored; it is derivable from the handle or ID.'''
+        not stored; it is derivable from the handle or ID.
+
+        ``priority`` is accepted and ignored: this backend has a
+        single lane, and its score is the enqueue time.
+        '''
         if not video_id:
             raise ValueError('empty video_id')
         now: float = time.time()
@@ -680,6 +688,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
         channel_handle: str | None = None,
         channel_is_verified: bool | None = None,
         chunk_size: int = ENQUEUE_MANY_CHUNK_SIZE,
+        priority: bool = False,
     ) -> int:
         '''Queue every ID in *video_ids* that is not already known,
         with the same semantics as :meth:`enqueue` per ID.
@@ -699,6 +708,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
                 video_id, source=source, channel_id=channel_id,
                 channel_handle=channel_handle,
                 channel_is_verified=channel_is_verified,
+                priority=priority,
             ):
                 added += 1
         return added
@@ -848,7 +858,11 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
             str(TERMINAL_META_TTL_SECONDS),
         )
 
-    async def unmark(self, video_id: str) -> None:
+    async def unmark(
+        self, video_id: str, *, priority: bool = False,
+    ) -> bool:
+        '''Return a terminal record to the queue. ``priority`` is
+        accepted and ignored (single lane). Always returns True.'''
         base: str = await self._terminal_base(video_id)
         await self._redis.eval(
             _UNMARK_LUA, 6,
@@ -859,6 +873,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
             video_id, str(time.time()),
             base or pack_qmeta(source=''),
         )
+        return True
 
     async def bump_attempts(
         self, video_id: str, *, last_error: str,

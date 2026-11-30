@@ -16,7 +16,17 @@
 #   BACKLOG_BACKUP_TARGET     rsync destination, local path or host:path
 #   BACKLOG_BACKUP_KEEP_DAYS  days of backups to keep (default 7)
 #   REDIS_CLI                 command to run redis-cli (default
-#                             "docker exec backlog-server redis-cli")
+#                             "docker exec -e REDISCLI_AUTH backlog-server
+#                             redis-cli"; -e passes the password into
+#                             the container)
+#   REMOVE_SNAPSHOT           command that deletes the snapshot, given
+#                             its path as the server sees it (default
+#                             "docker exec backlog-server rm -rf --", so
+#                             it runs as the server's user, which owns
+#                             the snapshot files)
+#
+# The user running this script must be able to read
+# BACKLOG_DATA_DIR_HOST (e.g. by being in the server user's group).
 #
 # Restore: copy one backup directory to an empty
 # <data dir>/<queue dir>/ and start the server; it recovers from the
@@ -38,7 +48,10 @@ PORT="${BACKLOG_PORT:-6390}"
 QUEUE="${BACKLOG_QUEUE:-youtube:video}"
 SERVER_DATA_DIR="${BACKLOG_DATA_DIR:-/data}"
 KEEP_DAYS="${BACKLOG_BACKUP_KEEP_DAYS:-7}"
-read -r -a CLI <<< "${REDIS_CLI:-docker exec backlog-server redis-cli}"
+read -r -a CLI <<< \
+    "${REDIS_CLI:-docker exec -e REDISCLI_AUTH backlog-server redis-cli}"
+read -r -a REMOVE <<< \
+    "${REMOVE_SNAPSHOT:-docker exec backlog-server rm -rf --}"
 
 log() {
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
@@ -54,7 +67,10 @@ case "$snapshot" in
         ;;
 esac
 local_snapshot="$BACKLOG_DATA_DIR_HOST/${snapshot#"$SERVER_DATA_DIR"/}"
-trap 'rm -rf -- "$local_snapshot"' EXIT
+# The snapshot belongs to the server's user, so remove it the same
+# way it was made. A leftover snapshot pins a whole generation of data
+# files on disk once compaction replaces them.
+trap '"${REMOVE[@]}" "$snapshot" || log "could not remove $snapshot"' EXIT
 log "snapshot $local_snapshot"
 
 today="$(date -u +%Y-%m-%d)"

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::meta::ALL_STATES;
@@ -70,6 +70,8 @@ struct Inner {
 pub struct QueueMetrics {
     pub queue: String,
     pub invalid_ids: Arc<AtomicU64>,
+    /// True until the queue has been opened.
+    loading: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -78,6 +80,7 @@ impl QueueMetrics {
         QueueMetrics {
             queue: queue.to_string(),
             invalid_ids: Arc::new(AtomicU64::new(0)),
+            loading: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 info: QueueInfo::default(),
                 ops: BTreeMap::new(),
@@ -93,6 +96,14 @@ impl QueueMetrics {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_loading(&self, loading: bool) {
+        self.loading.store(loading, Ordering::Relaxed);
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading.load(Ordering::Relaxed)
     }
 
     pub fn set_info(&self, info: QueueInfo) {
@@ -202,8 +213,24 @@ fn nofile_soft_limit() -> u64 {
 /// Render every queue's metrics plus the process-wide families.
 pub fn render(queues: &[Arc<QueueMetrics>], proc: &ProcessStats) -> String {
     let mut out: String = String::new();
+    family(
+        &mut out,
+        "backlog_loading",
+        "gauge",
+        "1 while the queue is being opened; its other series are \
+         omitted until then",
+    );
+    for q in queues {
+        let _ = writeln!(
+            out,
+            "backlog_loading{{queue=\"{}\"}} {}",
+            q.queue,
+            u8::from(q.is_loading())
+        );
+    }
     let snaps: Vec<(String, u64, std::sync::MutexGuard<'_, Inner>)> = queues
         .iter()
+        .filter(|q| !q.is_loading())
         .map(|q| {
             let inv: u64 = q.invalid_ids.load(Ordering::Relaxed);
             (format!("queue=\"{}\"", q.queue), inv, q.lock())

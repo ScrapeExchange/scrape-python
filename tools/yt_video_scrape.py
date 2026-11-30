@@ -16,6 +16,7 @@ import os
 import resource
 import sys
 import asyncio
+import time
 from dataclasses import dataclass
 import logging
 
@@ -95,6 +96,15 @@ from scrape_exchange.youtube.youtube_video import (
 from scrape_exchange.youtube.youtube_video_innertube import (
     YouTubeBotDetectionError,
     YouTubeVideoUnavailableError,
+    YouTubeVideoUpcomingError,
+)
+from scrape_exchange.youtube.upcoming import (
+    UpcomingPolicy,
+    clear_upcoming_count,
+    defer_upcoming,
+    release_loop,
+    scheduled_ts_from_text,
+    upcoming_policy_from_settings,
 )
 from scrape_exchange.backlog_server_queue import (
     BacklogServerVideoScrapeQueue,
@@ -170,7 +180,6 @@ _ERROR_PATTERNS: list[tuple[str, list[str]]] = [
         'sign in to confirm your age',
         "available to this channel's members on level",
         'members-only content',
-        'this live event will begin in',
         'this live event has ended',
         'live stream recording is not available',
         'music premium',
@@ -183,9 +192,10 @@ _ERROR_PATTERNS: list[tuple[str, list[str]]] = [
         'uploader',
         'offline.',
     ]),
-    ('premiere', [
-        'premieres',
-        'premiere',
+    ('upcoming', [
+        'premieres in',
+        'premiere will begin',
+        'this live event will begin in',
     ]),
     ('transient', [
         'offline',
@@ -275,6 +285,8 @@ def _classify_scrape_error(exc: BaseException) -> str:
 
     if isinstance(exc, YouTubeBotDetectionError):
         return 'bot_detection'
+    if isinstance(exc, YouTubeVideoUpcomingError):
+        return 'upcoming'
     if isinstance(exc, YouTubeVideoUnavailableError):
         return 'unavailable'
     if _is_bind_failure(exc):
@@ -295,7 +307,7 @@ _TRANSIENT_REASONS: frozenset[str] = frozenset({
     'rate_limit', 'transient', 'bind_failed', 'bot_detection',
 })
 _UNAVAILABLE_REASONS: frozenset[str] = frozenset({
-    'unavailable', 'premiere',
+    'unavailable',
 })
 
 
@@ -800,6 +812,43 @@ def _max_rate_limit_wait(settings: 'VideoSettings') -> float | None:
     return wait if wait > 0 else None
 
 
+async def _defer_upcoming_or_give_up(
+    exc: BaseException,
+    *,
+    video_id: str,
+    queue: VideoScrapeQueue,
+    redis: aioredis.Redis | None,
+    settings: 'VideoSettings',
+    upcoming_policy: UpcomingPolicy | None,
+) -> None:
+    '''
+    Hand an upcoming scrape failure to the defer path.
+
+    The scheduled start comes from the exception when InnerTube
+    raised it, otherwise from the yt-dlp message text. The policy is
+    built once per worker, but is built here when a caller (a test or
+    an older call path) did not supply one. The outcome returned by
+    :func:`~scrape_exchange.youtube.upcoming.defer_upcoming` labels
+    the ``VIDEO_QUEUE_OUTCOMES`` counter.
+    '''
+
+    now: float = time.time()
+    policy: UpcomingPolicy = (
+        upcoming_policy
+        if upcoming_policy is not None
+        else upcoming_policy_from_settings(settings)
+    )
+    scheduled_ts: int | None
+    if isinstance(exc, YouTubeVideoUpcomingError):
+        scheduled_ts = exc.scheduled_ts
+    else:
+        scheduled_ts = scheduled_ts_from_text(str(exc), now)
+    outcome: str = await defer_upcoming(
+        redis, queue, video_id, scheduled_ts, policy, now,
+    )
+    VIDEO_QUEUE_OUTCOMES.labels(outcome=outcome).inc()
+
+
 async def _scrape_one_queued(
     video_id: str,
     *,
@@ -809,18 +858,25 @@ async def _scrape_one_queued(
     creator_map_backend: CreatorMap,
     channel_context: VideoQueueChannelContext | None = None,
     redis: aioredis.Redis | None = None,
+    upcoming_policy: UpcomingPolicy | None = None,
     exchange_client: ExchangeClient | None = None,
     exchange_username: str | None = None,
 ) -> None:
     '''Scrape one queued video with the hybrid retry contract.
 
-    - Success: ``queue.complete(video_id)``.
+    - Success: ``queue.complete(video_id)``, then the deferral
+      counter is cleared.
     - Transient reasons (rate_limit / transient / bind_failed /
       bot_detection) retry up to
       ``video_transient_max_attempts`` with ``bump_attempts``
       between each; exhaustion marks FAILED.
-    - Unavailable reasons (unavailable / premiere) mark
-      UNAVAILABLE immediately.
+    - An upcoming reason goes through
+      :func:`~scrape_exchange.youtube.upcoming.defer_upcoming`:
+      the video joins the delayed set and is marked UNAVAILABLE with
+      reason ``upcoming``, or is given up on after too many
+      deferrals. If Dragonfly is unreachable it is not marked at
+      all, so its lease expires and it is retried.
+    - Other unavailable reasons mark UNAVAILABLE immediately.
     - Anything else marks FAILED immediately.
 
     A proxy is selected per attempt when ``proxies`` is non-empty.
@@ -853,6 +909,7 @@ async def _scrape_one_queued(
             if not forced:
                 METRIC_UPLOADED_LOOKUPS.labels(outcome='hit').inc()
                 await queue.complete(video_id)
+                await clear_upcoming_count(redis, video_id)
                 VIDEO_QUEUE_OUTCOMES.labels(outcome='scraped').inc()
                 return
             METRIC_UPLOADED_LOOKUPS.labels(outcome='forced').inc()
@@ -981,6 +1038,16 @@ async def _scrape_one_queued(
                         .video_transient_backoff_seconds,
                     )
                 continue
+            if reason == 'upcoming':
+                await _defer_upcoming_or_give_up(
+                    exc,
+                    video_id=video_id,
+                    queue=queue,
+                    redis=redis,
+                    settings=settings,
+                    upcoming_policy=upcoming_policy,
+                )
+                return
             if reason in _UNAVAILABLE_REASONS:
                 await queue.mark(
                     video_id,
@@ -1002,6 +1069,7 @@ async def _scrape_one_queued(
             return
         else:
             await queue.complete(video_id)
+            await clear_upcoming_count(redis, video_id)
             METRIC_SCRAPES_COMPLETED.labels(
                 platform='youtube',
                 scraper='video_scraper',
@@ -1143,6 +1211,9 @@ async def _queue_driven_loop(
     buffer_size: int = max(
         settings.video_queue_batch, concurrency,
     )
+    upcoming_policy: UpcomingPolicy = upcoming_policy_from_settings(
+        settings,
+    )
     inflight: asyncio.Queue[VideoScrapeQueueEntry] = asyncio.Queue(
         maxsize=buffer_size,
     )
@@ -1177,6 +1248,7 @@ async def _queue_driven_loop(
                     creator_map_backend=creator_map_backend,
                     channel_context=entry.channel,
                     redis=redis,
+                    upcoming_policy=upcoming_policy,
                     exchange_client=exchange_client,
                     exchange_username=exchange_username,
                 )
@@ -1224,6 +1296,13 @@ async def _queue_driven_loop(
             for i in range(concurrency)
         ],
     ]
+    if redis is not None:
+        tasks.append(
+            asyncio.create_task(
+                release_loop(redis, queue, upcoming_policy),
+                name='video-upcoming-release',
+            ),
+        )
     try:
         await asyncio.gather(*tasks)
     finally:
@@ -1524,6 +1603,64 @@ class VideoSettings(YouTubeScraperSettings):
         description=(
             'Seconds the worker waits before retrying a video '
             'that hit a transient failure.'
+        ),
+    )
+    video_upcoming_rescrape_delay_seconds: int = Field(
+        default=86400,
+        ge=0,
+        validation_alias=AliasChoices(
+            'VIDEO_UPCOMING_RESCRAPE_DELAY_SECONDS',
+            'video_upcoming_rescrape_delay_seconds',
+        ),
+        description=(
+            'How long (seconds) to wait after a premiere or live '
+            'stream is scheduled to start before scraping it again. '
+            'The default (86400, one day) gives the broadcast time to '
+            'finish and the recording to settle. The video is not '
+            'scraped before this, and it is not lost in the meantime.'
+        ),
+    )
+    video_upcoming_unknown_retry_seconds: int = Field(
+        default=604800,
+        ge=1,
+        validation_alias=AliasChoices(
+            'VIDEO_UPCOMING_UNKNOWN_RETRY_SECONDS',
+            'video_upcoming_unknown_retry_seconds',
+        ),
+        description=(
+            'How long (seconds) to wait before retrying an upcoming '
+            'video whose scheduled start time YouTube did not give '
+            'us. The default (604800, seven days) avoids retrying '
+            'the same video every few minutes.'
+        ),
+    )
+    video_upcoming_max_deferrals: int = Field(
+        default=5,
+        ge=1,
+        validation_alias=AliasChoices(
+            'VIDEO_UPCOMING_MAX_DEFERRALS',
+            'video_upcoming_max_deferrals',
+        ),
+        description=(
+            'How many times one video may be deferred before the '
+            'scraper gives up and marks it unavailable. Stops a video '
+            'that is perpetually "about to start" from being deferred '
+            'forever.'
+        ),
+    )
+    video_upcoming_release_interval_seconds: int = Field(
+        default=60,
+        ge=1,
+        validation_alias=AliasChoices(
+            'VIDEO_UPCOMING_RELEASE_INTERVAL_SECONDS',
+            'video_upcoming_release_interval_seconds',
+        ),
+        description=(
+            'How often (seconds) each video scraper checks the '
+            'deferred set for upcoming videos that are now due to be '
+            'scraped again. The default is one minute; each check '
+            'adds up to 15 seconds of jitter so workers do not all '
+            'check at once.'
         ),
     )
     video_num_processes: int = Field(

@@ -26,6 +26,37 @@ enum Cmd {
     Verify(VerifyArgs),
     /// Mark exported IDs `uploaded` in a stopped queue directory.
     MarkUploaded(MarkUploadedArgs),
+    /// Time how long a stopped queue directory takes to open.
+    BenchOpen(BenchOpenArgs),
+}
+
+#[derive(clap::Args)]
+struct BenchOpenArgs {
+    /// Queue directory, e.g. /data/youtube_video. The server must not
+    /// be running on it.
+    #[arg(long)]
+    dir: std::path::PathBuf,
+}
+
+fn bench_open(a: &BenchOpenArgs) -> anyhow::Result<()> {
+    if !a.dir.join("CHECKPOINT").exists() {
+        anyhow::bail!("no queue at {:?}", a.dir);
+    }
+    let started: std::time::Instant = std::time::Instant::now();
+    let q: Queue = Queue::open(&a.dir, default_params())?;
+    let seconds: f64 = started.elapsed().as_secs_f64();
+    println!("replayed={} seconds={seconds:.1}", q.replayed());
+    Ok(())
+}
+
+fn default_params() -> backlog_server::queue::QueueParams {
+    backlog_server::queue::QueueParams {
+        lease_default: std::time::Duration::from_secs(1800),
+        pop_scan_limit: 100_000,
+        compaction_interval: std::time::Duration::from_secs(3600),
+        compaction_delta_entries: 10_000_000,
+        compaction_pacing: Default::default(),
+    }
 }
 
 #[derive(clap::Args)]
@@ -41,14 +72,7 @@ fn verify(a: &VerifyArgs) -> anyhow::Result<()> {
     if !dir.join("CHECKPOINT").exists() {
         anyhow::bail!("no queue at {dir:?}");
     }
-    let defaults = backlog_server::queue::QueueParams {
-        lease_default: std::time::Duration::from_secs(1800),
-        pop_scan_limit: 100_000,
-        compaction_interval: std::time::Duration::from_secs(3600),
-        compaction_delta_entries: 10_000_000,
-        compaction_pacing: Default::default(),
-    };
-    let q: Queue = Queue::open(&dir, defaults)?;
+    let q: Queue = Queue::open(&dir, default_params())?;
     q.verify_base()?;
     let i: QueueInfo = q.info();
     let mut out = serde_json::Map::new();
@@ -111,6 +135,10 @@ async fn main() -> ExitCode {
         Cmd::Verify(a) => {
             init_logging("info", true);
             exit(verify(&a))
+        }
+        Cmd::BenchOpen(a) => {
+            init_logging("info", true);
+            exit(bench_open(&a))
         }
         Cmd::MarkUploaded(a) => {
             init_logging("info", true);

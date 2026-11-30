@@ -112,6 +112,22 @@ class YouTubeVideoUnavailableError(RuntimeError):
     nothing to save and retrying will not help.'''
 
 
+class YouTubeVideoUpcomingError(RuntimeError):
+    '''InnerTube PLAYER described an upcoming premiere or a scheduled
+    live stream. Nothing worth saving exists until it has aired, so
+    the video is deferred rather than marked unavailable. This is a
+    sibling of :class:`YouTubeVideoUnavailableError`, not a
+    subclass: an upcoming video will be scraped again later.'''
+
+    def __init__(self, video_id: str, scheduled_ts: int | None) -> None:
+        super().__init__(
+            f'video_id={video_id} is upcoming, '
+            f'scheduled_ts={scheduled_ts}'
+        )
+        self.video_id: str = video_id
+        self.scheduled_ts: int | None = scheduled_ts
+
+
 # Wall-clock safety net for a single innertube player/next call. The
 # inner sync HTTP stack (httpx2) is supposed to enforce its
 # own timeouts, but on 2026-05-17 both video scrapers (scraper001 +
@@ -524,6 +540,9 @@ class InnerTubeVideoParser:
         '''
         self = InnerTubeVideoParser(video, innertube, proxy)
         limiter: YouTubeRateLimiter = YouTubeRateLimiter.get()
+        # Imported here rather than at module scope because upcoming.py
+        # imports YouTubeVideoUpcomingError from this module.
+        from .upcoming import raise_if_upcoming
 
         _PLAYER_PENALTY_INITIAL: float = 4.0
         _PLAYER_PENALTY_MAX: float = 300.0
@@ -729,6 +748,7 @@ class InnerTubeVideoParser:
             )
         await limiter.report_proxy_result(proxy, True)
         limiter.report_api_success(proxy, YouTubeCallType.PLAYER)
+        raise_if_upcoming(video.video_id, player_data, time.time())
         _raise_if_unavailable(video.video_id, player_data)
         InnerTubeVideoParser._apply_player_data(video, player_data)
 

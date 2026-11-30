@@ -72,10 +72,12 @@ pub enum Reason {
     RateLimitWait = 7,
     RetriesExhausted = 8,
     Operator = 9,
+    /// An upcoming premiere or live stream, deferred until it airs.
+    Upcoming = 10,
     Other = 15,
 }
 
-const REASONS: [Reason; 11] = [
+const REASONS: [Reason; 12] = [
     Reason::None,
     Reason::RateLimit,
     Reason::Transient,
@@ -86,6 +88,7 @@ const REASONS: [Reason; 11] = [
     Reason::RateLimitWait,
     Reason::RetriesExhausted,
     Reason::Operator,
+    Reason::Upcoming,
     Reason::Other,
 ];
 
@@ -102,6 +105,7 @@ impl Reason {
             Reason::RateLimitWait => "rate_limit_wait",
             Reason::RetriesExhausted => "retries_exhausted",
             Reason::Operator => "operator",
+            Reason::Upcoming => "upcoming",
             Reason::Other => "other",
         }
     }
@@ -174,6 +178,15 @@ mod tests {
             "retries_exhausted"
         );
         assert_eq!(Reason::from_name("none"), Reason::None);
+    }
+
+    #[test]
+    fn upcoming_reason_round_trips() {
+        assert_eq!(Reason::from_name("upcoming"), Reason::Upcoming);
+        assert_eq!(Reason::Upcoming.name(), "upcoming");
+        assert_eq!(Reason::Upcoming as u8, 10);
+        let m: Meta = Meta::new(State::Unavailable, false, Reason::Upcoming);
+        assert_eq!(m.reason(), Reason::Upcoming);
     }
 
     #[test]

@@ -1,0 +1,118 @@
+{
+  "playabilityStatus": {
+    "status": "LIVE_STREAM_OFFLINE",
+    "reason": "This live event will begin in 2 days.",
+    "playableInEmbed": true,
+    "liveStreamability": {
+      "liveStreamabilityRenderer": {
+        "videoId": "d-0XZDWUat0",
+        "offlineSlate": {
+          "liveStreamOfflineSlateRenderer": {
+            "scheduledStartTime": "1796173200",
+            "mainText": {
+              "runs": [
+                {
+                  "text": "Live in "
+                },
+                {
+                  "text": "2 days"
+                }
+              ]
+            },
+            "subtitleText": {
+              "runs": [
+                {
+                  "text": "December 1 at 8:00 PM GMT-5"
+                }
+              ]
+            },
+            "thumbnail": {
+              "thumbnails": [
+                {
+                  "url": "https://i.ytimg.com/vi/d-0XZDWUat0/default.jpg?v=6a9189b7",
+                  "width": 120,
+                  "height": 90
+                },
+                {
+                  "url": "https://i.ytimg.com/vi/d-0XZDWUat0/mqdefault.jpg?v=6a9189b7",
+                  "width": 320,
+                  "height": 180
+                },
+                {
+                  "url": "https://i.ytimg.com/vi/d-0XZDWUat0/hqdefault.jpg?v=6a9189b7",
+                  "width": 480,
+                  "height": 360
+                },
+                {
+                  "url": "https://i.ytimg.com/vi/d-0XZDWUat0/sddefault.jpg?v=6a9189b7",
+                  "width": 640,
+                  "height": 480
+                }
+              ]
+            },
+            "offlineSlateStyle": "OFFLINE_SLATE_STYLE_ABSTRACT"
+          }
+        },
+        "pollDelayMs": "30000"
+      }
+    },
+    "pictureInPicture": {
+      "pictureInPictureRenderer": {
+        "pictureInPictureStyleConfig": {
+          "enableScrubbing": true,
+          "enableNavigationControls": true
+        },
+        "pictureInPicturePlayability": "PICTURE_IN_PICTURE_PLAYABILITY_SHOPPING"
+      }
+    },
+    "miniplayer": {
+      "miniplayerRenderer": {
+        "playbackMode": "PLAYBACK_MODE_ALLOW",
+        "enableStashedPlayback": false
+      }
+    }
+  },
+  "videoDetails": {
+    "videoId": "d-0XZDWUat0",
+    "title": "Edina City Council Meeting / Dec. 1, 2026",
+    "lengthSeconds": "0",
+    "channelId": "UC_ECy0vAz0OVYsugPVe71ug",
+    "isOwnerViewing": false,
+    "shortDescription": "Comments will not be moderated during this meeting.",
+    "isCrawlable": true,
+    "thumbnail": {
+      "thumbnails": [
+        {
+          "url": "https://i.ytimg.com/vi/d-0XZDWUat0/default.jpg?v=6a9189b7",
+          "width": 120,
+          "height": 90
+        },
+        {
+          "url": "https://i.ytimg.com/vi/d-0XZDWUat0/mqdefault.jpg?v=6a9189b7",
+          "width": 320,
+          "height": 180
+        },
+        {
+          "url": "https://i.ytimg.com/vi/d-0XZDWUat0/hqdefault.jpg?v=6a9189b7",
+          "width": 480,
+          "height": 360
+        },
+        {
+          "url": "https://i.ytimg.com/vi/d-0XZDWUat0/sddefault.jpg?v=6a9189b7",
+          "width": 640,
+          "height": 480
+        }
+      ]
+    },
+    "isUpcoming": true,
+    "allowRatings": true,
+    "viewCount": "0",
+    "author": "Edina TV",
+    "isLowLatencyLiveStream": false,
+    "isPrivate": false,
+    "isUnpluggedCorpus": false,
+    "latencyClass": "MDE_STREAM_OPTIMIZATIONS_RENDERER_LATENCY_NORMAL",
+    "isLiveContent": true,
+    "isTvfilmVideo": false
+  }
+}
