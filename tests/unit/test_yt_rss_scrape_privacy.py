@@ -132,7 +132,8 @@ class TestWriteChannelMarker(unittest.IsolatedAsyncioTestCase):
             _record(3), _settings(self.tmp), marker_suffix='.low_subs',
         )
         base: Path = Path(self.tmp) / f'channel-rss-{CHANNEL_ID}.json.br'
-        self.assertTrue(Path(f'{base}.low_subs').exists())
+        self.assertTrue((base.parent / 'marked'
+                         / f'{base.name}.low_subs').exists())
         self.assertFalse(base.exists())
 
 

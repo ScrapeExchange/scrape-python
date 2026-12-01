@@ -26,6 +26,7 @@ import aiofiles.os
 import orjson
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -136,6 +137,10 @@ UNKNOWN_CHANNEL_SUFFIX: str = '.unknown_channel'
 
 COMPRESSED_JSON_SUFFIX: str = '.json.br'
 
+# Payloads retained for inspection/rechecks, outside upload directory scans.
+MARKED_DIRECTORY: str = 'marked'
+FAILED_PAYLOAD_SUFFIXES: tuple[str, ...] = (LOW_SUBS_SUFFIX, '.invalid')
+
 # Why a rejected asset was rejected, written beside it in rejected/.
 _REASON_SUFFIX: str = '.reason.json'
 
@@ -150,12 +155,23 @@ MARKER_SUFFIXES: tuple[str, ...] = (
 )
 
 
+@dataclass
+class FailedMarkerMigration:
+    '''Counts from a streaming marker migration (dry-run by default).'''
+
+    scanned: int = 0
+    candidates: int = 0
+    moved: int = 0
+    conflicts: int = 0
+
+
 class AssetFileManagement:
     '''
     Manages scraped-asset files stored under a base directory.
 
     :param base_dir: Root directory where scraping tools write their output.
-        A subdirectory named 'uploaded' is created here automatically.
+        The uploaded/, rejected/ and marked/ subdirectories are created
+        automatically. Retained .low_subs/.invalid payloads go in marked/.
     :param prefix_rankings: Optional mapping of content-type group names to
         an ordered list of filename prefixes, from least preferred to most
         preferred.  When omitted the module-level DEFAULT_PREFIX_RANKINGS are
@@ -188,6 +204,8 @@ class AssetFileManagement:
         # of files the base directory holds.
         self.rejected_dir: Path = self.base_dir / 'rejected'
         self.rejected_dir.mkdir(parents=True, exist_ok=True)
+        self.marked_dir: Path = self.base_dir / MARKED_DIRECTORY
+        self.marked_dir.mkdir(parents=True, exist_ok=True)
 
         self.prefix_rankings: dict[str, list[str]] = (
             prefix_rankings
@@ -292,6 +310,73 @@ class AssetFileManagement:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def storage_path(base_dir: str | Path, filename: str) -> Path:
+        '''Destination for a new asset or retained marker payload.'''
+        directory: Path = Path(base_dir)
+        if filename.endswith(FAILED_PAYLOAD_SUFFIXES):
+            directory /= MARKED_DIRECTORY
+        return directory / filename
+
+    @classmethod
+    def resolve_path(cls, base_dir: str | Path, filename: str) -> Path:
+        '''Find an asset, also accepting legacy base-directory markers.'''
+        path: Path = cls.storage_path(base_dir, filename)
+        legacy: Path = Path(base_dir) / filename
+        if path != legacy and not path.exists() and legacy.exists():
+            return legacy
+        return path
+
+    @classmethod
+    def migrate_failed_markers(
+        cls, base_dir: str | Path, *, apply: bool = False,
+        limit: int | None = None,
+    ) -> FailedMarkerMigration:
+        '''Move legacy retained payloads without overwriting destinations.
+
+        Dry-run creates no directories. Limit counts directory entries,
+        so a sample is bounded even when few files are markers. Run with
+        writers stopped: linking then unlinking preserves bytes/mtime and
+        refuses destination collisions, but is not a writer transaction.
+        '''
+        if limit is not None and limit < 1:
+            raise ValueError('limit must be positive')
+        result: FailedMarkerMigration = FailedMarkerMigration()
+        entry: os.DirEntry[str]
+        with os.scandir(base_dir) as entries:
+            for entry in entries:
+                if limit is not None and result.scanned >= limit:
+                    break
+                result.scanned += 1
+                if (
+                    not entry.name.endswith(FAILED_PAYLOAD_SUFFIXES)
+                    or not entry.is_file(follow_symlinks=False)
+                ):
+                    continue
+                result.candidates += 1
+                destination: Path = cls.storage_path(base_dir, entry.name)
+                if not apply:
+                    if os.path.lexists(destination):
+                        result.conflicts += 1
+                    continue
+                destination.parent.mkdir(exist_ok=True)
+                try:
+                    os.link(entry.path, destination, follow_symlinks=False)
+                except FileExistsError:
+                    # Resume a run interrupted between link and unlink.
+                    if (
+                        destination.is_symlink()
+                        or not os.path.samefile(entry.path, destination)
+                    ):
+                        result.conflicts += 1
+                        continue
+                except FileNotFoundError:
+                    # Another process already moved/removed the source.
+                    continue
+                os.unlink(entry.path)
+                result.moved += 1
+        return result
 
     def sync_with_uploaded(self, filename: str) -> bool:
         '''
@@ -664,16 +749,18 @@ class AssetFileManagement:
 
     async def read_file(self, filename: str) -> dict:
         '''
-        Read a brotli-compressed JSON file from the base directory.
+        Read an asset or retained marker, accepting legacy marker paths.
 
-        :param filename: Bare filename to read (must exist in base_dir).
+        :param filename: Bare filename to read.
         :returns: Deserialised content as a dict.
         :raises FileNotFoundError: If the file does not exist in base_dir.
         :raises brotli.error: If decompression fails.
         :raises orjson.JSONDecodeError: If the decompressed content is not
             valid JSON.
         '''
-        return await self._read_path(self.base_dir / filename)
+        return await self._read_path(
+            self.resolve_path(self.base_dir, filename),
+        )
 
     async def read_uploaded(self, filename: str) -> dict:
         '''
@@ -699,7 +786,8 @@ class AssetFileManagement:
     async def write_file(self, filename: str, data: dict) -> None:
         '''
         Serialise *data* to JSON, compress with brotli, and write the result
-        to *filename* inside the base directory.  After writing, any file in
+        to *filename*. Retained .low_subs/.invalid payloads go in marked/;
+        other files go in the base directory. After writing, any file in
         the base or uploaded directory that has the same content identifier but
         a lower-ranked prefix, or the same prefix in the uploaded directory,
         is deleted if its modification time is older than the file just
@@ -710,7 +798,7 @@ class AssetFileManagement:
         :param data: Dict to serialise and store.
         :raises OSError: If the file cannot be written.
         '''
-        path: Path = self.base_dir / filename
+        path: Path = self.storage_path(self.base_dir, filename)
         await brotli_write_async(path, data)
         if self.is_marker(filename):
             # Marker files (.failed/.not_found/.unresolved) have the lowest
@@ -799,7 +887,7 @@ class AssetFileManagement:
 
     async def delete(self, filename: str, fail_ok: bool = True) -> None:
         '''
-        Delete *filename* from the base directory.
+        Delete an asset or retained marker, accepting legacy marker paths.
 
         :param filename: Bare filename (no directory component) inside
             ``base_dir`` to remove.
@@ -811,7 +899,9 @@ class AssetFileManagement:
         :raises OSError: If the underlying ``unlink`` fails and *fail_ok* is
             ``True``.
         '''
-        await self._delete_path(self.base_dir / filename, fail_ok)
+        await self._delete_path(
+            self.resolve_path(self.base_dir, filename), fail_ok,
+        )
 
     async def delete_uploaded(self, filename: str,
                               fail_ok: bool = True) -> None:
@@ -1091,8 +1181,8 @@ class AssetFileManagement:
 
     async def mark_invalid(self, filename: str) -> str:
         '''
-        Rename *filename* in the base directory by appending
-        ``.invalid`` so future runs recognise it as a previously
+        Move *filename* into marked/ with ``.invalid`` appended, so
+        future runs recognise it as a previously
         scraped record that failed client-side schema validation.
 
         Used by the YouTube scrapers when a record fails
@@ -1110,7 +1200,7 @@ class AssetFileManagement:
     async def _rename_with_suffix(self, filename: str, suffix: str) -> str:
         new_name: str = f'{filename}{suffix}'
         src: Path = self.base_dir / filename
-        dst: Path = self.base_dir / new_name
+        dst: Path = self.storage_path(self.base_dir, new_name)
         os.rename(src, dst)
         os.chmod(dst, WORLD_READABLE_FILE_MODE)
         logger.debug(
@@ -1154,9 +1244,9 @@ class AssetFileManagement:
 
     def marker_path(self, name: str, suffix: str) -> Path:
         '''
-        Return the base-directory path where a marker file for *name* with
-        *suffix* would live. Does **not** create the file; callers who want
-        to touch the marker should use :meth:`mark_not_found` or
+        Return the path where a marker file for *name* with *suffix*
+        lives, including legacy markers. Does **not** create the file;
+        callers who want to touch it should use :meth:`mark_not_found` or
         :meth:`mark_unresolved`.
 
         :param name: Bare prefix+identifier (e.g. ``channel-UCxyz``).
@@ -1171,7 +1261,7 @@ class AssetFileManagement:
                 f'{suffix!r} is not a recognized marker suffix '
                 f'(must be one of {MARKER_SUFFIXES})'
             )
-        return self.base_dir / filename
+        return self.resolve_path(self.base_dir, filename)
 
     async def _touch_marker(self, marker_filename: str,
                             content: str | None) -> Path:
@@ -1188,7 +1278,7 @@ class AssetFileManagement:
                 f'{marker_filename!r} is not a marker filename '
                 f'(must end with one of {MARKER_SUFFIXES})'
             )
-        path: Path = self.base_dir / marker_filename
+        path: Path = self.storage_path(self.base_dir, marker_filename)
         with open(path, 'w') as f:
             if content is not None:
                 f.write(content)

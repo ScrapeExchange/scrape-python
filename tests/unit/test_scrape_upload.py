@@ -739,7 +739,7 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(result)
             self.assertFalse((Path(tmp) / 'asset-bad.json.br').exists())
             self.assertTrue(
-                (Path(tmp) / 'asset-bad.json.br.invalid').exists(),
+                Path(tmp, 'marked', 'asset-bad.json.br.invalid').exists(),
             )
 
     async def test_recoverable_corrupt_file_uploads_and_rewrites(
@@ -2403,6 +2403,65 @@ class TestPartialBatchInterval(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(await self._drain(settings, target), 1)
         self.assertEqual(len(fake.posts), 1)
+
+    async def test_unchanged_partial_directory_is_not_rescanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fm: AssetFileManagement = AssetFileManagement(tmp)
+            await self._write(fm, 'a', 'b')
+            target: scrape_upload.AssetUploadTarget = self._target(fm)
+            settings: SimpleNamespace = _settings(
+                bulk_batch_size=3, partial_batch_interval_seconds=300.0,
+            )
+            target.upload.last_post_at = scrape_upload.monotonic()
+            with patch.object(
+                scrape_upload.StreamingListing, '_read_chunk',
+                autospec=True,
+                side_effect=scrape_upload.StreamingListing._read_chunk,
+            ) as read:
+                for _ in range(5):
+                    self.assertTrue(await scrape_upload._hold_partial_batch(
+                        settings, target,
+                    ))
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(set(target.upload.pending), {
+                    'asset-a.json.br', 'asset-b.json.br',
+                })
+                await self._write(fm, 'c')
+                self.assertFalse(await scrape_upload._hold_partial_batch(
+                    settings, target,
+                ))
+                self.assertEqual(read.call_count, 2)
+
+    async def test_candidate_timestamp_covers_whole_listing_pass(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fm: AssetFileManagement = AssetFileManagement(tmp)
+            target: scrape_upload.AssetUploadTarget = self._target(fm)
+            target.upload.listing = scrape_upload.StreamingListing(tmp)
+            next_chunk: AsyncMock = AsyncMock(side_effect=[
+                (['asset-a.json.br'], False),
+                ([], True),
+                (['asset-a.json.br', 'asset-b.json.br'], True),
+            ])
+            with patch.object(target.upload.listing, 'next_chunk',
+                              next_chunk):
+                self.assertEqual(
+                    await scrape_upload._count_upload_candidates(target, 1),
+                    1,
+                )
+                # This arrival is behind the iterator's cursor. A later
+                # chunk must not overwrite the timestamp of the pass.
+                await self._write(fm, 'b')
+                self.assertEqual(
+                    await scrape_upload._count_upload_candidates(target, 3),
+                    1,
+                )
+                self.assertEqual(
+                    await scrape_upload._count_upload_candidates(target, 3),
+                    2,
+                )
+                self.assertEqual(next_chunk.await_count, 3)
 
     async def test_partial_batch_waits_for_interval(self) -> None:
         fake: FakeBulkExchange = FakeBulkExchange()

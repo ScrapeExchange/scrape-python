@@ -22,6 +22,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from scrape_exchange.file_management import (
     COMPRESSED_JSON_SUFFIX,
+    MARKED_DIRECTORY,
     VIDEO_ID_RE,
     VIDEO_MIN_FILE_PREFIX,
     VIDEO_YTDLP_FILE_PREFIX,
@@ -137,18 +138,26 @@ def extract_invalid_video_id(filename: str) -> str | None:
 def iter_video_invalid_files(video_dir: Path) -> Iterator[os.DirEntry[str]]:
     '''Yield candidate invalid video files without materialising a list.'''
 
-    with os.scandir(video_dir) as entries:
-        for entry in entries:
-            if not entry.name.startswith('video-'):
-                continue
-            if not entry.name.endswith(INVALID_SUFFIX):
-                continue
-            try:
-                if not entry.is_file():
+    directory: Path
+    for directory in (video_dir, video_dir / MARKED_DIRECTORY):
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            if directory == video_dir:
+                raise
+            continue
+        with entries:
+            for entry in entries:
+                if not entry.name.startswith('video-'):
                     continue
-            except OSError:
-                continue
-            yield entry
+                if not entry.name.endswith(INVALID_SUFFIX):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                yield entry
 
 
 def cleanup_invalid_files(

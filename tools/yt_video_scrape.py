@@ -32,6 +32,7 @@ from scrape_exchange.brotli import brotli_read_async
 from scrape_exchange.file_management import (
     COMPRESSED_JSON_SUFFIX,
     AssetFileManagement,
+    MARKED_DIRECTORY,
     LOW_SUBS_SUFFIX,
     UNKNOWN_CHANNEL_SUFFIX,
     VIDEO_MIN_FILE_PREFIX as VIDEO_MIN_PREFIX,
@@ -571,7 +572,7 @@ class _LowSubsVideoRecheck:
     async def _load(self, name: str) -> YouTubeVideo | None:
         try:
             data: dict = await brotli_read_async(
-                os.path.join(self.video_dir, name),
+                AssetFileManagement.resolve_path(self.video_dir, name),
             )
             return YouTubeVideo.from_dict(data)
         except Exception as exc:  # noqa: BLE001 - counted as an error
@@ -583,7 +584,7 @@ class _LowSubsVideoRecheck:
             return None
 
     def _drop(self, name: str) -> None:
-        os.remove(os.path.join(self.video_dir, name))
+        os.remove(AssetFileManagement.resolve_path(self.video_dir, name))
         self.index.remove([name])
 
     async def handle(
@@ -688,15 +689,26 @@ async def recheck_low_subs_videos(
         )
         index.start_scan()
         batch: list[str] = []
-        with os.scandir(video_dir) as entries:
-            entry: os.DirEntry
-            for entry in entries:
-                if _split_low_subs_name(entry.name) is None:
-                    continue
-                batch.append(entry.name)
-                if len(batch) >= _RECHECK_BATCH:
-                    await recheck.scan_batch(batch)
-                    batch = []
+        directory: str
+        for directory in (
+            video_dir, os.path.join(video_dir, MARKED_DIRECTORY),
+        ):
+            try:
+                entries = os.scandir(directory)
+            except FileNotFoundError:
+                continue
+            with entries:
+                entry: os.DirEntry[str]
+                for entry in entries:
+                    if (
+                        _split_low_subs_name(entry.name) is None
+                        or not entry.is_file(follow_symlinks=False)
+                    ):
+                        continue
+                    batch.append(entry.name)
+                    if len(batch) >= _RECHECK_BATCH:
+                        await recheck.scan_batch(batch)
+                        batch = []
         await recheck.scan_batch(batch)
         index.prune_unseen()
         await recheck.release_channels()
@@ -1064,7 +1076,7 @@ async def _scrape_one_queued(
                 last_error=reason,
             )
             VIDEO_QUEUE_OUTCOMES.labels(
-                outcome='failed',
+                outcome='marked',
             ).inc()
             return
         else:
@@ -1092,7 +1104,7 @@ async def _scrape_one_queued(
             f'{last_reason}'
         ),
     )
-    VIDEO_QUEUE_OUTCOMES.labels(outcome='failed').inc()
+    VIDEO_QUEUE_OUTCOMES.labels(outcome='marked').inc()
 
 
 async def _pop_entries_resilient(

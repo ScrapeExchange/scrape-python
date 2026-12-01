@@ -44,7 +44,7 @@ from yt_dlp.utils import DownloadError
 # class attribute, do the import lazily inside the function body.
 
 from ..brotli import brotli_read_async, brotli_write_async
-from ..file_management import atomic_write_bytes
+from ..file_management import AssetFileManagement, atomic_write_bytes
 from ..util import convert_number_string
 
 from .youtube_format import YouTubeFormat
@@ -906,7 +906,7 @@ class YouTubeVideo:
 
         :param save_dir: Directory to save the JSON file in
         :param marker_suffix: appended after ``.json[.br]``, e.g.
-            ``.low_subs``, to keep the file on disk without uploading it
+            ``.low_subs``, to keep the file in marked/ without uploading it
         :returns: (none)
         :raises: (none)
         '''
@@ -917,6 +917,11 @@ class YouTubeVideo:
         filename: str = YouTubeVideo.get_filepath(
             self.video_id, save_dir, filename_prefix, compressed
         ) + marker_suffix
+        filename = str(AssetFileManagement.storage_path(
+            save_dir, os.path.basename(filename),
+        ))
+        if marker_suffix:
+            os.makedirs(os.path.dirname(filename), exist_ok=True)
 
         if not overwrite and os.path.exists(filename):
             raise FileExistsError(f'File {filename} already exists')

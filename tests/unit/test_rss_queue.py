@@ -73,6 +73,23 @@ class TestFileCreatorQueuePopulate(
     unittest.IsolatedAsyncioTestCase,
 ):
 
+    async def test_marked_sentinels_are_found_by_snapshot_and_fallback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fm: AssetFileManagement = _make_fm(tmp)
+            marker: Path = Path(tmp, 'marked', 'channel-missing.not_found')
+            marker.touch()
+            legacy: Path = Path(tmp, 'channel-UCmissing.unresolved')
+            legacy.touch()
+            self.assertEqual(
+                creator_queue._load_skip_creator_markers(fm),
+                {marker.name, legacy.name},
+            )
+            self.assertTrue(creator_queue._should_skip_creator(
+                'missing', 'UCother', fm, None,
+            ))
+
     def test_load_skip_markers_filters_directory_snapshot(
         self,
     ) -> None:

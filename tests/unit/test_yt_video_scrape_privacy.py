@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import fakeredis
 
 from scrape_exchange.file_management import (
+    AssetFileManagement,
     VIDEO_MIN_FILE_PREFIX,
     VIDEO_YTDLP_FILE_PREFIX,
 )
@@ -94,10 +95,10 @@ class TestVideoPrivacy(unittest.IsolatedAsyncioTestCase):
     def _path(
         self, suffix: str = '', prefix: str = VIDEO_MIN_FILE_PREFIX,
     ) -> str:
-        return (
-            f'{YouTubeVideo.get_filepath(VIDEO_ID, self.tmp.name, prefix)}'
-            f'{suffix}'
-        )
+        return str(AssetFileManagement.storage_path(
+            self.tmp.name,
+            f'{prefix}{VIDEO_ID}.json.br{suffix}',
+        ))
 
     async def _saved(
         self, prefix: str = VIDEO_MIN_FILE_PREFIX,
@@ -183,6 +184,8 @@ class TestToFileMarkerSuffix(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(path.endswith('.json.br.low_subs'))
             self.assertTrue(os.path.exists(path))
+            self.assertEqual(os.path.dirname(path),
+                             os.path.join(tmp, 'marked'))
 
 
 if __name__ == '__main__':

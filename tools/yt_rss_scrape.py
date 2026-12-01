@@ -1977,10 +1977,11 @@ async def _write_channel(
             },
         )
         return
-    target: Path = (
-        Path(base_dir)
-        / f'{CHANNEL_RSS_FILE_PREFIX}{channel_id}.json.br{marker_suffix}'
+    target: Path = AssetFileManagement.storage_path(
+        base_dir,
+        f'{CHANNEL_RSS_FILE_PREFIX}{channel_id}.json.br{marker_suffix}',
     )
+    target.parent.mkdir(parents=True, exist_ok=True)
     await brotli_write_async(target, record_dict)
 
 

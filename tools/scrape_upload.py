@@ -196,6 +196,9 @@ class TargetUploadState:
     # Set while files wait because a partial batch is held back until
     # partial_batch_interval_seconds after the last POST.
     partial_deferred: bool = False
+    # Directory metadata observed before the last candidate scan. Keep
+    # partial names until files change instead of repeating a whole pass.
+    candidate_mtime_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1683,9 +1686,14 @@ async def _next_upload_names(
                 # flight or gone.
                 if not names:
                     upload.pass_ended = False
+                    upload.candidate_mtime_ns = None
                 break
             chunk: list[str]
             ended: bool
+            if upload.candidate_mtime_ns is None:
+                upload.candidate_mtime_ns = (
+                    target.fm.base_dir.stat().st_mtime_ns
+                )
             chunk, ended = await upload.listing.next_chunk()
             upload.pending.extend(
                 name for name in chunk
@@ -1913,9 +1921,8 @@ async def _count_upload_candidates(
     chunks into the pending queue until at least *want* are found or
     the listing pass ends. Only names are read, no file contents.
 
-    When the pass ends with fewer than *want* names, the pending names
-    are dropped and the next call starts a fresh pass, so files
-    written in the meantime are counted and no name is queued twice.
+    Keep partial candidates after a pass ends. Only restart that pass
+    when directory entries change or in-flight files become available.
 
     :param target: the upload target
     :param want: the number of names that makes a full batch
@@ -1931,6 +1938,24 @@ async def _count_upload_candidates(
     count: int = sum(
         1 for name in upload.pending if name not in upload.in_flight_files
     )
+    if count >= want:
+        return count
+    # Capture before reading: a file arriving during the pass must
+    # invalidate the cache on the next call, even if scandir missed it.
+    mtime_ns: int = target.fm.base_dir.stat().st_mtime_ns
+    if upload.pass_ended:
+        if (
+            upload.candidate_mtime_ns == mtime_ns
+            and not upload.files_released
+        ):
+            return count
+        upload.pending.clear()
+        upload.pass_ended = False
+        upload.files_released = False
+        count = 0
+        upload.candidate_mtime_ns = None
+    if upload.candidate_mtime_ns is None:
+        upload.candidate_mtime_ns = mtime_ns
     while count < want and not upload.pass_ended:
         chunk: list[str]
         ended: bool
@@ -1944,9 +1969,6 @@ async def _count_upload_candidates(
             1 for name in names if name not in upload.in_flight_files
         )
         upload.pass_ended = ended
-    if count < want and upload.pass_ended:
-        upload.pending.clear()
-        upload.pass_ended = False
     return count
 
 
