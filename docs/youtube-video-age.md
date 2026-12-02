@@ -1,6 +1,6 @@
 # YouTube video publication cutoff
 
-The Pydantic setting `video_publish_cutoff` defaults to 2022-01-01. Set
+The Pydantic setting `video_publish_cutoff` defaults to 1970-01-01. Set
 `YOUTUBE_VIDEO_PUBLISH_CUTOFF=YYYY-MM-DD` in the environment. The RSS and
 video scraper CLIs also accept `--video-publish-cutoff YYYY-MM-DD`.
 Configure the same value on the RSS scraper, video scraper and uploader.

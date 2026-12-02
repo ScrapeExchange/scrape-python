@@ -38,7 +38,7 @@ class TestEarlyPublishCutoff(unittest.IsolatedAsyncioTestCase):
             YouTubeScraperSettings.model_fields[
                 'video_publish_cutoff'
             ].default,
-            date(2022, 1, 1),
+            date(1970, 1, 1),
         )
 
     def test_pydantic_cutoff_accepts_cli_and_rejects_invalid_date(self) -> None:
@@ -132,18 +132,19 @@ class TestEarlyPublishCutoff(unittest.IsolatedAsyncioTestCase):
         ):
             await parser.InnerTubeVideoParser.scrape(
                 YouTubeVideo(video_id='dQw4w9WgXcQ'), max_retries=1,
+                video_publish_cutoff=date(2022, 1, 1),
             )
         self.assertEqual(call.await_count, 1)
 
     def test_timezone_and_naive_dates_use_utc_boundary(self) -> None:
         self.assertTrue(is_too_old(datetime.fromisoformat(
-            '2022-01-01T00:30:00+01:00',
+            '1970-01-01T00:30:00+01:00',
         )))
         self.assertFalse(is_too_old(datetime.fromisoformat(
-            '2021-12-31T23:30:00-01:00',
+            '1969-12-31T23:30:00-01:00',
         )))
-        self.assertFalse(is_too_old(datetime(2022, 1, 1)))
-        self.assertTrue(is_too_old(datetime(2021, 12, 31)))
+        self.assertFalse(is_too_old(datetime(1970, 1, 1)))
+        self.assertTrue(is_too_old(datetime(1969, 12, 31)))
 
     async def test_old_video_skips_ytdlp_and_closes_created_client(
         self,
@@ -165,6 +166,7 @@ class TestEarlyPublishCutoff(unittest.IsolatedAsyncioTestCase):
                 await YouTubeVideo.scrape(
                     'dQw4w9WgXcQ', None, None,
                     proxies=['http://localhost:8888'], save_dir='/unused',
+                    video_publish_cutoff=date(2022, 1, 1),
                 )
             ytdlp.assert_not_awaited()
             write.assert_not_awaited()
@@ -174,10 +176,10 @@ class TestEarlyPublishCutoff(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         date: str | None
-        for date in ('2022-01-01T00:00:00Z', None):
+        for date in ('1970-01-01T00:00:00Z', None):
             response: dict = _player(False)
             response['microformat'] = {'playerMicroformatRenderer': {
-                'publishDate': date, 'uploadDate': '2005-01-01',
+                'publishDate': date, 'uploadDate': '1960-01-01',
             }}
             call: AsyncMock = AsyncMock(side_effect=[response, {}])
             with _patched(call, _limiter()):

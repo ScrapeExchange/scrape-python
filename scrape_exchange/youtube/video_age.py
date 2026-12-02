@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from scrape_exchange.video_scrape_queue import VideoScrapeQueue
 
 
-DEFAULT_VIDEO_PUBLISH_CUTOFF: date = date(2022, 1, 1)
+DEFAULT_VIDEO_PUBLISH_CUTOFF: date = date(1970, 1, 1)
 TOO_OLD_KEY: str = 'youtube:video:too_old'
 
 
