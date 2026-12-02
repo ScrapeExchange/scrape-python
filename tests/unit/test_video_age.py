@@ -95,6 +95,16 @@ class TestEarlyPublishCutoff(unittest.IsolatedAsyncioTestCase):
                 video_publish_cutoff=date(2020, 1, 1),
             )
         self.assertEqual(call.await_count, 2)
+        call = AsyncMock(side_effect=[response, {}])
+        with (
+            _patched(call, _limiter()),
+            self.assertRaises(YouTubeVideoTooOldError),
+        ):
+            await parser.InnerTubeVideoParser.scrape(
+                YouTubeVideo(video_id='dQw4w9WgXcQ'), max_retries=1,
+                video_publish_cutoff=date(2022, 1, 1),
+            )
+        self.assertEqual(call.await_count, 1)
 
     async def test_old_rss_dates_are_rejected_before_existence_or_enqueue(
         self,

@@ -42,14 +42,23 @@ class YouTubeVideoTooOldError(Exception):
 
 
 class TooOldPersistenceError(RuntimeError):
-    '''The old video's tombstone could not be persisted; retry later.'''
+    '''The old video's exclusion could not be completed; retry later.'''
+
+
+class VideoAgeConfigurationError(ValueError):
+    '''The age policy cannot record exclusions with this configuration.'''
 
 
 def is_too_old(
-    published_at: datetime | None,
+    published_at: datetime | date | None,
     cutoff: date = DEFAULT_VIDEO_PUBLISH_CUTOFF,
 ) -> bool:
-    '''Compare publication times in UTC; unknown dates remain eligible.'''
+    '''Compare UTC publication times or dates; None remains eligible.'''
+    if (
+        isinstance(published_at, date)
+        and not isinstance(published_at, datetime)
+    ):
+        return published_at < cutoff
     if not isinstance(published_at, datetime):
         return False
     if published_at.tzinfo is None:
@@ -78,12 +87,18 @@ async def mark_too_old(
     The Redis queue already writes the tombstone itself. Backlog-server
     users also retain a compact record in the scraper Redis/Dragonfly.
     Failures propagate so callers never delete a file before persistence.
+    The cross-service writes are not atomic: a Redis tombstone may remain
+    after backlog-server fails. Retry both writes; do not roll back a row
+    another producer might have successfully recorded in the meantime.
     '''
     from scrape_exchange.video_scrape_queue import (
         RedisVideoScrapeQueue,
         VideoState,
     )
 
+    # Publication dates are policy inputs, not retained audit metadata.
+    # Both backends keep the same compact timestamp-only tombstone.
+    del published_at
     try:
         if not isinstance(queue, RedisVideoScrapeQueue):
             if redis is None:
@@ -92,7 +107,6 @@ async def mark_too_old(
                 )
             await redis.hset(TOO_OLD_KEY, video_id, orjson.dumps({
                 'ts': int(time.time()),
-                'published_timestamp': published_at.isoformat(),
             }))
         await queue.mark(video_id, state=VideoState.TOO_OLD,
                          last_error='too_old')

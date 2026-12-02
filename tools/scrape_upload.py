@@ -84,6 +84,7 @@ from scrape_exchange.scraper_metrics import (
     METRIC_UPLOAD_BATCHES,
     METRIC_UPLOADS_FAILED,
     METRIC_UPLOADS_MISSING_RESULT,
+    METRIC_VIDEO_UPLOAD_AGE,
 )
 from scrape_exchange.settings import ScraperSettings, normalize_log_level
 from scrape_exchange.streaming_listing import (
@@ -115,7 +116,9 @@ from scrape_exchange.youtube.exchange_channels_set import (
     RedisExchangeChannelsSet,
 )
 from scrape_exchange.youtube.video_age import (
+    DEFAULT_VIDEO_PUBLISH_CUTOFF,
     TooOldPersistenceError,
+    VideoAgeConfigurationError,
     YouTubeVideoAgeSettings,
     is_too_old,
     mark_too_old,
@@ -901,6 +904,14 @@ class YouTubeVideoProcessor(AssetProcessor):
         del fm
         del descriptor
         creator_map: CreatorMap
+        if (
+            not settings.redis_dsn
+            and settings.video_publish_cutoff != DEFAULT_VIDEO_PUBLISH_CUTOFF
+        ):
+            raise VideoAgeConfigurationError(
+                'REDIS_DSN is required for YouTube video uploads with a '
+                'non-default video_publish_cutoff',
+            )
         if settings.redis_dsn:
             creator_map = RedisCreatorMap(
                 settings.redis_dsn,
@@ -974,25 +985,35 @@ class YouTubeVideoProcessor(AssetProcessor):
         context: AssetProcessingContext,
     ) -> dict[str, Any] | None:
         state: YouTubeVideoProcessorState = context.state
+        if await self._is_uploaded(state, content_id):
+            await context.fm.mark_uploaded(filename)
+            return None
         video: YouTubeVideo = YouTubeVideo.from_dict(data)
         if is_too_old(
             video.published_timestamp, context.settings.video_publish_cutoff,
         ):
             if state.scrape_queue is None:
-                _LOGGER.warning(
-                    'Cannot persist too_old state without a video queue',
-                    extra={'video_id': content_id},
+                METRIC_VIDEO_UPLOAD_AGE.labels(
+                    outcome='configuration_error',
+                ).inc()
+                raise VideoAgeConfigurationError(
+                    'REDIS_DSN is required to record too_old videos',
                 )
-                return None
             await mark_too_old(
                 content_id, video.published_timestamp,
                 queue=state.scrape_queue,
                 redis=getattr(state.creator_map, 'redis_client', None),
             )
-            await context.fm.delete(filename)
-            return None
-        if await self._is_uploaded(state, content_id):
-            await context.fm.mark_uploaded(filename)
+            try:
+                await context.fm.delete(filename)
+            except FileNotFoundError:
+                # Another uploader already removed this source.
+                pass
+            except OSError as exc:
+                raise TooOldPersistenceError(
+                    f'Could not delete old video source {filename}',
+                ) from exc
+            METRIC_VIDEO_UPLOAD_AGE.labels(outcome='discarded').inc()
             return None
         handle: str | None = await self._resolve_handle(video, state)
         if handle is None or any(char.isspace() for char in handle):
@@ -1572,9 +1593,14 @@ async def prepare_asset_line(
                 context=context,
             )
         )
+    except VideoAgeConfigurationError:
+        # A configuration error must stop the uploader, not become a
+        # local .invalid marker or an endlessly deferred record.
+        raise
     except TooOldPersistenceError as exc:
+        METRIC_VIDEO_UPLOAD_AGE.labels(outcome='deferred').inc()
         _LOGGER.warning(
-            'Keeping old video for retry after queue persistence failure',
+            'Keeping old video for retry after age-policy failure',
             extra={'asset_filename': filename, 'error': repr(exc)},
         )
         return None

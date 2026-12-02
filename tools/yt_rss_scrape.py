@@ -99,7 +99,9 @@ from scrape_exchange.youtube.youtube_client import (
     generate_visitor_info,
 )
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
-from scrape_exchange.youtube.video_age import is_too_old, mark_too_old
+from scrape_exchange.youtube.video_age import (
+    TooOldPersistenceError, is_too_old, mark_too_old,
+)
 
 from scrape_exchange.wait_tracking import ScrapeTimer
 from scrape_exchange.worker_id import get_worker_id
@@ -1633,15 +1635,23 @@ async def process_channel(
     #     files are not consulted, as per-video exists() calls
     #     flood the kernel dentry cache with negative entries.
     candidates: list[YouTubeVideo] = []
+    age_failures: int = 0
     for video in videos:
         if not video:
             continue
         if is_too_old(video.published_timestamp, settings.video_publish_cutoff):
-            await mark_too_old(
-                str(video.video_id), video.published_timestamp,
-                queue=video_queue,
-                redis=getattr(creator_map_backend, 'redis_client', None),
-            )
+            try:
+                await mark_too_old(
+                    str(video.video_id), video.published_timestamp,
+                    queue=video_queue,
+                    redis=getattr(creator_map_backend, 'redis_client', None),
+                )
+            except TooOldPersistenceError as exc:
+                age_failures += 1
+                logging.getLogger(__name__).warning(
+                    'Could not record old RSS video; retrying channel later',
+                    extra={'video_id': str(video.video_id), 'error': str(exc)},
+                )
             continue
         candidates.append(video)
     videos_existing: int = 0
@@ -1656,7 +1666,7 @@ async def process_channel(
                 'video_count': len(videos),
             },
         )
-        return True
+        return age_failures == 0
 
     # Batch-check existence concurrently. The whole gather
     # is timed under ``check_existence`` — when there are many
@@ -1787,7 +1797,7 @@ async def process_channel(
                 'video_count': len(videos),
             },
         )
-        return True
+        return age_failures == 0
 
     if _rss_channel_is_tiny(sub_count, settings, topic=is_topic):
         VIDEOS_SKIPPED_MIN_SUBSCRIBERS.labels(
@@ -1804,7 +1814,7 @@ async def process_channel(
                 'video_count': len(videos),
             },
         )
-        return True
+        return age_failures == 0
 
     # --- Phase 3: queue new videos for the video scraper ---
     # update_ok was True above, so resolved_handle is set; assert for
@@ -1861,7 +1871,7 @@ async def process_channel(
         )
 
     videos = []
-    return True
+    return age_failures == 0
 
 
 async def _ensure_priority_directory(

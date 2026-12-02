@@ -416,6 +416,13 @@ METRIC_UPLOADS_FAILED: Counter = Counter(
     ['platform', 'scraper', 'entity', 'mode', 'worker_id'],
 )
 
+METRIC_VIDEO_UPLOAD_AGE: Counter = Counter(
+    'youtube_upload_age_outcomes_total',
+    'YouTube upload age-policy outcomes: discarded, deferred or '
+    'configuration_error.',
+    ['outcome'],
+)
+
 # ---------------------------------------------------------------------------
 # uploads_rejected_total
 #   Bulk-upload records the server rejected permanently. The source file
