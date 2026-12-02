@@ -1227,12 +1227,15 @@ _PRIORITY_CHANNEL_ID_RE: re.Pattern[str] = _CHANNEL_ID_RE
 
 
 def _rename_priority_to_failed(path: Path) -> None:
-    '''Rename *path* to ``<path>.failed`` in-place.
+    '''Move *path* to ``marked/<path>.failed``.
     Logs a warning on OSError rather than propagating so
     that one bad rename does not abort the drain loop.
     '''
-    failed: Path = path.with_name(path.name + '.failed')
+    failed: Path = AssetFileManagement.storage_path(
+        path.parent, f'{path.name}.failed',
+    )
     try:
+        failed.parent.mkdir(exist_ok=True)
         path.rename(failed)
     except OSError as exc:
         logging.warning(

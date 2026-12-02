@@ -126,7 +126,7 @@ class TestDrainPriorityDirectoryResolveSuccess(
         # File not renamed yet
         self.assertTrue(self.entry.exists())
         # .failed must not exist
-        failed: Path = self.priority_dir / (
+        failed: Path = self.priority_dir / 'marked' / (
             _VALID_ID + '.failed'
         )
         self.assertFalse(failed.exists())
@@ -190,7 +190,7 @@ class TestDrainPriorityDirectoryUnresolvable(
         # channel_id alone is enough to scrape.
         self.assertEqual(result, {_VALID_ID: self.entry})
         self.assertTrue(self.entry.exists())
-        failed: Path = self.priority_dir / (
+        failed: Path = self.priority_dir / 'marked' / (
             _VALID_ID + '.failed'
         )
         self.assertFalse(failed.exists())
@@ -256,7 +256,7 @@ class TestDrainPriorityDirectoryInconsistentBind(
 
         self.assertEqual(result, {_VALID_ID: self.entry})
         self.assertTrue(self.entry.exists())
-        failed: Path = self.priority_dir / (
+        failed: Path = self.priority_dir / 'marked' / (
             _VALID_ID + '.failed'
         )
         self.assertFalse(failed.exists())
@@ -301,7 +301,7 @@ class TestDrainPriorityDirectorySkipsInvalidNames(
         mock_resolve.assert_not_awaited()
         self.assertFalse(invalid.exists())
         self.assertTrue(
-            self.priority_dir.joinpath('bad"handle.failed').exists(),
+            self.priority_dir.joinpath('marked', 'bad"handle.failed').exists(),
         )
 
     async def test_nonexistent_dir_returns_empty(
@@ -413,7 +413,7 @@ class TestDrainPriorityDirectoryRedisHandles(
 
         self.assertFalse(entry.exists())
         self.assertTrue(
-            (self.priority_dir / '@veritasium.failed').exists()
+            (self.priority_dir / 'marked' / '@veritasium.failed').exists()
         )
         self.queue.enqueue_scheduled.assert_not_awaited()
 
@@ -601,9 +601,8 @@ class TestPriorityPostCleanupSuccess(
         # renamed to .failed, not deleted.
         self.assertFalse(self.priority_entry.exists())
         self.assertTrue(
-            self.priority_entry.with_name(
-                self.priority_entry.name + '.failed',
-            ).exists()
+            (self.priority_dir / 'marked'
+             / (self.priority_entry.name + '.failed')).exists()
         )
 
 
@@ -698,7 +697,7 @@ class TestPriorityPostCleanupFailure(
             {_HANDLE: self.priority_entry}, fm,
         )
         self.assertFalse(self.priority_entry.exists())
-        failed: Path = self.priority_dir / (
+        failed: Path = self.priority_dir / 'marked' / (
             _VALID_ID + '.failed'
         )
         self.assertTrue(failed.exists())

@@ -137,9 +137,8 @@ UNKNOWN_CHANNEL_SUFFIX: str = '.unknown_channel'
 
 COMPRESSED_JSON_SUFFIX: str = '.json.br'
 
-# Payloads retained for inspection/rechecks, outside upload directory scans.
+# Marker files live outside the upload directory's nonrecursive scans.
 MARKED_DIRECTORY: str = 'marked'
-FAILED_PAYLOAD_SUFFIXES: tuple[str, ...] = (LOW_SUBS_SUFFIX, '.invalid')
 
 # Why a rejected asset was rejected, written beside it in rejected/.
 _REASON_SUFFIX: str = '.reason.json'
@@ -171,7 +170,7 @@ class AssetFileManagement:
 
     :param base_dir: Root directory where scraping tools write their output.
         The uploaded/, rejected/ and marked/ subdirectories are created
-        automatically. Retained .low_subs/.invalid payloads go in marked/.
+        automatically. All recognized marker files go in marked/.
     :param prefix_rankings: Optional mapping of content-type group names to
         an ordered list of filename prefixes, from least preferred to most
         preferred.  When omitted the module-level DEFAULT_PREFIX_RANKINGS are
@@ -315,7 +314,7 @@ class AssetFileManagement:
     def storage_path(base_dir: str | Path, filename: str) -> Path:
         '''Destination for a new asset or retained marker payload.'''
         directory: Path = Path(base_dir)
-        if filename.endswith(FAILED_PAYLOAD_SUFFIXES):
+        if filename.endswith(MARKER_SUFFIXES):
             directory /= MARKED_DIRECTORY
         return directory / filename
 
@@ -327,6 +326,29 @@ class AssetFileManagement:
         if path != legacy and not path.exists() and legacy.exists():
             return legacy
         return path
+
+    @staticmethod
+    def iter_marker_paths(
+        base_dir: str | Path, suffixes: tuple[str, ...] = MARKER_SUFFIXES,
+    ) -> Iterator[Path]:
+        '''Stream marked/ and legacy markers without scanning recursively.'''
+        base: Path = Path(base_dir)
+        directory: Path
+        for directory in (base / MARKED_DIRECTORY, base):
+            try:
+                scan = os.scandir(directory)
+            except FileNotFoundError:
+                if directory == base:
+                    raise
+                continue
+            with scan as entries:
+                entry: os.DirEntry[str]
+                for entry in entries:
+                    if (
+                        entry.name.endswith(suffixes)
+                        and entry.is_file(follow_symlinks=False)
+                    ):
+                        yield Path(entry.path)
 
     @classmethod
     def migrate_failed_markers(
@@ -350,7 +372,7 @@ class AssetFileManagement:
                     break
                 result.scanned += 1
                 if (
-                    not entry.name.endswith(FAILED_PAYLOAD_SUFFIXES)
+                    not entry.name.endswith(MARKER_SUFFIXES)
                     or not entry.is_file(follow_symlinks=False)
                 ):
                     continue
@@ -786,7 +808,7 @@ class AssetFileManagement:
     async def write_file(self, filename: str, data: dict) -> None:
         '''
         Serialise *data* to JSON, compress with brotli, and write the result
-        to *filename*. Retained .low_subs/.invalid payloads go in marked/;
+        to *filename*. All recognized marker files go in marked/;
         other files go in the base directory. After writing, any file in
         the base or uploaded directory that has the same content identifier but
         a lower-ranked prefix, or the same prefix in the uploaded directory,
@@ -1168,7 +1190,7 @@ class AssetFileManagement:
 
     async def mark_unavailable(self, filename: str) -> str:
         '''
-        Rename *filename* in the base directory by appending ``.unavailable``
+        Move *filename* into marked/ with ``.unavailable`` appended
         so future runs can recognize it as a permanently unavailable item
         (e.g. a YouTube video that has been removed, made private, or is
         otherwise no longer accessible upstream).
@@ -1212,7 +1234,7 @@ class AssetFileManagement:
     async def mark_not_found(self, name: str,
                              content: str | None = None) -> Path:
         '''
-        Create a ``{name}.not_found`` marker file in the base directory.
+        Create a ``{name}.not_found`` marker file in marked/.
 
         Used by scrapers to record that a content item could not be located
         upstream so future runs can skip it without re-attempting.
@@ -1228,7 +1250,7 @@ class AssetFileManagement:
     async def mark_unresolved(self, name: str,
                               content: str | None = None) -> Path:
         '''
-        Create a ``{name}.unresolved`` marker file in the base directory.
+        Create a ``{name}.unresolved`` marker file in marked/.
 
         Used by scrapers to record that an identifier (e.g. a YouTube channel
         ID) could not be resolved to a usable handle so future runs can skip
@@ -1266,7 +1288,7 @@ class AssetFileManagement:
     async def _touch_marker(self, marker_filename: str,
                             content: str | None) -> Path:
         '''
-        Create a marker file in the base directory.  Marker files are subject
+        Create a marker file in marked/. Marker files are subject
         to the rules described in :data:`MARKER_SUFFIXES`: writing them never
         triggers cleanup of other files.
 

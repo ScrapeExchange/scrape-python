@@ -518,7 +518,7 @@ class TestMarkerHelpers(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(os.path.exists(path))
         self.assertEqual(
             str(path),
-            os.path.join(self.base, 'channel-foo.not_found'),
+            os.path.join(self.base, 'marked', 'channel-foo.not_found'),
         )
         with open(path) as f:
             self.assertEqual(f.read(), '')
@@ -535,7 +535,7 @@ class TestMarkerHelpers(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             str(path),
-            os.path.join(self.base, 'channel-UCxyz.unresolved'),
+            os.path.join(self.base, 'marked', 'channel-UCxyz.unresolved'),
         )
         with open(path) as f:
             self.assertEqual(f.read(), 'UCxyz\n')
@@ -629,7 +629,9 @@ class TestMarkerHelpers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new_name, 'video-min-ABC.json.br.unavailable')
         self.assertFalse(os.path.exists(src))
         self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-min-ABC.json.br.unavailable')
+            os.path.join(
+                self.base, 'marked', 'video-min-ABC.json.br.unavailable',
+            )
         ))
 
     async def test_mark_unavailable_missing_source_raises(self):
@@ -991,7 +993,7 @@ class TestBareVideoIdFiles(unittest.TestCase):
                 self.assertEqual(
                     str(path),
                     os.path.join(
-                        base, *(['marked'] if suffix == '.invalid' else []),
+                        base, 'marked',
                         f'dQw4w9WgXcQ{suffix}',
                     ),
                 )

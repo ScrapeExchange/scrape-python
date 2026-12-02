@@ -72,12 +72,11 @@ def _load_skip_creator_markers(
     '''Load creator marker filenames from the channel directory.'''
 
     try:
-        with os.scandir(channel_fm.base_dir) as entries:
-            return {
-                entry.name
-                for entry in entries
-                if entry.name.endswith(_SKIP_MARKER_SUFFIXES)
-            }
+        return {
+            path.name for path in channel_fm.iter_marker_paths(
+                channel_fm.base_dir, _SKIP_MARKER_SUFFIXES,
+            )
+        }
     except OSError:
         _LOGGER.warning(
             'Failed to snapshot creator marker files; falling back '
@@ -214,8 +213,9 @@ def _should_skip_creator(
     )
     if skip_markers is None:
         return (
-            (channel_fm.base_dir / not_found).exists()
-            or (channel_fm.base_dir / unresolved).exists()
+            channel_fm.resolve_path(channel_fm.base_dir, not_found).exists()
+            or channel_fm.resolve_path(channel_fm.base_dir,
+                                       unresolved).exists()
         )
     return not_found in skip_markers or unresolved in skip_markers
 

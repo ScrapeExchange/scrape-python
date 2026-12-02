@@ -13,6 +13,7 @@ import json as json_mod
 import os
 import sys
 import time
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 from urllib.parse import quote
@@ -1437,12 +1438,11 @@ async def cmd_ingest_sentinels(
         ),
     ]
     moved: dict[ChannelState, int] = {}
-    for entry in os.listdir(ns.directory):
-        path: str = os.path.join(
-            ns.directory, entry,
-        )
-        if not os.path.isfile(path):
-            continue
+    path: Path
+    for path in AssetFileManagement.iter_marker_paths(
+        ns.directory, tuple(suffix for suffix, _state in suffix_state),
+    ):
+        entry: str = path.name
         for suffix, state in suffix_state:
             if not entry.endswith(suffix):
                 continue
