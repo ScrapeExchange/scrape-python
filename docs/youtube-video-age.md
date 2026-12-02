@@ -28,9 +28,30 @@ compact record to the same hash in scraper Redis/Dragonfly. Both writes
 must succeed before the worker considers the exclusion recorded.
 
 The uploader checks old files already in its local backlog before handle
-resolution or POST. It records `too_old`, then deletes the source file.
-A queue outage leaves that file unsent for retry; it is not renamed
-`.invalid`. Existing remote API assets are not deleted by this change.
+resolution or POST. Already-uploaded files keep their uploaded status.
+For other old files it records `too_old`, then deletes the source file.
+A queue outage or delete failure leaves that file unsent for retry; it
+is not renamed `.invalid`. A non-default cutoff requires `REDIS_DSN` for
+YouTube video uploads and fails at setup if it is missing. If an old file
+is encountered without a queue even under the default cutoff, the uploader
+stops with a configuration error rather than repeatedly deferring it.
+Existing remote API assets are not deleted by this change.
+
+RSS continues processing other videos when one old-video tombstone cannot
+be recorded, then reports that the channel needs retrying. It never queues
+the old video as a fallback.
+
+Both queue backends write new age-policy tombstones as `{'ts': ...}`.
+Legacy diagnostic records may carry extra fields until retention compacts
+them. Publication dates are policy inputs, not permanent audit fields.
+Redis and backlog-server writes are not atomic: a Redis tombstone can
+survive a failed backlog write. Callers retry both idempotent writes and
+never delete the source file until both succeeded. They do not roll back
+a Redis row that another producer may have successfully recorded.
+
+When PLAYER lacks a publish date, an explicit yt-dlp release date can fill
+it. Upload time is not substituted: an unknown publication timestamp may
+be uploaded as null, even when the upload date is known.
 
 ## Deploy order
 
@@ -43,3 +64,5 @@ All production writes and service interruptions need approval.
 
 Watch queue counts for `too_old`, `video_queue_outcomes_total` with
 `outcome="too_old"`, upload throughput and local pending-file counts.
+The uploader also exposes `youtube_upload_age_outcomes_total` labelled
+`outcome="discarded"`, `"deferred"` or `"configuration_error"`.

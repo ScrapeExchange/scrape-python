@@ -837,21 +837,22 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
                 f'{state.value!r}'
             )
         now: float = time.time()
-        meta: dict[str, str] = await self.get_meta(video_id)
-        record: dict[str, Any] = {
-            'ts': int(now),
-            'last_error': last_error,
-            'note': note,
-            'source': meta.get('source'),
-        }
-        for field in (
-            'channel_id',
-            'channel_handle',
-            'channel_url',
-            'channel_is_verified',
-        ):
-            if meta.get(field):
-                record[field] = meta[field]
+        record: dict[str, Any] = {'ts': int(now)}
+        if state is not VideoState.TOO_OLD:
+            meta: dict[str, str] = await self.get_meta(video_id)
+            record.update({
+                'last_error': last_error,
+                'note': note,
+                'source': meta.get('source'),
+            })
+            for field in (
+                'channel_id',
+                'channel_handle',
+                'channel_url',
+                'channel_is_verified',
+            ):
+                if meta.get(field):
+                    record[field] = meta[field]
         await self._redis.eval(
             _MARK_LUA, 8,
             self._k_qmeta(video_id),
