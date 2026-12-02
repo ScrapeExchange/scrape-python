@@ -12,7 +12,7 @@ import signal
 import sys
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -76,6 +76,7 @@ def _validator() -> SchemaValidator:
 
 def _settings(**overrides: object) -> SimpleNamespace:
     data: dict[str, object] = {
+        'video_publish_cutoff': date(2022, 1, 1),
         'schema_owner': None,
         'schema_version': None,
         'exchange_url': 'https://scrape.exchange',

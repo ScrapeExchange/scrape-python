@@ -45,7 +45,7 @@ DEFAULT_EXCHANGE_URL: str = 'https://scrape.exchange'
 REASON_CODES: frozenset[str] = frozenset({
     'none', 'rate_limit', 'transient', 'unavailable', 'premiere',
     'upcoming', 'bind_failed', 'bot_detection', 'rate_limit_wait',
-    'retries_exhausted', 'operator', 'other',
+    'retries_exhausted', 'operator', 'other', 'too_old',
 })
 
 _RETRIES_EXHAUSTED_PREFIX: str = 'transient retries exhausted'

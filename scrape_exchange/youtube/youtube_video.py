@@ -17,7 +17,7 @@ from typing import Self
 from random import randrange
 from logging import Logger
 from logging import getLogger
-from datetime import datetime
+from datetime import date, datetime
 from datetime import timezone
 import aiofiles
 from dateutil import parser as dateutil_parser
@@ -54,6 +54,7 @@ from .youtube_thumbnail import YouTubeThumbnail
 from .youtube_videochapter import YouTubeVideoChapter
 from .youtube_rate_limiter import YouTubeRateLimiter, YouTubeCallType
 from .youtube_video_innertube import InnerTubeVideoParser
+from .video_age import DEFAULT_VIDEO_PUBLISH_CUTOFF, raise_if_too_old
 from .youtube_video_badges import BadgeYoutubeIE
 from .innertube_calls import record_call
 
@@ -844,6 +845,7 @@ class YouTubeVideo:
         filename_prefix: str = '', with_formats: bool = True,
         proxies: list[str] = [],
         max_rate_limit_wait: float | None = None,
+        video_publish_cutoff: date = DEFAULT_VIDEO_PUBLISH_CUTOFF,
     ) -> Self | None:
         '''
         Collects data about a video using InnerTube API and optionally yt-dlp
@@ -877,24 +879,28 @@ class YouTubeVideo:
             download_client=download_client,
         )
 
-        await self.from_innertube(
-            proxy=proxy, max_rate_limit_wait=max_rate_limit_wait,
-        )
+        try:
+            await self.from_innertube(
+                proxy=proxy, max_rate_limit_wait=max_rate_limit_wait,
+                video_publish_cutoff=video_publish_cutoff,
+            )
+            raise_if_too_old(
+                self.video_id, self.published_timestamp, video_publish_cutoff,
+            )
 
-        if with_formats:
-            # This invokes yt-dlp to get additional metadata but requires a
-            # lot of InnerTube calls. The additional metadata we get from
-            # yt-dlp includes: formats, availability, media_type,
-            # aspect_ratio, heatmaps, embedable, license,
-            # default_audio_language
-            record_call('ytdlp')
-            await self._scrape_video(proxy=proxy)
+            if with_formats:
+                record_call('ytdlp')
+                await self._scrape_video(proxy=proxy)
+                raise_if_too_old(
+                    self.video_id, self.published_timestamp,
+                    video_publish_cutoff,
+                )
 
-        if save_dir:
-            await self.to_file(save_dir, filename_prefix)
-
-        if instantiated_download_client:
-            download_client.close()
+            if save_dir:
+                await self.to_file(save_dir, filename_prefix)
+        finally:
+            if instantiated_download_client:
+                download_client.close()
 
         return self
 
@@ -1434,9 +1440,13 @@ class YouTubeVideo:
                 caption = YouTubeCaption(language_code, caption)
                 self.subtitles[language_code] = caption
 
-        self.published_timestamp = dateutil_parser.parse(
-            video_info.get('upload_date', self.published_timestamp)
-        )
+        # Upload time can precede public publication by years. Preserve
+        # PLAYER's publishDate; use an explicit release date only when
+        # PLAYER did not supply it, never upload_date as a substitute.
+        if self.published_timestamp is None and video_info.get('release_date'):
+            self.published_timestamp = dateutil_parser.parse(
+                video_info['release_date'],
+            )
 
         self.thumbnails = YouTubeVideo._parse_thumbnails(
             None, video_info.get('thumbnails') or []
@@ -1467,10 +1477,14 @@ class YouTubeVideo:
     async def from_innertube(self, innertube: InnerTube | None = None,
                              proxy: str | None = None,
                              max_rate_limit_wait: float | None = None,
+                             video_publish_cutoff: date = (
+                                 DEFAULT_VIDEO_PUBLISH_CUTOFF
+                             ),
                              ) -> None:
         await InnerTubeVideoParser.scrape(
             self, innertube, proxy=proxy,
             max_rate_limit_wait=max_rate_limit_wait,
+            video_publish_cutoff=video_publish_cutoff,
         )
 
     def classify(self) -> str | None:

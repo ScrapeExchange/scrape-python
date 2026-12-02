@@ -99,6 +99,7 @@ from scrape_exchange.youtube.youtube_client import (
     generate_visitor_info,
 )
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
+from scrape_exchange.youtube.video_age import is_too_old, mark_too_old
 
 from scrape_exchange.wait_tracking import ScrapeTimer
 from scrape_exchange.worker_id import get_worker_id
@@ -1631,9 +1632,18 @@ async def process_channel(
     #     scrape.exchange. Redis is the source of truth: local
     #     files are not consulted, as per-video exists() calls
     #     flood the kernel dentry cache with negative entries.
-    candidates: list[YouTubeVideo] = [
-        video for video in videos if video
-    ]
+    candidates: list[YouTubeVideo] = []
+    for video in videos:
+        if not video:
+            continue
+        if is_too_old(video.published_timestamp, settings.video_publish_cutoff):
+            await mark_too_old(
+                str(video.video_id), video.published_timestamp,
+                queue=video_queue,
+                redis=getattr(creator_map_backend, 'redis_client', None),
+            )
+            continue
+        candidates.append(video)
     videos_existing: int = 0
 
     if not candidates:

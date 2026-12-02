@@ -154,7 +154,7 @@ def _build_parser() -> argparse.ArgumentParser:
     c_mark.add_argument('video_id')
     c_mark.add_argument(
         'state',
-        help='one of: unavailable, failed, removed',
+        help='one of: unavailable, failed, removed, too_old',
     )
     c_mark.add_argument('--note', default=None)
 

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from pydantic import AliasChoices, Field
 
 from ..settings import ScraperSettings
+from .video_age import YouTubeVideoAgeSettings
 
 
 # Channels below this many subscribers are not worth scraping videos
@@ -27,7 +28,7 @@ DEFAULT_CHANNEL_PRIVACY_SUBSCRIBERS: int = 4000
 DEFAULT_CHANNEL_VIEWS_PER_SUBSCRIBER: int = 100
 
 
-class YouTubeScraperSettings(ScraperSettings):
+class YouTubeScraperSettings(YouTubeVideoAgeSettings, ScraperSettings):
     channel_data_directory: str | None = Field(
         default=None,
         validation_alias=AliasChoices(

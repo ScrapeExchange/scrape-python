@@ -58,7 +58,7 @@ pub struct PopItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QueueInfo {
-    pub counts: [u64; 6],
+    pub counts: [u64; 7],
     pub leased: u64,
     pub lane_main: u64,
     pub lane_priority: u64,
@@ -964,7 +964,7 @@ mod tests {
         assert!(!q.add(1, 0).unwrap());
         q.mark(1, State::Failed, Reason::Other, 0).unwrap();
         assert!(!q.add(1, 0).unwrap());
-        assert_eq!(q.info().counts, [0, 0, 1, 0, 0, 0]);
+        assert_eq!(q.info().counts, [0, 0, 1, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -1133,6 +1133,22 @@ mod tests {
     }
 
     #[test]
+    fn too_old_survives_checkpoint_and_blocks_enqueue() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        {
+            let mut queue: Queue = q(&d);
+            queue.add(42, 0).unwrap();
+            queue.mark(42, State::TooOld, Reason::TooOld, 1).unwrap();
+            queue.write_checkpoint().unwrap();
+        }
+        let mut queue: Queue = q(&d);
+        assert_eq!(queue.state(42), Some(State::TooOld));
+        assert!(!queue.add(42, 2).unwrap());
+        assert!(drain(&mut queue).is_empty());
+        assert_eq!(queue.info().counts[6], 1);
+    }
+
+    #[test]
     fn wal_failure_leaves_memory_unchanged() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let mut q: Queue = q(&d);
@@ -1140,7 +1156,7 @@ mod tests {
         q.wal_mut().fail_next_write();
         assert!(q.add(2, 0).is_err());
         assert_eq!(q.state(2), None);
-        assert_eq!(q.info().counts, [1, 0, 0, 0, 0, 0]);
+        assert_eq!(q.info().counts, [1, 0, 0, 0, 0, 0, 0]);
         // The lane entry written before the failed log write is stale
         // and harmless: 2 is still unknown and pops exactly once.
         assert_eq!(q.info().lane_main, 2);
@@ -1255,7 +1271,7 @@ mod tests {
         }
         let q: Queue = q(&d);
         assert_eq!(q.info().counts, before.counts);
-        assert_eq!(q.info().counts, [60, 30, 0, 10, 0, 0]);
+        assert_eq!(q.info().counts, [60, 30, 0, 10, 0, 0, 0]);
     }
 
     fn copy_tree(src: &Path, dst: &Path) {
