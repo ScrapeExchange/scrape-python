@@ -15,6 +15,7 @@ import fakeredis.aioredis
 from scrape_exchange.file_management import (
     VIDEO_MIN_FILE_PREFIX,
     VIDEO_YTDLP_FILE_PREFIX,
+    AssetFileManagement,
 )
 from scrape_exchange.youtube.low_subs_recheck import LOW_SUBS_RELEASED_KEY
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
@@ -150,6 +151,22 @@ class TestRecheckLowSubsVideos(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.redis.sismember(
             LOW_SUBS_RELEASED_KEY, CHANNEL_ID,
         ))
+
+    async def test_existing_index_survives_marker_migration(self) -> None:
+        await self._meta('50')
+        path: Path = Path(await self._low_subs_file())
+        legacy: Path = Path(self.dir, path.name)
+        if path != legacy:
+            path.rename(legacy)
+        await self._run()
+        AssetFileManagement.migrate_failed_markers(self.dir, apply=True)
+        await self._meta('5000')
+        await self.redis.sadd(LOW_SUBS_RELEASED_KEY, CHANNEL_ID)
+        summary: VideoRecheckSummary = await self._run()
+        self.assertEqual(summary.scanned_new, 0)
+        self.assertEqual(summary.released_unmasked, 1)
+        self.assertFalse(Path(self.dir, 'marked', path.name).exists())
+        self.assertTrue(Path(self._plain()).exists())
 
     async def test_unknown_channel_left(self) -> None:
         low_subs: str = await self._low_subs_file()

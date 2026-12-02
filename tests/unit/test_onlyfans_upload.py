@@ -129,7 +129,7 @@ class TestOnlyFansUpload(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(count, 0)
         self.client.enqueue_upload.assert_not_called()
         self.assertTrue(Path(
-            self.directory.name, f'{self.filename}.invalid',
+            self.directory.name, 'marked', f'{self.filename}.invalid',
         ).exists())
 
     async def test_bulk_results_keep_failed_numeric_id_record_for_retry(

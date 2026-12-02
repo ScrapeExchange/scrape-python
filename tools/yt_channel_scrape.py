@@ -1405,7 +1405,8 @@ def _priority_post_cleanup(
             scraped, not_found, unresolved, invalid,
         ]
         succeeded: bool = any(
-            (fm.base_dir / name).exists() for name in success_markers
+            fm.resolve_path(fm.base_dir, name).exists()
+            for name in success_markers
         )
         if succeeded:
             try:

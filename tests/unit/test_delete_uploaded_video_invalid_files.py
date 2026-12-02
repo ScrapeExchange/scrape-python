@@ -47,6 +47,24 @@ class TestExtractInvalidVideoId(unittest.TestCase):
 
 class TestCleanupInvalidFiles(unittest.TestCase):
 
+    def test_reads_marked_and_legacy_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root: Path = Path(tmp)
+            (root / 'marked').mkdir()
+            legacy: Path = root / 'video-min-aaaaaaaaaaa.json.br.invalid'
+            new: Path = (
+                root / 'marked' / 'video-min-bbbbbbbbbbb.json.br.invalid'
+            )
+            legacy.touch()
+            new.touch()
+            result: CleanupResult = cleanup_invalid_files(
+                {'aaaaaaaaaaa', 'bbbbbbbbbbb'}, root, delete=True,
+                unmatched_list=root / 'unmatched.lst',
+            )
+            self.assertEqual(result.deleted, 2)
+            self.assertFalse(legacy.exists())
+            self.assertFalse(new.exists())
+
     def test_container_video_env_does_not_override_host_default(
         self,
     ) -> None:

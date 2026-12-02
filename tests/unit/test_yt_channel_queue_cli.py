@@ -1210,6 +1210,27 @@ class TestIngestSentinelsCommand(
     unittest.IsolatedAsyncioTestCase,
 ):
 
+    async def test_ingests_marked_and_legacy_sentinels(self) -> None:
+        from pathlib import Path
+        from tools.yt_channel_queue import cmd_ingest_sentinels
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'marked').mkdir()
+            marked: Path = Path(
+                tmp, 'marked', 'channel-foo.json.br.not_found',
+            )
+            legacy: Path = Path(tmp, 'channel-bar.json.br.unresolved')
+            marked.touch()
+            legacy.touch()
+            queue: AsyncMock = AsyncMock()
+            result: int = await cmd_ingest_sentinels(
+                argparse.Namespace(directory=tmp), queue,
+            )
+            self.assertEqual(result, 0)
+            self.assertEqual(queue.mark.await_count, 2)
+            self.assertFalse(marked.exists())
+            self.assertFalse(legacy.exists())
+
     async def test_sweeps_not_found_and_unresolved(
         self,
     ) -> None:

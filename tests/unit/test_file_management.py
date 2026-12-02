@@ -970,7 +970,7 @@ class TestMarkInvalid(unittest.TestCase):
             self.assertFalse(os.path.exists(src))
             self.assertTrue(
                 os.path.exists(os.path.join(
-                    base, 'foo.json.br.invalid',
+                    base, 'marked', 'foo.json.br.invalid',
                 )),
             )
 
@@ -990,7 +990,10 @@ class TestBareVideoIdFiles(unittest.TestCase):
                 path = fm.marker_path('dQw4w9WgXcQ', suffix)
                 self.assertEqual(
                     str(path),
-                    os.path.join(base, f'dQw4w9WgXcQ{suffix}'),
+                    os.path.join(
+                        base, *(['marked'] if suffix == '.invalid' else []),
+                        f'dQw4w9WgXcQ{suffix}',
+                    ),
                 )
                 self.assertTrue(
                     fm.is_marker(f'dQw4w9WgXcQ{suffix}'),

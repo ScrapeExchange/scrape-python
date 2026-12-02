@@ -55,7 +55,9 @@ class TestApplyPrivacyLimits(unittest.IsolatedAsyncioTestCase):
         )
 
     def _path(self, suffix: str = '') -> Path:
-        return Path(self.tmp.name) / f'{FILENAME}{suffix}'
+        return AssetFileManagement.storage_path(
+            self.tmp.name, f'{FILENAME}{suffix}',
+        )
 
     async def test_tiny_channel_written_as_low_subs(self) -> None:
         self.assertTrue(await self._apply(_channel(3)))
@@ -148,7 +150,7 @@ class TestTypedScrapeToDisk(unittest.IsolatedAsyncioTestCase):
                         exchange_video_ids=MagicMock(),
                     )
             self.assertTrue(
-                (Path(tmp) / f'{FILENAME}.low_subs').exists())
+                Path(tmp, 'marked', f'{FILENAME}.low_subs').exists())
             self.assertFalse((Path(tmp) / FILENAME).exists())
         self.assertEqual(ctx.exception.channel.subscriber_count, 3)
         stop_if = received['stop_if']
