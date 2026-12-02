@@ -81,6 +81,11 @@ from scrape_exchange.youtube.derived_metadata import (
     increment_channel_category_count,
 )
 from scrape_exchange.youtube.low_subs_index import LowSubsIndex
+from scrape_exchange.youtube.video_age import (
+    YouTubeVideoTooOldError,
+    mark_too_old,
+    raise_if_too_old,
+)
 from scrape_exchange.youtube.low_subs_recheck import LOW_SUBS_RELEASED_KEY
 from scrape_exchange.youtube.privacy import (
     ChannelPrivacyRecord,
@@ -363,6 +368,9 @@ async def _scrape_to_disk(
                 max_rate_limit_wait=max_rate_limit_wait,
             )
             outcome = 'success'
+        except YouTubeVideoTooOldError:
+            outcome = 'too_old'
+            raise
         finally:
             observe_scrape(
                 timer,
@@ -400,6 +408,11 @@ async def _scrape_attempt(
         proxies=[proxy] if proxy else [],
         with_formats=settings.video_use_yt_dlp,
         max_rate_limit_wait=max_rate_limit_wait,
+        video_publish_cutoff=settings.video_publish_cutoff,
+    )
+    raise_if_too_old(
+        video.video_id, video.published_timestamp,
+        settings.video_publish_cutoff,
     )
     if channel_context is not None:
         _apply_queue_channel_context(video, channel_context)
@@ -972,6 +985,13 @@ async def _scrape_one_queued(
                 exchange_username=exchange_username,
                 max_rate_limit_wait=_max_rate_limit_wait(settings),
             )
+        except YouTubeVideoTooOldError as exc:
+            await mark_too_old(
+                video_id, exc.published_at, queue=queue, redis=redis,
+            )
+            await clear_upcoming_count(redis, video_id)
+            VIDEO_QUEUE_OUTCOMES.labels(outcome='too_old').inc()
+            return
         except RateLimitWaitExceeded as exc:
             proxy_switches += 1
             VIDEO_PROXY_SWITCHES.labels(

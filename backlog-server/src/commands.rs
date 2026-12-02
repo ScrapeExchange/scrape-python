@@ -511,7 +511,7 @@ mod tests {
                 Request::Complete(ids) => Reply::Count(ids.len() as u64),
                 Request::Uploaded(ids) => Reply::Count(ids.len() as u64),
                 Request::Info => Reply::Info(QueueInfo {
-                    counts: [1, 2, 3, 4, 5, 6],
+                    counts: [1, 2, 3, 4, 5, 6, 0],
                     ..QueueInfo::default()
                 }),
                 _ => Reply::Ok,
@@ -879,7 +879,7 @@ mod tests {
                 Value::Int(2)
             ]
         );
-        assert_eq!(v.len(), 24);
+        assert_eq!(v.len(), 26);
     }
 
     #[tokio::test]

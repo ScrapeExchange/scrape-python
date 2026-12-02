@@ -14,7 +14,7 @@ import redis.asyncio as aioredis
 
 from scrape_exchange.video_scrape_queue import TERMINAL_META_TTL_SECONDS
 
-_STATES: tuple[str, ...] = ('unavailable', 'failed', 'removed')
+_STATES: tuple[str, ...] = ('unavailable', 'failed', 'removed', 'too_old')
 
 _RETAIN_LUA: str = '''
 -- KEYS: terminal hash, metadata, queue

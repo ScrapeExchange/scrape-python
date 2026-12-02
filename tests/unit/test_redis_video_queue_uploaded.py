@@ -57,11 +57,11 @@ class TestRedisUploadState(unittest.IsolatedAsyncioTestCase):
             await queue.done_many(['a' * 11]), {'a' * 11: False},
         )
 
-    async def test_state_names_are_the_four_states(self) -> None:
+    async def test_state_names_include_terminal_policy_states(self) -> None:
         queue: RedisVideoScrapeQueue = self.queue('youtube', True)
         self.assertEqual(
             queue.state_names(),
-            ['queued', 'unavailable', 'failed', 'removed'],
+            ['queued', 'unavailable', 'failed', 'removed', 'too_old'],
         )
 
 

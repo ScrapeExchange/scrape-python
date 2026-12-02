@@ -16,7 +16,7 @@ import httpx2
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from innertube import InnerTube
@@ -41,6 +41,7 @@ from dateutil import parser as dateutil_parser
 from .youtube_caption import YouTubeCaption
 from scrape_exchange.rate_limiter import RateLimitWaitExceeded
 from scrape_exchange.worker_id import get_worker_id
+from .video_age import DEFAULT_VIDEO_PUBLISH_CUTOFF, raise_if_too_old
 from scrape_exchange.wait_tracking import tracked_sleep
 from scrape_exchange.proxy_loader import proxy_file_label
 from .youtube_video_badges import (
@@ -530,7 +531,10 @@ class InnerTubeVideoParser:
     async def scrape(video: YouTubeVideo, innertube: InnerTube | None = None,
                      proxy: str | None = None,
                      max_retries: int = 4,
-                     max_rate_limit_wait: float | None = None) -> None:
+                     max_rate_limit_wait: float | None = None,
+                     video_publish_cutoff: date = (
+                         DEFAULT_VIDEO_PUBLISH_CUTOFF
+                     )) -> None:
         '''Scrape *video* via InnerTube player + next.
 
         :param max_rate_limit_wait: passed to the rate limiter as
@@ -748,6 +752,14 @@ class InnerTubeVideoParser:
             )
         await limiter.report_proxy_result(proxy, True)
         limiter.report_api_success(proxy, YouTubeCallType.PLAYER)
+        microformat: dict = _as_dict(
+            _as_dict(player_data.get('microformat')).get(
+                'playerMicroformatRenderer',
+            ),
+        )
+        raise_if_too_old(video.video_id, _safe_timestamp(
+            microformat.get('publishDate'),
+        ), video_publish_cutoff)
         raise_if_upcoming(video.video_id, player_data, time.time())
         _raise_if_unavailable(video.video_id, player_data)
         InnerTubeVideoParser._apply_player_data(video, player_data)

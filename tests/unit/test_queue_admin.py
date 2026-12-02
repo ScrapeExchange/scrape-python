@@ -258,7 +258,7 @@ class TestTikTokVideoAdapter(unittest.IsolatedAsyncioTestCase):
         adapter = await self._adapter()
         self.assertEqual(
             adapter.states(),
-            ['queued', 'unavailable', 'failed', 'removed'],
+            ['queued', 'unavailable', 'failed', 'removed', 'too_old'],
         )
 
     async def test_states_and_counts_on_backlog_server(self) -> None:
@@ -279,7 +279,8 @@ class TestTikTokVideoAdapter(unittest.IsolatedAsyncioTestCase):
         adapter = queue_admin.TikTokVideoQueueAdapter(queue, MagicMock())
         self.assertEqual(
             adapter.states(),
-            ['queued', 'unavailable', 'failed', 'removed', 'scraped'],
+            ['queued', 'unavailable', 'failed', 'removed',
+             'too_old', 'scraped'],
         )
         counts: dict[str, int] = await adapter.count_by_state()
         self.assertEqual(counts['scraped'], 6)

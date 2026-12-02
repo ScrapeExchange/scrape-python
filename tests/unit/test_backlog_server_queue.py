@@ -259,6 +259,7 @@ class TestBacklogServerQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts, {
             VideoState.QUEUED: 7, VideoState.FAILED: 2,
             VideoState.UNAVAILABLE: 1, VideoState.REMOVED: 0,
+            VideoState.TOO_OLD: 0,
         })
 
     async def test_count_by_state_name_includes_done_states(
@@ -270,7 +271,7 @@ class TestBacklogServerQueue(unittest.IsolatedAsyncioTestCase):
         ]])
         self.assertEqual(await queue.count_by_state_name(), {
             'queued': 7, 'unavailable': 1, 'failed': 2, 'removed': 0,
-            'scraped': 9, 'uploaded': 5,
+            'scraped': 9, 'uploaded': 5, 'too_old': 0,
         })
 
     async def test_count_by_state_name_without_upload_state(
@@ -351,7 +352,7 @@ class TestBacklogServerQueue(unittest.IsolatedAsyncioTestCase):
     async def test_state_names_include_done_states(self) -> None:
         queue, _ = make([], supports_uploaded=True)
         self.assertEqual(queue.state_names(), [
-            'queued', 'unavailable', 'failed', 'removed',
+            'queued', 'unavailable', 'failed', 'removed', 'too_old',
             'scraped', 'uploaded',
         ])
         plain, _ = make([], supports_uploaded=False)

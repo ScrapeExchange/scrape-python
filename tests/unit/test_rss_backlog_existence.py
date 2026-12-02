@@ -5,6 +5,7 @@ the backlog server records every upload.
 
 import tempfile
 import unittest
+from datetime import date
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -79,6 +80,7 @@ async def _process(
     ]
     with tempfile.TemporaryDirectory() as data_dir:
         settings: MagicMock = MagicMock()
+        settings.video_publish_cutoff = date(2022, 1, 1)
         settings.redis_dsn = 'redis://fake'
         settings.exchange_url = 'https://scrape.exchange'
         settings.video_data_directory = data_dir

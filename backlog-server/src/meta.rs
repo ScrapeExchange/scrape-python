@@ -12,16 +12,19 @@ pub enum State {
     Removed = 4,
     /// Accepted by the bulk upload API: on scrape.exchange.
     Uploaded = 5,
+    /// Rejected by the publication-date storage policy.
+    TooOld = 6,
 }
 
 /// Every state, indexed by its discriminant.
-pub const ALL_STATES: [State; 6] = [
+pub const ALL_STATES: [State; 7] = [
     State::Queued,
     State::Scraped,
     State::Failed,
     State::Unavailable,
     State::Removed,
     State::Uploaded,
+    State::TooOld,
 ];
 
 impl State {
@@ -33,6 +36,7 @@ impl State {
             State::Unavailable => "unavailable",
             State::Removed => "removed",
             State::Uploaded => "uploaded",
+            State::TooOld => "too_old",
         }
     }
 
@@ -41,11 +45,14 @@ impl State {
     }
 
     pub fn is_terminal(&self) -> bool {
-        matches!(self, State::Failed | State::Unavailable | State::Removed)
+        matches!(
+            self,
+            State::Failed | State::Unavailable | State::Removed | State::TooOld
+        )
     }
 
     fn from_bits(b: u8) -> State {
-        // Bits 0-2 only ever hold values written by Meta::new; 6 and 7
+        // Bits 0-2 only ever hold values written by Meta::new; 7
         // can only come from corruption, which file checksums catch.
         match b {
             0 => State::Queued,
@@ -53,6 +60,7 @@ impl State {
             2 => State::Failed,
             3 => State::Unavailable,
             5 => State::Uploaded,
+            6 => State::TooOld,
             _ => State::Removed,
         }
     }
@@ -74,10 +82,11 @@ pub enum Reason {
     Operator = 9,
     /// An upcoming premiere or live stream, deferred until it airs.
     Upcoming = 10,
+    TooOld = 11,
     Other = 15,
 }
 
-const REASONS: [Reason; 12] = [
+const REASONS: [Reason; 13] = [
     Reason::None,
     Reason::RateLimit,
     Reason::Transient,
@@ -89,6 +98,7 @@ const REASONS: [Reason; 12] = [
     Reason::RetriesExhausted,
     Reason::Operator,
     Reason::Upcoming,
+    Reason::TooOld,
     Reason::Other,
 ];
 
@@ -106,6 +116,7 @@ impl Reason {
             Reason::RetriesExhausted => "retries_exhausted",
             Reason::Operator => "operator",
             Reason::Upcoming => "upcoming",
+            Reason::TooOld => "too_old",
             Reason::Other => "other",
         }
     }
@@ -160,6 +171,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn too_old_is_a_durable_terminal_state() {
+        let state: State = State::parse("too_old").unwrap();
+        assert!(state.is_terminal());
+        let meta: Meta = Meta::new(state, false, Reason::Other);
+        assert_eq!(meta.state().name(), "too_old");
+        assert_eq!(meta.0 & 7, 6);
+    }
+
+    #[test]
     fn meta_bits() {
         let m: Meta = Meta::new(State::Failed, true, Reason::BotDetection);
         assert_eq!(m.0, 2 | 8 | (6 << 4));
@@ -199,7 +219,7 @@ mod tests {
     #[test]
     fn from_bits_maps_corrupt_values_to_removed() {
         assert_eq!(State::from_bits(5), State::Uploaded);
-        assert_eq!(State::from_bits(6), State::Removed);
+        assert_eq!(State::from_bits(6), State::TooOld);
         assert_eq!(State::from_bits(7), State::Removed);
     }
 

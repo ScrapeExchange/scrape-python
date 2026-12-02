@@ -70,6 +70,7 @@ pub struct FinalCounts {
     pub unavailable: u64,
     pub removed: u64,
     pub uploaded: u64,
+    pub too_old: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -426,6 +427,7 @@ pub fn run(args: &ImportArgs) -> Result<ImportReport> {
                 State::Unavailable => f.unavailable += 1,
                 State::Removed => f.removed += 1,
                 State::Uploaded => f.uploaded += 1,
+                State::TooOld => f.too_old += 1,
             }
             if meta.state().is_terminal() {
                 terminal.insert(win.id, win.ts);
@@ -647,7 +649,7 @@ mod tests {
         q.write_checkpoint().unwrap();
         drop(q);
         let q: Queue = Queue::open(&qdir, params()).unwrap();
-        assert_eq!(q.info().counts, [2, 1, 0, 0, 0, 0]);
+        assert_eq!(q.info().counts, [2, 1, 0, 0, 0, 0, 0]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ from scrape_exchange.youtube.uploaded_video_ids import UploadedVideoIds
 KEY_PREFIX: str = 'youtube:video'
 
 # TTL applied to a video's sparse meta hash when it is marked with
-# a terminal state (unavailable/failed/removed). The state-hash
+# a terminal state (unavailable/failed/removed/too_old). The state-hash
 # entry remains as a compact tombstone, so enqueue() keeps
 # reporting the video as known; only the per-key meta hash
 # expires. The TTL bounds diagnostic retention; terminal
@@ -58,6 +58,7 @@ _MARK_LUA: str = '''
 -- KEYS[5] = unavailable hash
 -- KEYS[6] = failed hash
 -- KEYS[7] = removed hash
+-- KEYS[8] = too_old hash
 -- ARGV[1] = video_id
 -- ARGV[2] = state value
 -- ARGV[3] = record JSON
@@ -65,7 +66,7 @@ _MARK_LUA: str = '''
 local vid = ARGV[1]
 redis.call('ZREM', KEYS[4], vid)
 redis.call('HDEL', KEYS[1], vid)
-for i = 5, 7 do
+for i = 5, #KEYS do
     redis.call('HDEL', KEYS[i], vid)
 end
 redis.call('HSET', KEYS[3], vid, ARGV[3])
@@ -85,12 +86,12 @@ _UNMARK_LUA: str = '''
 -- KEYS[1] = qmeta bucket
 -- KEYS[2] = meta hash
 -- KEYS[3] = queue key
--- KEYS[4..6] = terminal state hashes
+-- KEYS[4..7] = terminal state hashes
 -- ARGV[1] = video_id
 -- ARGV[2] = enqueue_time (score)
 -- ARGV[3] = packed queue entry
 local vid = ARGV[1]
-for i = 4, 6 do
+for i = 4, #KEYS do
     redis.call('HDEL', KEYS[i], vid)
 end
 redis.call('ZADD', KEYS[3], ARGV[2], vid)
@@ -130,7 +131,7 @@ _FORCE_ENQUEUE_LUA: str = _LUA_MERGE + '''
 -- KEYS[1] = queue_key
 -- KEYS[2] = qmeta bucket
 -- KEYS[3] = meta hash
--- KEYS[4..6] = terminal state hashes
+-- KEYS[4..7] = terminal state hashes
 -- ARGV[1] = video_id, ARGV[2] = source, ARGV[3] = now
 -- ARGV[4] = channel_id, ARGV[5] = channel_handle
 -- ARGV[6] = channel_is_verified
@@ -153,8 +154,9 @@ local is_terminal = (
     state == 'unavailable'
     or state == 'failed'
     or state == 'removed'
+    or state == 'too_old'
 )
-for i = 4, 6 do
+for i = 4, #KEYS do
     if redis.call('HDEL', KEYS[i], vid) == 1 then
         is_terminal = true
     end
@@ -190,7 +192,7 @@ _ENQUEUE_LUA: str = '''
 -- KEYS[1] = queue_key
 -- KEYS[2] = qmeta bucket
 -- KEYS[3] = meta hash
--- KEYS[4..6] = terminal state hashes
+-- KEYS[4..7] = terminal state hashes
 -- ARGV[1] = video_id, ARGV[2] = packed entry, ARGV[3] = now
 local vid = ARGV[1]
 -- A queued, in-flight or terminal video is known: report a
@@ -203,7 +205,7 @@ end
 if redis.call('HEXISTS', KEYS[3], 'state') == 1 then
     return 0
 end
-for i = 4, 6 do
+for i = 4, #KEYS do
     if redis.call('HEXISTS', KEYS[i], vid) == 1 then
         return 0
     end
@@ -217,15 +219,15 @@ return added
 '''
 
 _GET_STATE_LUA: str = '''
--- KEYS: qmeta bucket, meta, unavailable, failed, removed
+-- KEYS: qmeta bucket, meta, unavailable, failed, removed, too_old
 -- ARGV[1]: video ID
 if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
     return 'queued'
 end
 local state = redis.call('HGET', KEYS[2], 'state')
 if state then return state end
-local states = {'unavailable', 'failed', 'removed'}
-for i = 3, 5 do
+local states = {'unavailable', 'failed', 'removed', 'too_old'}
+for i = 3, #KEYS do
     if redis.call('HEXISTS', KEYS[i], ARGV[1]) == 1 then
         return states[i - 2]
     end
@@ -251,6 +253,7 @@ class VideoState(str, enum.Enum):
     UNAVAILABLE = 'unavailable'
     FAILED = 'failed'
     REMOVED = 'removed'
+    TOO_OLD = 'too_old'
 
     @classmethod
     def terminal_states(
@@ -260,6 +263,7 @@ class VideoState(str, enum.Enum):
             cls.UNAVAILABLE,
             cls.FAILED,
             cls.REMOVED,
+            cls.TOO_OLD,
         })
 
     @classmethod
@@ -516,7 +520,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
       Present while the video is queued or being scraped.
     - ``meta:<video_id>``: sparse hash for force, retry and
       retained terminal diagnostics.
-    - ``unavailable`` / ``failed`` / ``removed``: terminal
+    - ``unavailable`` / ``failed`` / ``removed`` / ``too_old``: terminal
       tombstone hashes.
     '''
 
@@ -564,6 +568,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
             self._k_state(VideoState.UNAVAILABLE),
             self._k_state(VideoState.FAILED),
             self._k_state(VideoState.REMOVED),
+            self._k_state(VideoState.TOO_OLD),
         ]
 
     @staticmethod
@@ -663,7 +668,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
             raise ValueError('empty video_id')
         now: float = time.time()
         added: int = int(await self._redis.eval(
-            _ENQUEUE_LUA, 6,
+            _ENQUEUE_LUA, 7,
             self._k_queue(),
             self._k_qmeta(video_id),
             self._k_meta(video_id),
@@ -738,7 +743,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
         now: int = int(time.time())
         base: str = await self._terminal_base(video_id)
         result: Any = await self._redis.eval(
-            _FORCE_ENQUEUE_LUA, 6,
+            _FORCE_ENQUEUE_LUA, 7,
             self._k_queue(),
             self._k_qmeta(video_id),
             self._k_meta(video_id),
@@ -848,7 +853,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
             if meta.get(field):
                 record[field] = meta[field]
         await self._redis.eval(
-            _MARK_LUA, 7,
+            _MARK_LUA, 8,
             self._k_qmeta(video_id),
             self._k_meta(video_id),
             self._k_state(state),
@@ -865,7 +870,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
         accepted and ignored (single lane). Always returns True.'''
         base: str = await self._terminal_base(video_id)
         await self._redis.eval(
-            _UNMARK_LUA, 6,
+            _UNMARK_LUA, 7,
             self._k_qmeta(video_id),
             self._k_meta(video_id),
             self._k_queue(),
@@ -913,7 +918,7 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
         )
         for video_id in video_ids:
             pipe.eval(
-                _GET_STATE_LUA, 5,
+                _GET_STATE_LUA, 6,
                 self._k_qmeta(video_id),
                 self._k_meta(video_id),
                 *self._k_terminal(),

@@ -406,7 +406,7 @@ mod tests {
     fn renders_families_and_labels() {
         let m: Arc<QueueMetrics> = Arc::new(QueueMetrics::new("youtube:video"));
         m.set_info(QueueInfo {
-            counts: [3, 0, 0, 0, 0, 0],
+            counts: [3, 0, 0, 0, 0, 0, 0],
             leased: 1,
             ..QueueInfo::default()
         });

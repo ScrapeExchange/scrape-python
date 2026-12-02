@@ -114,6 +114,12 @@ from scrape_exchange.worker_id import get_worker_id
 from scrape_exchange.youtube.exchange_channels_set import (
     RedisExchangeChannelsSet,
 )
+from scrape_exchange.youtube.video_age import (
+    TooOldPersistenceError,
+    YouTubeVideoAgeSettings,
+    is_too_old,
+    mark_too_old,
+)
 from scrape_exchange.youtube.youtube_channel import (
     YouTubeChannel,
     fallback_handle,
@@ -124,6 +130,7 @@ UploadMode = Literal['bulk', 'background']
 RecordLoader = Callable[[dict[str, Any]], dict[str, Any]]
 
 SCRAPER_LABEL: str = 'scrape_uploader'
+_LOGGER: logging.Logger = logging.getLogger(__name__)
 TIKTOK_VIDEO_PREFIX: str = 'tiktok-video-'
 TIKTOK_CREATOR_PREFIX: str = 'tiktok-creator-'
 TIKTOK_HASHTAG_PREFIX: str = 'tiktok-hashtag-'
@@ -329,7 +336,7 @@ ASSET_DESCRIPTORS: dict[tuple[str, str], AssetDescriptor] = {
 }
 
 
-class ScrapeUploadSettings(ScraperSettings):
+class ScrapeUploadSettings(YouTubeVideoAgeSettings, ScraperSettings):
     model_config = SettingsConfigDict(
         env_file=ScraperSettings.model_config['env_file'],
         env_file_encoding='utf-8',
@@ -967,10 +974,26 @@ class YouTubeVideoProcessor(AssetProcessor):
         context: AssetProcessingContext,
     ) -> dict[str, Any] | None:
         state: YouTubeVideoProcessorState = context.state
+        video: YouTubeVideo = YouTubeVideo.from_dict(data)
+        if is_too_old(
+            video.published_timestamp, context.settings.video_publish_cutoff,
+        ):
+            if state.scrape_queue is None:
+                _LOGGER.warning(
+                    'Cannot persist too_old state without a video queue',
+                    extra={'video_id': content_id},
+                )
+                return None
+            await mark_too_old(
+                content_id, video.published_timestamp,
+                queue=state.scrape_queue,
+                redis=getattr(state.creator_map, 'redis_client', None),
+            )
+            await context.fm.delete(filename)
+            return None
         if await self._is_uploaded(state, content_id):
             await context.fm.mark_uploaded(filename)
             return None
-        video: YouTubeVideo = YouTubeVideo.from_dict(data)
         handle: str | None = await self._resolve_handle(video, state)
         if handle is None or any(char.isspace() for char in handle):
             await _mark_video_invalid(
@@ -1549,6 +1572,12 @@ async def prepare_asset_line(
                 context=context,
             )
         )
+    except TooOldPersistenceError as exc:
+        _LOGGER.warning(
+            'Keeping old video for retry after queue persistence failure',
+            extra={'asset_filename': filename, 'error': repr(exc)},
+        )
+        return None
     except Exception as exc:
         logging.warning(
             'Failed to parse asset record; marking invalid',

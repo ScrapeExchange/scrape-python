@@ -1,17 +1,18 @@
 //! The 128-byte header at the start of every data file.
 //!
 //! Layout (little-endian): magic[4], version u16, kind u8, key_type u8,
-//! count u64, generation u64, wal_cut u64, state_counts [u64; 6],
+//! count u64, generation u64, wal_cut u64, state_counts [u64; 7],
 //! payload_crc u32, zero padding, header crc32 of bytes 0..124 at
 //! 124..128.
 //!
 //! Version 1 headers carried five state counts and put the payload CRC
 //! at 72..76. Version 2 carries six and puts it at 80..84. Both layouts
 //! fit inside the padding, so HEADER_LEN does not change. The reader
-//! accepts both versions; the writer writes version 2 only.
+//! Version 3 adds the too_old count and moves the CRC to 88..92.
+//! The reader accepts versions 1-3; the writer writes version 3 only.
 
 pub const MAGIC: [u8; 4] = *b"BKLG";
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 pub const HEADER_LEN: usize = 128;
 
 #[repr(u8)]
@@ -83,7 +84,7 @@ pub struct Header {
     pub count: u64,
     pub generation: u64,
     pub wal_cut: u64,
-    pub state_counts: [u64; 6],
+    pub state_counts: [u64; 7],
     pub payload_crc: u32,
 }
 
@@ -95,7 +96,7 @@ impl Header {
             count: 0,
             generation: 0,
             wal_cut: 0,
-            state_counts: [0; 6],
+            state_counts: [0; 7],
             payload_crc: 0,
         }
     }
@@ -113,7 +114,7 @@ impl Header {
             let o: usize = 32 + i * 8;
             b[o..o + 8].copy_from_slice(&c.to_le_bytes());
         }
-        b[80..84].copy_from_slice(&self.payload_crc.to_le_bytes());
+        b[88..92].copy_from_slice(&self.payload_crc.to_le_bytes());
         let crc: u32 = crc32fast::hash(&b[..124]);
         b[124..128].copy_from_slice(&crc.to_le_bytes());
         b
@@ -136,13 +137,14 @@ impl Header {
         let (counts, crc_off): (usize, usize) = match version {
             1 => (5, 72),
             2 => (6, 80),
+            3 => (7, 88),
             other => return Err(FormatError::Version(other)),
         };
         let kind: FileKind =
             FileKind::from_u8(b[6]).ok_or(FormatError::Kind)?;
         let key_type: KeyType =
             KeyType::from_u8(b[7]).ok_or(FormatError::Kind)?;
-        let mut state_counts: [u64; 6] = [0; 6];
+        let mut state_counts: [u64; 7] = [0; 7];
         for (i, c) in state_counts.iter_mut().take(counts).enumerate() {
             *c = u64_at(b, 32 + i * 8);
         }
@@ -170,6 +172,27 @@ pub fn u32_at(b: &[u8], o: usize) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn header_can_retain_too_old_count() {
+        let mut header: Header = Header::new(FileKind::BaseIds);
+        assert_eq!(header.state_counts.len(), 7);
+        header.state_counts[6] = 123;
+        assert_eq!(Header::decode(&header.encode()).unwrap(), header);
+    }
+
+    #[test]
+    fn header_v2_decodes_with_too_old_zero() {
+        let mut bytes: [u8; HEADER_LEN] = sample().encode();
+        bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
+        bytes[80..84].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        bytes[84..92].fill(0);
+        let crc: u32 = crc32fast::hash(&bytes[..124]);
+        bytes[124..128].copy_from_slice(&crc.to_le_bytes());
+        let header: Header = Header::decode(&bytes).unwrap();
+        assert_eq!(header.state_counts, [1, 2, 3, 4, 5, 6, 0]);
+        assert_eq!(header.payload_crc, 0xdead_beef);
+    }
+
     fn sample() -> Header {
         Header {
             kind: FileKind::BaseIds,
@@ -177,7 +200,7 @@ mod tests {
             count: 42,
             generation: 7,
             wal_cut: 99,
-            state_counts: [1, 2, 3, 4, 5, 6],
+            state_counts: [1, 2, 3, 4, 5, 6, 7],
             payload_crc: 0xdead_beef,
         }
     }
@@ -191,9 +214,9 @@ mod tests {
     }
 
     #[test]
-    fn header_v2_round_trips_six_counts() {
+    fn header_v3_round_trips_seven_counts() {
         let h: Header = Header {
-            state_counts: [1, 2, 3, 4, 5, 6],
+            state_counts: [1, 2, 3, 4, 5, 6, 7],
             ..sample()
         };
         let b: [u8; HEADER_LEN] = h.encode();
@@ -221,7 +244,7 @@ mod tests {
         let crc: u32 = crc32fast::hash(&b[..124]);
         b[124..128].copy_from_slice(&crc.to_le_bytes());
         let h: Header = Header::decode(&b).unwrap();
-        assert_eq!(h.state_counts, [1, 2, 3, 4, 5, 0]);
+        assert_eq!(h.state_counts, [1, 2, 3, 4, 5, 0, 0]);
         assert_eq!(h.payload_crc, 0xdead_beef);
         assert_eq!((h.count, h.generation, h.wal_cut), (42, 7, 99));
     }
