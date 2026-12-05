@@ -11,6 +11,9 @@ use std::collections::HashMap;
 
 use crate::meta::{Meta, State};
 
+/// `(id, timestamp)` pairs in ascending ID order.
+pub type TerminalPairs = Vec<(u64, u32)>;
+
 pub struct TerminalFilter {
     pairs: Vec<(u64, u32)>,
     pos: usize,
@@ -56,7 +59,7 @@ impl TerminalFilter {
     }
 
     /// `(kept, dropped)`; pairs never observed are kept.
-    pub fn finish(mut self) -> (Vec<(u64, u32)>, Vec<(u64, u32)>) {
+    pub fn finish(mut self) -> (TerminalPairs, TerminalPairs) {
         self.kept.extend_from_slice(&self.pairs[self.pos..]);
         (self.kept, self.dropped)
     }

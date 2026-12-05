@@ -616,7 +616,7 @@ mod tests {
         let r: ImportReport = run(&a).unwrap();
         assert_eq!(r.final_counts.too_old, 1);
         let qdir: PathBuf = data.join("youtube_video");
-        let mut q: Queue = Queue::open(&qdir, params()).unwrap();
+        let q: Queue = Queue::open(&qdir, params()).unwrap();
         assert_eq!(q.state(0), Some(State::TooOld));
         assert_eq!(q.meta(0).unwrap().0, 0xB6);
         assert_eq!(q.meta(0).unwrap().year(), None);
