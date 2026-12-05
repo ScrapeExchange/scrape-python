@@ -1037,3 +1037,91 @@ class TestRequeueTooOld(
             '(BACKLOG_SERVER_DSN)\n',
         )
 
+    async def test_sigint_during_delta_wait_stops(self) -> None:
+        '''Ctrl-C while waiting for compaction ends the run without
+        waiting for the delta to drop.'''
+        handlers: list[Any] = []
+
+        def fake_signal(signum: int, handler: Any) -> Any:
+            handlers.append(handler)
+            return signal.SIG_DFL
+
+        waits: list[float] = []
+
+        async def sleep(delay: float) -> None:
+            waits.append(delay)
+            if len(waits) == 1:
+                handlers[0](signal.SIGINT, None)
+            elif len(waits) > 3:
+                raise RuntimeError('still waiting after Ctrl-C')
+
+        queue: _RequeueQueue = _RequeueQueue(
+            [TooOldScanPage('5', True, 1, {2019: 1})],
+            deltas=[9_000_000],
+        )
+        rc, _, err = await self._run(
+            queue, _requeue_ns(), sleep=AsyncMock(side_effect=sleep),
+            signal_patch=fake_signal,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(queue.calls, [])
+        self.assertEqual(len(waits), 1)
+        self.assertIn('resume with --cursor 0', err)
+
+
+class TestRequeueTooOldArgs(unittest.TestCase):
+    '''Bad --batch-size and --cursor values are rejected by argparse
+    with a clear message, not sent to the server.'''
+
+    def _parse(self, *args: str) -> argparse.Namespace:
+        from tools.yt_video_queue import _build_parser
+        return _build_parser().parse_args(['requeue-too-old', *args])
+
+    def _rejected(self, *args: str) -> str:
+        err = StringIO()
+        with patch('sys.stderr', err), self.assertRaises(SystemExit):
+            self._parse(*args)
+        return err.getvalue()
+
+    def test_batch_size_bounds(self) -> None:
+        self.assertEqual(self._parse('--batch-size', '1').batch_size, 1)
+        self.assertEqual(
+            self._parse('--batch-size', '1000000').batch_size, 1_000_000,
+        )
+        for bad in ('0', '-5', '1000001', 'many'):
+            self.assertIn('--batch-size', self._rejected(
+                '--batch-size', bad,
+            ))
+
+    def test_cursor_must_be_u64(self) -> None:
+        top: str = '18446744073709551615'
+        self.assertEqual(self._parse('--cursor', top).cursor, top)
+        self.assertEqual(self._parse('--cursor', '0').cursor, '0')
+        for bad in ('abc', '-1', '1.5', '18446744073709551616', ''):
+            self.assertIn('--cursor', self._rejected('--cursor', bad))
+
+
+
+class TestRequeueCutoffEnvFile(unittest.TestCase):
+    '''The shared .env carries every scraper setting; reading the
+    cutoff from it must ignore the others instead of failing.'''
+
+    def test_extra_env_file_keys_ignored(self) -> None:
+        from tools.yt_video_queue import _CutoffSettings
+        tmp: str = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        env_file: Path = Path(tmp, '.env')
+        env_file.write_text(
+            'YOUTUBE_VIDEO_PUBLISH_CUTOFF=2012-01-01\n'
+            'CHANNEL_MIN_SUBSCRIBERS=100\n'
+            'BACKLOG_SERVER_DSN=redis://localhost:6390/0\n',
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            settings: _CutoffSettings = _CutoffSettings(
+                _env_file=str(env_file),
+            )
+        self.assertEqual(settings.video_publish_cutoff, date(2012, 1, 1))
+
+    def test_default_env_file_is_dotenv(self) -> None:
+        from tools.yt_video_queue import _CutoffSettings
+        self.assertEqual(_CutoffSettings.model_config['env_file'], '.env')

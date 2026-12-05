@@ -58,6 +58,9 @@ _PROGRESS_INTERVAL: int = 100_000_000
 # from_year sent when only --include-unknown is given: no known year
 # can match 9999 (the server caps years at 2035).
 _UNKNOWN_ONLY_FROM_YEAR: int = 9999
+# Largest cursor and batch size the server accepts.
+_U64_MAX: int = 2**64 - 1
+_TOO_OLD_SCAN_MAX: int = 1_000_000
 _DEFAULT_CUTOFF: date = date(1970, 1, 1)
 
 
@@ -135,6 +138,31 @@ def _add_enqueue_policy_flags(
         action='store_true',
         default=None,
     )
+
+
+def _u64_cursor(text: str) -> str:
+    '''argparse type for --cursor: a decimal u64, kept as a string
+    because the server takes it verbatim.'''
+    if not text.isascii() or not text.isdigit() or int(text) > _U64_MAX:
+        raise argparse.ArgumentTypeError(
+            f'{text!r} is not a decimal ID between 0 and {_U64_MAX}',
+        )
+    return text
+
+
+def _batch_size(text: str) -> int:
+    '''argparse type for --batch-size: 1..TOO_OLD_SCAN_MAX.'''
+    try:
+        value: int = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f'{text!r} is not a whole number',
+        ) from None
+    if not 1 <= value <= _TOO_OLD_SCAN_MAX:
+        raise argparse.ArgumentTypeError(
+            f'{value} is outside 1..{_TOO_OLD_SCAN_MAX}',
+        )
+    return value
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -247,14 +275,15 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     c_requeue.add_argument(
-        '--cursor', default='0', metavar='ID',
+        '--cursor', type=_u64_cursor, default='0', metavar='ID',
         help=(
             'decimal u64 ID to resume from; a Ctrl-C run prints the '
             'value to use (default 0, the start)'
         ),
     )
     c_requeue.add_argument(
-        '--batch-size', type=int, default=200_000, metavar='N',
+        '--batch-size', type=_batch_size, default=200_000,
+        metavar='N',
         help=(
             'IDs scanned per server call (default 200000, at most '
             '1000000); smaller keeps each call under its time budget'
@@ -942,6 +971,13 @@ def _write_too_old_table(totals: dict[int | None, int]) -> None:
     sys.stdout.write(f'{"total":<10} {sum(totals.values()):>12}\n')
 
 
+class _CutoffSettings(YouTubeVideoAgeSettings):
+    '''Reads only the cutoff; the shared ``.env`` holds many other
+    scraper settings, which are ignored here.'''
+
+    model_config = SettingsConfigDict(env_file='.env', extra='ignore')
+
+
 def _requeue_cutoff(ns: argparse.Namespace) -> date:
     '''The cutoff the operator asked to check against.
 
@@ -950,9 +986,7 @@ def _requeue_cutoff(ns: argparse.Namespace) -> date:
     '''
     if ns.video_publish_cutoff is not None:
         return ns.video_publish_cutoff
-    settings: YouTubeVideoAgeSettings = YouTubeVideoAgeSettings(
-        _env_file='.env',
-    )
+    settings: _CutoffSettings = _CutoffSettings()
     return settings.video_publish_cutoff
 
 
@@ -1046,14 +1080,18 @@ async def cmd_requeue_too_old(
     try:
         while True:
             delta: int = await queue.delta_entries()
-            while delta > ns.max_delta:
+            while delta > ns.max_delta and not stop[0]:
                 sys.stderr.write(
                     f'delta holds {delta} entries; waiting '
                     f'{_DELTA_WAIT_SECONDS:.0f}s for compaction '
                     f'(above --max-delta {ns.max_delta})\n',
                 )
                 await asyncio.sleep(_DELTA_WAIT_SECONDS)
+                if stop[0]:
+                    break
                 delta = await queue.delta_entries()
+            if stop[0]:
+                break
             started: float = time.monotonic()
             page: TooOldScanPage = await queue.requeue_too_old_page(
                 cursor, ns.batch_size, sent_year,
