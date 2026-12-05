@@ -37,6 +37,7 @@ pub enum Request {
         id: u64,
         state: State,
         reason: Reason,
+        year: Option<u16>,
     },
     Requeue {
         id: u64,
@@ -359,19 +360,34 @@ async fn backlog(op: &str, args: &[Vec<u8>], c: &Ctx) -> Value {
             Request::Uploaded(ids)
         }
         "MARK" => {
-            let [id, state, reason] = rest else {
-                return wrong_args();
+            let (id, state, reason, year) = match rest {
+                [id, state, reason] => (id, state, reason, None),
+                [id, state, reason, kw, y] if upper(kw) == "YEAR" => {
+                    (id, state, reason, Some(y))
+                }
+                _ => return wrong_args(),
             };
             let state: State = match State::parse(text(state)) {
                 // `uploaded` is not terminal: BACKLOG.UPLOADED sets it.
                 Some(s) if s.is_terminal() => s,
                 _ => return err("ERR bad state"),
             };
+            let year: Option<u16> = match year {
+                None => None,
+                Some(y) => match text(y).parse::<u16>() {
+                    Ok(y) => Some(y),
+                    Err(_) => return err("ERR invalid year"),
+                },
+            };
+            if year.is_some() && state != State::TooOld {
+                return err("ERR year only for too_old");
+            }
             match one_id(id) {
                 Some(id) => Request::Mark {
                     id,
                     state,
                     reason: Reason::from_name(text(reason)),
+                    year,
                 },
                 None => return err("ERR invalid id"),
             }
@@ -850,6 +866,7 @@ mod tests {
                 id: 1,
                 state: State::Failed,
                 reason: Reason::Other,
+                year: None,
             }
         );
         assert_eq!(
@@ -859,6 +876,80 @@ mod tests {
                 lane: LaneId::Priority
             }
         );
+    }
+
+    #[tokio::test]
+    async fn mark_with_year_parses() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.MARK",
+                "youtube:video",
+                "AAAAAAAAAAE",
+                "too_old",
+                "too_old",
+                "YEAR",
+                "2019",
+            ],
+        )
+        .await;
+        assert_eq!(v, Value::Simple("OK".into()));
+        assert_eq!(
+            fake.seen.lock().unwrap()[0],
+            Request::Mark {
+                id: 1,
+                state: State::TooOld,
+                reason: Reason::TooOld,
+                year: Some(2019),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_year_bad_value_errors() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.MARK",
+                "youtube:video",
+                "AAAAAAAAAAE",
+                "too_old",
+                "too_old",
+                "YEAR",
+                "abc",
+            ],
+        )
+        .await;
+        assert_eq!(v, Value::Error("ERR invalid year".into()));
+        assert!(fake.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mark_year_wrong_state_errors() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.MARK",
+                "youtube:video",
+                "AAAAAAAAAAE",
+                "failed",
+                "other",
+                "YEAR",
+                "2019",
+            ],
+        )
+        .await;
+        assert_eq!(v, Value::Error("ERR year only for too_old".into()));
+        assert!(fake.seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

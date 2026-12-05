@@ -410,8 +410,13 @@ fn handle(
             }
             Reply::Count(n)
         }
-        Request::Mark { id, state, reason } => {
-            q.mark(id, state, reason, ts)?;
+        Request::Mark {
+            id,
+            state,
+            reason,
+            year,
+        } => {
+            q.mark(id, state, reason, year, ts)?;
             Reply::Ok
         }
         Request::Requeue { id, lane } => Reply::Bool(q.requeue(id, lane, ts)?),

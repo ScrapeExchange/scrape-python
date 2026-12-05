@@ -113,7 +113,7 @@ mod tests {
                     }
                     _ => {
                         let s: State = ALL_STATES[2 + (id % 3) as usize];
-                        q.mark(id, s, Reason::Other, round).unwrap();
+                        q.mark(id, s, Reason::Other, None, round).unwrap();
                         model.insert(id, s);
                     }
                 }
@@ -139,7 +139,9 @@ mod tests {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let mut queue: Queue = Queue::open(d.path(), params()).unwrap();
         queue.add(123, 0).unwrap();
-        queue.mark(123, State::TooOld, Reason::TooOld, 1).unwrap();
+        queue
+            .mark(123, State::TooOld, Reason::TooOld, None, 1)
+            .unwrap();
         compact(&mut queue);
         assert_eq!(queue.info().counts[6], 1);
         drop(queue);
@@ -173,7 +175,8 @@ mod tests {
                         q.complete(id, 0).unwrap();
                     }
                     _ => {
-                        q.mark(id, State::Failed, Reason::Other, 5).unwrap();
+                        q.mark(id, State::Failed, Reason::Other, None, 5)
+                            .unwrap();
                     }
                 }
             }

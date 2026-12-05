@@ -573,12 +573,22 @@ impl Queue {
         id: u64,
         state: State,
         reason: Reason,
+        year: Option<u16>,
         ts: u32,
     ) -> Result<(), QueueError> {
         if !state.is_terminal() {
             return Err(QueueError::BadState);
         }
-        self.put(id, Meta::new(state, false, reason), ts)?;
+        let m: Meta = match state {
+            State::TooOld => Meta::too_old(year),
+            _ => {
+                if year.is_some() {
+                    return Err(QueueError::BadState);
+                }
+                Meta::new(state, false, reason)
+            }
+        };
+        self.put(id, m, ts)?;
         self.leases.remove(id);
         Ok(())
     }
@@ -868,9 +878,11 @@ mod tests {
         }
         // Runs of records for one ID, for base IDs and new IDs alike.
         for id in [14u64, 700, 21_007, 35_000] {
-            q.mark(id, State::Failed, Reason::Transient, 2).unwrap();
+            q.mark(id, State::Failed, Reason::Transient, None, 2)
+                .unwrap();
             q.requeue(id, LaneId::Priority, 3).unwrap();
-            q.mark(id, State::Unavailable, Reason::Upcoming, 4).unwrap();
+            q.mark(id, State::Unavailable, Reason::Upcoming, None, 4)
+                .unwrap();
             q.requeue(id, LaneId::Main, 5).unwrap();
             q.complete(id, 6).unwrap();
         }
@@ -962,7 +974,7 @@ mod tests {
         assert!(!q.add(1, 0).unwrap());
         q.complete(1, 0).unwrap();
         assert!(!q.add(1, 0).unwrap());
-        q.mark(1, State::Failed, Reason::Other, 0).unwrap();
+        q.mark(1, State::Failed, Reason::Other, None, 0).unwrap();
         assert!(!q.add(1, 0).unwrap());
         assert_eq!(q.info().counts, [0, 0, 1, 0, 0, 0, 0]);
     }
@@ -1017,7 +1029,8 @@ mod tests {
         let now: Instant = Instant::now();
         q.force(1, 0).unwrap();
         q.pop(10, L, now).unwrap();
-        q.mark(1, State::Failed, Reason::BotDetection, 5).unwrap();
+        q.mark(1, State::Failed, Reason::BotDetection, None, 5)
+            .unwrap();
         assert_eq!(q.state(1), Some(State::Failed));
         assert_eq!(q.force(1, 0).unwrap(), ForceOutcome::Revived);
         assert_eq!(ids(&q.pop(10, L, now).unwrap()), vec![(1, true)]);
@@ -1127,9 +1140,39 @@ mod tests {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let mut q: Queue = q(&d);
         assert!(matches!(
-            q.mark(1, State::Scraped, Reason::None, 0),
+            q.mark(1, State::Scraped, Reason::None, None, 0),
             Err(QueueError::BadState)
         ));
+    }
+
+    #[test]
+    fn mark_too_old_with_year() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.mark(1, State::TooOld, Reason::TooOld, Some(2019), 5)
+            .unwrap();
+        assert_eq!(q.meta(1).unwrap().year(), Some(2019));
+        assert_eq!(q.meta(1).unwrap().state(), State::TooOld);
+    }
+
+    #[test]
+    fn mark_too_old_no_year() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.mark(1, State::TooOld, Reason::None, None, 5).unwrap();
+        assert_eq!(q.meta(1).unwrap().0, 0xB6);
+        assert_eq!(q.meta(1).unwrap().year(), None);
+    }
+
+    #[test]
+    fn mark_year_other_state_errors() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        assert!(matches!(
+            q.mark(1, State::Failed, Reason::Other, Some(2019), 5),
+            Err(QueueError::BadState)
+        ));
+        assert_eq!(q.meta(1), None);
     }
 
     #[test]
@@ -1138,7 +1181,9 @@ mod tests {
         {
             let mut queue: Queue = q(&d);
             queue.add(42, 0).unwrap();
-            queue.mark(42, State::TooOld, Reason::TooOld, 1).unwrap();
+            queue
+                .mark(42, State::TooOld, Reason::TooOld, None, 1)
+                .unwrap();
             queue.write_checkpoint().unwrap();
         }
         let mut queue: Queue = q(&d);
@@ -1186,7 +1231,8 @@ mod tests {
             for id in [5, 6, 7] {
                 q.add(id, 0).unwrap();
             }
-            q.mark(6, State::Failed, Reason::Premiere, 42).unwrap();
+            q.mark(6, State::Failed, Reason::Premiere, None, 42)
+                .unwrap();
             q.force(8, 0).unwrap();
             q.sync().unwrap();
         }
@@ -1272,7 +1318,7 @@ mod tests {
                 q.complete(id, 0).unwrap();
             }
             for id in 30..40 {
-                q.mark(id, State::Unavailable, Reason::Unavailable, 1)
+                q.mark(id, State::Unavailable, Reason::Unavailable, None, 1)
                     .unwrap();
             }
             q.write_checkpoint().unwrap();
@@ -1306,7 +1352,8 @@ mod tests {
         }
         drain(&mut q);
         q.complete(1, 0).unwrap();
-        q.mark(2, State::Failed, Reason::Transient, 9).unwrap();
+        q.mark(2, State::Failed, Reason::Transient, None, 9)
+            .unwrap();
         let snap: PathBuf = q.snapshot(root.path()).unwrap();
         assert!(snap.starts_with(root.path().join("youtube_video")));
         for id in 6..=8 {
@@ -1413,12 +1460,14 @@ mod tests {
         q.add(1, 0).unwrap();
         q.complete(1, 0).unwrap();
         q.add(2, 0).unwrap();
-        q.mark(2, State::Failed, Reason::Transient, 5).unwrap();
+        q.mark(2, State::Failed, Reason::Transient, None, 5)
+            .unwrap();
         q.add(3, 0).unwrap();
-        q.mark(3, State::Unavailable, Reason::Unavailable, 5)
+        q.mark(3, State::Unavailable, Reason::Unavailable, None, 5)
             .unwrap();
         q.add(4, 0).unwrap();
-        q.mark(4, State::Removed, Reason::Operator, 5).unwrap();
+        q.mark(4, State::Removed, Reason::Operator, None, 5)
+            .unwrap();
         for id in [1, 2, 3, 4] {
             assert!(q.uploaded(id, 10).unwrap(), "{id}");
             assert_eq!(q.state(id), Some(State::Uploaded), "{id}");

@@ -308,12 +308,14 @@ mod tests {
             q.add(3, 0).unwrap();
             q.force(4, 0).unwrap();
             q.add(5, 0).unwrap();
-            q.mark(5, MetaState::Failed, Reason::Other, 5).unwrap();
+            q.mark(5, MetaState::Failed, Reason::Other, None, 5)
+                .unwrap();
             q.add(6, 0).unwrap();
-            q.mark(6, MetaState::Unavailable, Reason::Unavailable, 5)
+            q.mark(6, MetaState::Unavailable, Reason::Unavailable, None, 5)
                 .unwrap();
             q.add(7, 0).unwrap();
-            q.mark(7, MetaState::Removed, Reason::Operator, 5).unwrap();
+            q.mark(7, MetaState::Removed, Reason::Operator, None, 5)
+                .unwrap();
             q.uploaded(8, 0).unwrap();
             q.write_checkpoint().unwrap();
         }

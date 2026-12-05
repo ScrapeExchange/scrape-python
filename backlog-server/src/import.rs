@@ -353,12 +353,20 @@ pub fn run(args: &ImportArgs) -> Result<ImportReport> {
                 let id: u64 = codec.encode(id.trim()).ok()?;
                 let state: State =
                     State::parse(state.trim()).filter(|s| s.is_terminal())?;
-                let m: Meta =
-                    Meta::new(state, false, Reason::from_name(reason.trim()));
+                let m: Meta = if state == State::TooOld {
+                    Meta::too_old(None)
+                } else {
+                    Meta::new(state, false, Reason::from_name(reason.trim()))
+                };
+                let ts: u32 = if state == State::TooOld {
+                    0
+                } else {
+                    parse_ts(ts)?
+                };
                 Some(Known {
                     id,
                     rank: RANK_TERMINAL,
-                    ts: parse_ts(ts)?,
+                    ts,
                     meta: m.0,
                 })
             },
@@ -429,7 +437,7 @@ pub fn run(args: &ImportArgs) -> Result<ImportReport> {
                 State::Uploaded => f.uploaded += 1,
                 State::TooOld => f.too_old += 1,
             }
-            if meta.state().is_terminal() {
+            if meta.state().is_terminal() && meta.state() != State::TooOld {
                 terminal.insert(win.id, win.ts);
             }
             group.clear();
@@ -566,6 +574,29 @@ mod tests {
         assert_eq!(q.state(1), Some(State::Unavailable));
         assert_eq!(q.meta(1).unwrap().reason(), Reason::Premiere);
         assert_eq!(pop_all(&mut q), vec![2]);
+    }
+
+    #[test]
+    fn import_too_old_is_b6_without_timestamp() {
+        let t: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let data: PathBuf = t.path().join("data");
+        let mut a: ImportArgs = args(&data);
+        a.terminal = Some(write(
+            t.path(),
+            "t.tsv",
+            &format!("{A}\ttoo_old\tother\t5\n"),
+        ));
+        let r: ImportReport = run(&a).unwrap();
+        assert_eq!(r.final_counts.too_old, 1);
+        let qdir: PathBuf = data.join("youtube_video");
+        let mut q: Queue = Queue::open(&qdir, params()).unwrap();
+        assert_eq!(q.state(0), Some(State::TooOld));
+        assert_eq!(q.meta(0).unwrap().0, 0xB6);
+        assert_eq!(q.meta(0).unwrap().year(), None);
+        assert_eq!(q.meta(0).unwrap().reason(), Reason::TooOld);
+        let term: HashMap<u64, u32> =
+            crate::base::read_terminal(&qdir.join("base"), 1).unwrap();
+        assert!(term.is_empty());
     }
 
     #[test]
