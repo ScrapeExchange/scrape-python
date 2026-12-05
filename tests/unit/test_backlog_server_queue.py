@@ -7,6 +7,7 @@ import scrape_exchange.backlog_server_queue as backlog_queue_module
 from scrape_exchange.backlog_server_queue import (
     BacklogServerUnsupported,
     BacklogServerVideoScrapeQueue,
+    TooOldScanPage,
     normalize_reason,
 )
 from scrape_exchange.scraper_metrics import (
@@ -342,6 +343,42 @@ class TestBacklogServerQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.calls, [
             ('BACKLOG.UPLOADED', QUEUE, 'a' * 11, 'b' * 11),
         ])
+
+    async def test_requeue_too_old_page_parses_reply(self) -> None:
+        queue, fake = make([[
+            b'18446744073709551000', 0, 5,
+            b'2019', 2, b'unknown', 1,
+        ]])
+        page: TooOldScanPage = await queue.requeue_too_old_page(
+            '0', 200000, 2015, include_unknown=True, dry_run=True,
+        )
+        self.assertEqual(fake.calls, [(
+            'BACKLOG.REQUEUETOOOLD', QUEUE, '0', '200000', '2015',
+            'UNKNOWN', 'DRYRUN',
+        )])
+        self.assertEqual(page, TooOldScanPage(
+            next_cursor='18446744073709551000',
+            done=False,
+            scanned=5,
+            by_year={2019: 2, None: 1},
+        ))
+
+    async def test_requeue_too_old_page_done(self) -> None:
+        queue, fake = make([[b'0', 1, 0]])
+        page: TooOldScanPage = await queue.requeue_too_old_page(
+            '123', 1000, 2015, include_unknown=False, dry_run=False,
+        )
+        self.assertEqual(fake.calls, [(
+            'BACKLOG.REQUEUETOOOLD', QUEUE, '123', '1000', '2015',
+        )])
+        self.assertEqual(page, TooOldScanPage('0', True, 0, {}))
+
+    async def test_delta_entries_reads_info(self) -> None:
+        queue, fake = make([[
+            'queued', 1, 'delta_entries', 9_000_000,
+        ]])
+        self.assertEqual(await queue.delta_entries(), 9_000_000)
+        self.assertEqual(fake.calls, [('BACKLOG.INFO', QUEUE)])
 
     async def test_uploaded_and_done_read_states(self) -> None:
         ids: list[str] = ['a' * 11, 'b' * 11, 'c' * 11, 'd' * 11]

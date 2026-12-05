@@ -3,15 +3,24 @@
 import argparse
 import os
 import shutil
+import signal
 import tempfile
 import unittest
+from collections.abc import Callable
+from datetime import date
 from io import StringIO
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 
+from scrape_exchange.backlog_server_queue import (
+    BacklogServerVideoScrapeQueue,
+    TooOldScanPage,
+)
 from scrape_exchange.video_scrape_queue import (
+    VideoScrapeQueueSettings,
     VideoState,
 )
 from tools.yt_video_queue import main_async
@@ -383,10 +392,7 @@ class TestIngestSentinels(
                 # Normal output file is left alone:
                 'video-min-ddddddddddd.json.br',
             ]:
-                with open(
-                    os.path.join(td, name), 'w',
-                ) as f:
-                    f.write('')
+                Path(os.path.join(td, name)).write_text('')
             from tools.yt_video_queue import (
                 cmd_ingest_sentinels,
             )
@@ -739,3 +745,295 @@ class TestBacklogServerUnsupported(
             'search is not supported when BACKLOG_SERVER_DSN is set',
             err.getvalue(),
         )
+
+
+class _NoRedis:
+    '''Placeholder redis client; the fake queue never uses it.'''
+
+    async def execute_command(self, *args: object) -> object:
+        return None
+
+
+class _RequeueQueue(BacklogServerVideoScrapeQueue):
+    '''A backlog queue that answers from canned pages.'''
+
+    def __init__(
+        self,
+        pages: list[TooOldScanPage],
+        deltas: list[int] | None = None,
+    ) -> None:
+        super().__init__(  # type: ignore[arg-type]
+            _NoRedis(), VideoScrapeQueueSettings(),
+        )
+        self._pages: list[TooOldScanPage] = list(pages)
+        self._deltas: list[int] = list(deltas or [0])
+        self.calls: list[tuple[str, int, int, bool, bool]] = []
+        self.on_page: Callable[[], None] | None = None
+
+    async def delta_entries(self) -> int:
+        if len(self._deltas) > 1:
+            return self._deltas.pop(0)
+        return self._deltas[0]
+
+    async def requeue_too_old_page(
+        self, cursor: str, count: int, from_year: int, *,
+        include_unknown: bool, dry_run: bool,
+    ) -> TooOldScanPage:
+        self.calls.append(
+            (cursor, count, from_year, include_unknown, dry_run),
+        )
+        if self.on_page is not None:
+            self.on_page()
+        return self._pages.pop(0)
+
+
+def _requeue_ns(**overrides: object) -> argparse.Namespace:
+    values: dict[str, object] = {
+        'from_year': 2015,
+        'include_unknown': False,
+        'dry_run': False,
+        'cursor': '0',
+        'batch_size': 200_000,
+        'max_rate': 2_000_000,
+        'max_delta': 8_000_000,
+        'video_publish_cutoff': date(2015, 1, 1),
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+class TestRequeueTooOld(
+    unittest.IsolatedAsyncioTestCase,
+):
+
+    async def _run(
+        self,
+        queue: _RequeueQueue,
+        ns: argparse.Namespace,
+        *,
+        sleep: AsyncMock | None = None,
+        signal_patch: Any = None,
+    ) -> tuple[int, str, str]:
+        from tools.yt_video_queue import cmd_requeue_too_old
+
+        out = StringIO()
+        err = StringIO()
+        sleep_mock: AsyncMock = sleep or AsyncMock()
+        patches: list[Any] = [
+            patch('sys.stdout', out),
+            patch('sys.stderr', err),
+            patch(
+                'tools.yt_video_queue.asyncio.sleep', new=sleep_mock,
+            ),
+        ]
+        if signal_patch is not None:
+            patches.append(patch(
+                'tools.yt_video_queue.signal.signal', new=signal_patch,
+            ))
+        with patches[0], patches[1], patches[2]:
+            if len(patches) == 4:
+                with patches[3]:
+                    rc: int = await cmd_requeue_too_old(ns, queue)
+            else:
+                rc = await cmd_requeue_too_old(ns, queue)
+        return rc, out.getvalue(), err.getvalue()
+
+    async def test_histogram_dry_run_never_refused(self) -> None:
+        queue: _RequeueQueue = _RequeueQueue([TooOldScanPage(
+            '0', True, 100, {2001: 60, None: 40},
+        )])
+        out = StringIO()
+        err = StringIO()
+        with patch.dict(os.environ, {}, clear=True), patch(
+            'tools.yt_video_queue.make_video_scrape_queue',
+            return_value=queue,
+        ), patch(
+            'tools.yt_video_queue.redis_from_url',
+            return_value=AsyncMock(),
+        ), patch('sys.stdout', out), patch('sys.stderr', err), patch(
+            'tools.yt_video_queue.asyncio.sleep', new=AsyncMock(),
+        ):
+            rc: int = await main_async([
+                'requeue-too-old', '--dry-run',
+                '--include-unknown', '--from-year', '0',
+            ])
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            'video publish cutoff: 1970-01-01', err.getvalue(),
+        )
+        self.assertIn('unknown', out.getvalue())
+        self.assertIn('total', out.getvalue())
+        self.assertEqual(queue.calls, [(
+            '0', 200_000, 0, True, True,
+        )])
+
+    async def test_cli_loops_until_done(self) -> None:
+        queue: _RequeueQueue = _RequeueQueue([
+            TooOldScanPage('10', False, 5, {2019: 2}),
+            TooOldScanPage('20', True, 3, {2019: 1, None: 1}),
+        ])
+        rc, out, _ = await self._run(queue, _requeue_ns())
+        self.assertEqual(rc, 0)
+        self.assertEqual([c[0] for c in queue.calls], ['0', '10'])
+        self.assertIn('2019', out)
+        self.assertIn('unknown', out)
+        self.assertIn('total', out)
+        # 2019: 2 + 1; unknown: 1; total 4.
+        self.assertIn('3', out)
+        self.assertIn('4', out)
+
+    async def test_guard_refuses_year_before_cutoff(self) -> None:
+        queue: _RequeueQueue = _RequeueQueue([])
+        rc, _, err = await self._run(
+            queue,
+            _requeue_ns(
+                from_year=2014,
+                video_publish_cutoff=date(2015, 3, 1),
+            ),
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn('2015-03-01', err)
+        self.assertEqual(queue.calls, [])
+
+    async def test_guard_allows_equal_year(self) -> None:
+        queue: _RequeueQueue = _RequeueQueue([
+            TooOldScanPage('0', True, 1, {2015: 1}),
+        ])
+        rc, _, _ = await self._run(
+            queue,
+            _requeue_ns(
+                from_year=2015,
+                video_publish_cutoff=date(2015, 3, 1),
+            ),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(queue.calls[0][2], 2015)
+
+    async def test_guard_refuses_unknown_with_default_cutoff(self) -> None:
+        queue: _RequeueQueue = _RequeueQueue([])
+        rc, _, err = await self._run(
+            queue,
+            _requeue_ns(
+                from_year=None, include_unknown=True,
+                video_publish_cutoff=date(1970, 1, 1),
+            ),
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn('1970-01-01', err)
+        self.assertEqual(queue.calls, [])
+
+    async def test_guard_reads_env(self) -> None:
+        queue: _RequeueQueue = _RequeueQueue([
+            TooOldScanPage('0', True, 0, {}),
+        ])
+        with patch.dict(
+            os.environ,
+            {'YOUTUBE_VIDEO_PUBLISH_CUTOFF': '2016-06-01'},
+        ):
+            rc, _, err = await self._run(
+                queue,
+                _requeue_ns(
+                    from_year=2015, video_publish_cutoff=None,
+                ),
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn('2016-06-01', err)
+        self.assertEqual(queue.calls, [])
+
+    async def test_guard_flag_overrides_env(self) -> None:
+        queue: _RequeueQueue = _RequeueQueue([])
+        with patch.dict(
+            os.environ,
+            {'YOUTUBE_VIDEO_PUBLISH_CUTOFF': '2010-01-01'},
+        ):
+            rc, _, err = await self._run(
+                queue,
+                _requeue_ns(
+                    from_year=2014,
+                    video_publish_cutoff=date(2015, 3, 1),
+                ),
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn('2015-03-01', err)
+        self.assertNotIn('2010-01-01', err)
+
+    async def test_waits_while_delta_high(self) -> None:
+        sleep_mock: AsyncMock = AsyncMock()
+        queue: _RequeueQueue = _RequeueQueue(
+            [TooOldScanPage('0', True, 0, {})],
+            deltas=[9_000_000, 1_000_000],
+        )
+        rc, _, _ = await self._run(
+            queue, _requeue_ns(), sleep=sleep_mock,
+        )
+        self.assertEqual(rc, 0)
+        delays: list[float] = [
+            call.args[0] for call in sleep_mock.await_args_list
+        ]
+        self.assertIn(30.0, delays)
+
+    async def test_cursor_resume_passed_through(self) -> None:
+        cursor: str = '18446744073709551000'
+        queue: _RequeueQueue = _RequeueQueue([
+            TooOldScanPage('18446744073709551001', True, 0, {}),
+        ])
+        rc, _, _ = await self._run(
+            queue, _requeue_ns(cursor=cursor),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(queue.calls[0][0], cursor)
+        self.assertEqual(queue.calls[0][1], 200_000)
+
+    async def test_include_unknown_only_sends_9999(self) -> None:
+        queue: _RequeueQueue = _RequeueQueue([
+            TooOldScanPage('0', True, 1, {None: 1}),
+        ])
+        rc, _, _ = await self._run(
+            queue,
+            _requeue_ns(
+                from_year=None, include_unknown=True,
+                video_publish_cutoff=date(2015, 1, 1),
+            ),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(queue.calls[0][2], 9999)
+        self.assertTrue(queue.calls[0][3])
+
+    async def test_sigint_prints_resume_cursor(self) -> None:
+        handlers: list[Any] = []
+
+        def fake_signal(signum: int, handler: Any) -> Any:
+            handlers.append(handler)
+            return signal.SIG_DFL
+
+        queue: _RequeueQueue = _RequeueQueue([
+            TooOldScanPage('7', False, 4, {2019: 4}),
+            TooOldScanPage('8', True, 1, {2019: 1}),
+        ])
+
+        def interrupt_page() -> None:
+            handlers[0](signal.SIGINT, None)
+
+        queue.on_page = interrupt_page
+        rc, out, err = await self._run(
+            queue, _requeue_ns(), signal_patch=fake_signal,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn('2019', out)
+        self.assertIn('resume with --cursor 7', err)
+        self.assertEqual(len(queue.calls), 1)
+
+    async def test_redis_backend_refused(self) -> None:
+        queue = AsyncMock()
+        out = StringIO()
+        err = StringIO()
+        from tools.yt_video_queue import cmd_requeue_too_old
+        with patch('sys.stdout', out), patch('sys.stderr', err):
+            rc: int = await cmd_requeue_too_old(_requeue_ns(), queue)
+        self.assertEqual(rc, 2)
+        self.assertEqual(
+            err.getvalue(),
+            'requeue-too-old requires backlog-server '
+            '(BACKLOG_SERVER_DSN)\n',
+        )
+

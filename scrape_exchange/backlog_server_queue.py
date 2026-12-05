@@ -13,6 +13,7 @@ Popped IDs are leased; ``complete`` or ``mark`` resolves the lease and
 '''
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -53,6 +54,23 @@ _RETRIES_EXHAUSTED_PREFIX: str = 'transient retries exhausted'
 # One warning per process: a fleet rollout leaves some old servers for
 # a while, and an operator needs the hint once, not once per command.
 _PRIORITY_WARNED: bool = False
+
+
+@dataclasses.dataclass
+class TooOldScanPage:
+    '''One ``BACKLOG.REQUEUETOOOLD`` reply.
+
+    ``next_cursor`` is a decimal u64 *string* on purpose: the cursor
+    is passed back to the server verbatim, and a full u64 does not fit
+    a JavaScript-style integer. ``by_year`` maps a publication year to
+    the number of ``too_old`` IDs seen in it; ``None`` is the unknown
+    year bucket.
+    '''
+
+    next_cursor: str
+    done: bool
+    scanned: int
+    by_year: dict[int | None, int]
 
 
 class BacklogServerUnsupported(NotImplementedError):
@@ -111,6 +129,14 @@ def _text(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode()
     return str(value)
+
+
+def _year(value: Any) -> int | None:
+    '''``unknown`` (or ``None``) -> None, otherwise the decimal year.'''
+    if value is None:
+        return None
+    text: str = _text(value)
+    return None if text == 'unknown' else int(text)
 
 
 _DONE_STATES: frozenset[str] = frozenset({'scraped', 'uploaded'})
@@ -363,6 +389,52 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
         counted by the scraper, so this always returns 0.'''
         await self._cmd('TOUCH', video_id)
         return 0
+
+    # -- operator scans -----------------------------------------------
+
+    async def requeue_too_old_page(
+        self, cursor: str, count: int, from_year: int, *,
+        include_unknown: bool, dry_run: bool,
+    ) -> TooOldScanPage:
+        '''Requeue one page of ``too_old`` videos by publication year.
+
+        *cursor* is the decimal u64 returned as ``next_cursor`` by the
+        previous page (``'0'`` to start). It stays a string end to end:
+        the server accepts the full u64 range and the client must not
+        lose the low digits.
+
+        :param count: IDs to scan in this call, at most 1000000.
+        :param from_year: keep IDs published in this year or later.
+        :param include_unknown: also keep IDs with no stored year.
+        :param dry_run: only count, requeue nothing.
+        '''
+        args: list[str] = [cursor, f'{count}', f'{from_year}']
+        if include_unknown:
+            args.append('UNKNOWN')
+        if dry_run:
+            args.append('DRYRUN')
+        reply: list[Any] = await self._cmd('REQUEUETOOOLD', *args)
+        by_year: dict[int | None, int] = {}
+        index: int = 3
+        while index + 1 < len(reply):
+            year: int | None = _year(reply[index])
+            by_year[year] = int(reply[index + 1])
+            index += 2
+        return TooOldScanPage(
+            next_cursor=_text(reply[0]),
+            done=bool(int(reply[1])),
+            scanned=int(reply[2]),
+            by_year=by_year,
+        )
+
+    async def delta_entries(self) -> int:
+        '''Number of IDs in the server's uncompacted delta.
+
+        A large requeue grows the delta until the next compaction, so
+        the CLI reads this before each page and waits while it is
+        above its ``--max-delta``.
+        '''
+        return (await self._info()).get('delta_entries', 0)
 
     # -- lookups ------------------------------------------------------
 
