@@ -14,13 +14,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::base::{BaseInfo, BaseScan, BaseWriter, write_terminal_paced};
+use crate::base::{BaseInfo, BaseScan, BaseWriter, write_terminal_pairs_paced};
 use crate::codec::Codec;
-use crate::compaction::CompactionJob;
+use crate::compaction::{CompactionJob, CompactionOutput};
 use crate::config::queue_dir_name;
 use crate::import::{FixedRecord, Merged, Sorter};
 use crate::meta::{Meta, Reason, State};
 use crate::queue::{Queue, QueueParams};
+use crate::terminal_filter::TerminalFilter;
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct MarkUploadedArgs {
@@ -104,7 +105,7 @@ pub fn run(a: &MarkUploadedArgs) -> Result<MarkUploadedReport> {
     fs::create_dir_all(&tmp)?;
     let mut report: MarkUploadedReport = MarkUploadedReport::default();
     let mut input: Merged<ExportId> = sort_ids(a, codec, &tmp, &mut report)?;
-    let job: CompactionJob = q
+    let mut job: CompactionJob = q
         .start_base_rewrite()
         .context("a compaction is already in progress")?;
     let mut w: BaseWriter = BaseWriter::create_paced(
@@ -113,13 +114,20 @@ pub fn run(a: &MarkUploadedArgs) -> Result<MarkUploadedReport> {
         job.wal_cut,
         job.pacing,
     )?;
-    merge(&job, &mut input, &mut w, &mut report)?;
+    // Take the map by value so the map and its sorted copy are never
+    // both alive.
+    let mut filter: TerminalFilter =
+        TerminalFilter::new(std::mem::take(&mut job.terminal));
+    merge(&job, &mut input, &mut w, &mut report, &mut filter)?;
     let info: BaseInfo = w.finish()?;
-    // Terminal states are kept, so the sidecar is carried over.
-    write_terminal_paced(&job.dir, job.generation, &job.terminal, job.pacing)?;
-    if let Some(cleanup) = q.finish_base_rewrite(info)? {
+    let (kept, dropped) = filter.finish();
+    write_terminal_pairs_paced(&job.dir, job.generation, &kept, job.pacing)?;
+    let out: CompactionOutput = CompactionOutput { info, dropped };
+    if let Some(cleanup) = q.finish_base_rewrite(out)? {
         cleanup.run()?;
     }
+    // Offline: free the legacy `too_old` timestamps in one go.
+    while q.prune_terminal_step(usize::MAX) > 0 {}
     q.sync()?;
     fs::remove_dir_all(&tmp)?;
     Ok(report)
@@ -162,6 +170,7 @@ fn merge(
     input: &mut Merged<ExportId>,
     w: &mut BaseWriter,
     report: &mut MarkUploadedReport,
+    filter: &mut TerminalFilter,
 ) -> Result<()> {
     let mut delta: Vec<(u64, Meta)> =
         job.frozen.iter().map(|(id, m)| (*id, *m)).collect();
@@ -192,6 +201,7 @@ fn merge(
             meta.expect("a base or delta entry for a known id")
         };
         w.push(id, out)?;
+        filter.observe(id, out);
     }
     Ok(())
 }
@@ -248,7 +258,7 @@ mod tests {
     use crate::config::queue_dir_name;
     use crate::meta::{Reason, State as MetaState};
     use crate::queue::{Queue, QueueParams};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -371,5 +381,76 @@ mod tests {
             .map(|p| p.id)
             .collect();
         assert_eq!(popped, vec![4]);
+    }
+
+    /// A queue whose generation 1 holds *entries*, with a sidecar that
+    /// carries a pair for each of them, the way a queue written before
+    /// this change has one.
+    fn seed_queue(qdir: &Path, entries: &[(u64, Meta)]) {
+        let mut q: Queue = Queue::open(qdir, params()).unwrap();
+        for (id, m) in entries {
+            q.add(*id, 0).unwrap();
+            q.mark(*id, m.state(), m.reason(), m.year(), 1).unwrap();
+        }
+        let job: crate::compaction::CompactionJob =
+            q.start_compaction().unwrap();
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        let g: u64 = out.info.generation;
+        q.finish_compaction(out).unwrap().unwrap().run().unwrap();
+        let legacy: HashMap<u64, u32> =
+            entries.iter().map(|(id, _)| (*id, 1)).collect();
+        crate::base::write_terminal(&qdir.join("base"), g, &legacy).unwrap();
+    }
+
+    fn args(d: &Path, ids: PathBuf) -> MarkUploadedArgs {
+        MarkUploadedArgs {
+            data_dir: d.to_path_buf(),
+            queue: "youtube:video".into(),
+            codec: "youtube_video".into(),
+            ids,
+            memory_limit_mb: 16,
+            run_records: Some(4),
+        }
+    }
+
+    #[test]
+    fn mark_uploaded_drops_too_old_pairs() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let qdir: PathBuf = d.path().join(queue_dir_name("youtube:video"));
+        std::fs::create_dir_all(&qdir).unwrap();
+        seed_queue(
+            &qdir,
+            &[
+                (5, Meta::too_old(None)),
+                (6, Meta::new(MetaState::Failed, false, Reason::Other)),
+            ],
+        );
+        let ids: PathBuf = d.path().join("ids.txt");
+        std::fs::write(&ids, "").unwrap();
+        let a: MarkUploadedArgs = args(d.path(), ids);
+        run(&a).unwrap();
+        let bdir: PathBuf = qdir.join("base");
+        let gens: Vec<u64> = crate::base::list_generations(&bdir).unwrap();
+        let g: u64 = *gens.last().unwrap();
+        let kept: HashMap<u64, u32> =
+            crate::base::read_terminal(&bdir, g).unwrap();
+        assert_eq!(kept, [(6u64, 1u32)].into_iter().collect());
+    }
+
+    #[test]
+    fn year_byte_survives_mark_uploaded() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let qdir: PathBuf = d.path().join(queue_dir_name("youtube:video"));
+        std::fs::create_dir_all(&qdir).unwrap();
+        let year: Meta = Meta::too_old(Some(2019));
+        seed_queue(&qdir, &[(4, year)]);
+        let ids: PathBuf = d.path().join("ids.txt");
+        std::fs::write(&ids, "").unwrap();
+        let a: MarkUploadedArgs = args(d.path(), ids);
+        run(&a).unwrap();
+        let q: Queue = Queue::open(&qdir, params()).unwrap();
+        assert_eq!(q.state(4), Some(MetaState::TooOld));
+        assert_eq!(q.meta(4), Some(year));
     }
 }

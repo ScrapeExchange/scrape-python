@@ -77,7 +77,8 @@ impl KnownSet {
         }
         self.counts[meta.state() as usize] += 1;
         self.active.insert(id, meta);
-        if meta.state().is_terminal() {
+        let state: State = meta.state();
+        if state.is_terminal() && state != State::TooOld {
             self.terminal_ts.insert(id, ts);
         } else {
             self.terminal_ts.remove(&id);
@@ -99,6 +100,18 @@ impl KnownSet {
 
     pub fn terminal_ts(&self) -> &HashMap<u64, u32> {
         &self.terminal_ts
+    }
+
+    /// Remove the given `(id, ts)` pairs from the live map, but only
+    /// where the live timestamp still equals the dropped one: a
+    /// terminal write that landed after the compaction froze its
+    /// snapshot must survive.
+    pub fn prune_terminal(&mut self, dropped: &[(u64, u32)]) {
+        for (id, ts) in dropped {
+            if self.terminal_ts.get(id) == Some(ts) {
+                self.terminal_ts.remove(id);
+            }
+        }
     }
 
     pub fn base(&self) -> &Arc<Base> {
@@ -355,6 +368,30 @@ mod tests {
         k.put(7, m(State::Failed), 123);
         assert_eq!(k.terminal_ts().get(&7), Some(&123));
         k.put(7, m(State::Queued), 200);
+        assert_eq!(k.terminal_ts().get(&7), None);
+    }
+
+    #[test]
+    fn too_old_gets_no_timestamp() {
+        let mut k: KnownSet =
+            KnownSet::new(Arc::new(Base::empty()), HashMap::new());
+        k.put(7, Meta::too_old(None), 123);
+        assert_eq!(k.terminal_ts().get(&7), None);
+        // A terminal state other than too_old still stores one.
+        k.put(8, m(State::Failed), 124);
+        assert_eq!(k.terminal_ts().get(&8), Some(&124));
+        // Moving an ID to too_old removes an older timestamp.
+        k.put(8, Meta::too_old(Some(2019)), 125);
+        assert_eq!(k.terminal_ts().get(&8), None);
+    }
+
+    #[test]
+    fn prune_keeps_newer_live_value() {
+        let live: HashMap<u64, u32> = [(7u64, 200u32)].into_iter().collect();
+        let mut k: KnownSet = KnownSet::new(Arc::new(Base::empty()), live);
+        k.prune_terminal(&[(7, 100)]);
+        assert_eq!(k.terminal_ts().get(&7), Some(&200));
+        k.prune_terminal(&[(7, 200)]);
         assert_eq!(k.terminal_ts().get(&7), None);
     }
 }

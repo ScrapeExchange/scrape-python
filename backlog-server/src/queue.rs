@@ -10,11 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::base::{
-    Base, BaseInfo, list_generations, read_terminal, remove_generation,
-};
+use crate::base::{Base, list_generations, read_terminal, remove_generation};
 use crate::checkpoint::{self, Checkpoint, LaneCkpt};
-use crate::compaction::CompactionJob;
+use crate::compaction::{CompactionJob, CompactionOutput};
 use crate::fileformat::FormatError;
 use crate::fsutil::remove_tmp_files;
 use crate::known::KnownSet;
@@ -195,6 +193,9 @@ pub struct Queue {
     /// Consecutive failed compactions, and when to try again.
     compaction_failures: u32,
     compaction_retry_at: Option<Instant>,
+    /// Terminal pairs a compaction dropped because their ID is
+    /// `too_old`; pruned from the live map in bounded steps.
+    pending_prune: Vec<(u64, u32)>,
 }
 
 /// First wait after a failed compaction; doubles per failure.
@@ -292,6 +293,7 @@ impl Queue {
             last_compaction: Instant::now(),
             compaction_failures: 0,
             compaction_retry_at: None,
+            pending_prune: Vec::new(),
         };
         let records: Vec<(u64, Record)> = replay(&wal_dir, c.replay_from_lsn)?;
         q.replayed = records.len();
@@ -710,9 +712,9 @@ impl Queue {
     /// the checkpoint's cut, and the next compaction truncates it.
     pub fn finish_compaction(
         &mut self,
-        info: BaseInfo,
+        out: CompactionOutput,
     ) -> Result<Option<CompactionCleanup>, QueueError> {
-        self.finish_install(info, false)
+        self.finish_install(out, false)
     }
 
     /// [`Queue::finish_compaction`] for a generation from
@@ -720,16 +722,17 @@ impl Queue {
     /// input: the per-state counts are recounted from it.
     pub fn finish_base_rewrite(
         &mut self,
-        info: BaseInfo,
+        out: CompactionOutput,
     ) -> Result<Option<CompactionCleanup>, QueueError> {
-        self.finish_install(info, true)
+        self.finish_install(out, true)
     }
 
     fn finish_install(
         &mut self,
-        info: BaseInfo,
+        out: CompactionOutput,
         recount: bool,
     ) -> Result<Option<CompactionCleanup>, QueueError> {
+        let CompactionOutput { info, dropped } = out;
         let Some((generation, wal_cut)) = self.compacting else {
             return Ok(None);
         };
@@ -743,6 +746,7 @@ impl Queue {
         } else {
             self.known.install_base(base);
         }
+        self.pending_prune.extend(dropped);
         self.compacting = None;
         self.last_compaction = Instant::now();
         self.compaction_failures = 0;
@@ -755,6 +759,20 @@ impl Queue {
             wal_dir: self.dir.join("wal"),
             wal_cut,
         }))
+    }
+
+    /// Prune up to *max* pairs from [`KnownSet::terminal_ts`] and
+    /// return how many remain. Drains from the end with `split_off`
+    /// so the vector shrinks as it goes.
+    pub fn prune_terminal_step(&mut self, max: usize) -> usize {
+        let n: usize = self.pending_prune.len();
+        if n == 0 || max == 0 {
+            return n;
+        }
+        let chunk: Vec<(u64, u32)> =
+            self.pending_prune.split_off(n.saturating_sub(max));
+        self.known.prune_terminal(&chunk);
+        self.pending_prune.len()
     }
 
     /// Give the frozen delta back after a failed compaction, remove
@@ -864,8 +882,9 @@ mod tests {
         }
         let job: crate::compaction::CompactionJob =
             q.start_compaction().unwrap();
-        let info: crate::base::BaseInfo = crate::compaction::run(&job).unwrap();
-        if let Some(c) = q.finish_compaction(info).unwrap() {
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        if let Some(c) = q.finish_compaction(out).unwrap() {
             c.run().unwrap();
         }
         for id in 3000..6000u64 {
@@ -1475,6 +1494,76 @@ mod tests {
         assert_eq!(q.info().counts[5], 4);
         // `uploaded` is not terminal, so no retention timestamp stays.
         assert!(q.known.terminal_ts().get(&2).is_none());
+    }
+
+    /// A queue whose generation 1 holds `too_old` ID 5 and `failed`
+    /// ID 6, with a sidecar that still carries both pairs, the way a
+    /// queue written before this change has one.
+    fn legacy_too_old_dir(dir: &Path) {
+        let mut q: Queue = Queue::open(dir, params()).unwrap();
+        q.add(5, 0).unwrap();
+        q.mark(5, State::TooOld, Reason::TooOld, None, 1).unwrap();
+        q.add(6, 0).unwrap();
+        q.mark(6, State::Failed, Reason::Other, None, 1).unwrap();
+        let job: crate::compaction::CompactionJob =
+            q.start_compaction().unwrap();
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        q.finish_compaction(out).unwrap().unwrap().run().unwrap();
+        let legacy: HashMap<u64, u32> =
+            [(5u64, 1u32), (6, 1)].into_iter().collect();
+        crate::base::write_terminal(&dir.join("base"), 1, &legacy).unwrap();
+    }
+
+    #[test]
+    fn first_compaction_frees_legacy_map() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        legacy_too_old_dir(d.path());
+        let mut q: Queue = Queue::open(d.path(), params()).unwrap();
+        assert_eq!(q.known.terminal_ts().get(&5), Some(&1));
+        q.add(7, 0).unwrap();
+        let job: crate::compaction::CompactionJob =
+            q.start_compaction().unwrap();
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        q.finish_compaction(out).unwrap().unwrap().run().unwrap();
+        assert_eq!(q.prune_terminal_step(1_000_000), 0);
+        assert_eq!(q.known.terminal_ts().get(&5), None);
+        assert_eq!(q.known.terminal_ts().get(&6), Some(&1));
+    }
+
+    #[test]
+    fn prune_step_is_bounded() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.pending_prune = vec![(1, 1), (2, 2), (3, 3)];
+        assert_eq!(q.prune_terminal_step(2), 1);
+        assert_eq!(q.prune_terminal_step(2), 0);
+    }
+
+    #[test]
+    fn legacy_directory_opens_same() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let base_dir: PathBuf = d.path().join("base");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let mut w: BaseWriter = BaseWriter::create(&base_dir, 1, 0).unwrap();
+        w.push(1, Meta(0xB6)).unwrap();
+        w.push(2, Meta(0x06)).unwrap();
+        w.finish().unwrap();
+        let sidecar: HashMap<u64, u32> =
+            [(1u64, 1u32), (2, 2)].into_iter().collect();
+        crate::base::write_terminal(&base_dir, 1, &sidecar).unwrap();
+        let c: Checkpoint = Checkpoint {
+            generation: 1,
+            ..Checkpoint::default()
+        };
+        crate::checkpoint::write(d.path(), &c).unwrap();
+        let q: Queue = Queue::open(d.path(), params()).unwrap();
+        assert_eq!(q.state(1), Some(State::TooOld));
+        assert_eq!(q.state(2), Some(State::TooOld));
+        assert_eq!(q.meta(1).unwrap().year(), None);
+        assert_eq!(q.meta(2).unwrap().year(), Some(2026));
+        assert_eq!(q.info().counts, [0, 0, 0, 0, 0, 0, 2]);
     }
 
     #[test]

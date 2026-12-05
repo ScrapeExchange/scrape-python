@@ -6,9 +6,12 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::base::{Base, BaseInfo, BaseScan, BaseWriter, write_terminal_paced};
+use crate::base::{
+    Base, BaseInfo, BaseScan, BaseWriter, write_terminal_pairs_paced,
+};
 use crate::meta::Meta;
 use crate::pacing::WritePacing;
+use crate::terminal_filter::TerminalFilter;
 
 pub struct CompactionJob {
     /// The queue's `base/` directory.
@@ -22,12 +25,23 @@ pub struct CompactionJob {
     pub pacing: WritePacing,
 }
 
+/// What [`run`] produced: the new generation's header and the
+/// terminal pairs it dropped because their meta is `too_old`.
+pub struct CompactionOutput {
+    pub info: BaseInfo,
+    pub dropped: Vec<(u64, u32)>,
+}
+
 /// Write generation `job.generation`: a streaming merge of the base
 /// with the frozen entries (frozen wins), plus the terminal sidecar.
-pub fn run(job: &CompactionJob) -> io::Result<BaseInfo> {
+///
+/// Takes the job by value so its terminal map can be moved into the
+/// [`TerminalFilter`] rather than copied.
+pub fn run(job: CompactionJob) -> io::Result<CompactionOutput> {
     let mut delta: Vec<(u64, Meta)> =
         job.frozen.iter().map(|(k, v)| (*k, *v)).collect();
     delta.sort_unstable_by_key(|(id, _)| *id);
+    let mut filter: TerminalFilter = TerminalFilter::new(job.terminal);
     let mut w: BaseWriter = BaseWriter::create_paced(
         &job.dir,
         job.generation,
@@ -58,10 +72,12 @@ pub fn run(job: &CompactionJob) -> io::Result<BaseInfo> {
             }
         };
         w.push(id, meta)?;
+        filter.observe(id, meta);
     }
     let info: BaseInfo = w.finish()?;
-    write_terminal_paced(&job.dir, job.generation, &job.terminal, job.pacing)?;
-    Ok(info)
+    let (kept, dropped) = filter.finish();
+    write_terminal_pairs_paced(&job.dir, job.generation, &kept, job.pacing)?;
+    Ok(CompactionOutput { info, dropped })
 }
 
 #[cfg(test)]
@@ -86,8 +102,8 @@ mod tests {
 
     fn compact(q: &mut Queue) {
         let job: CompactionJob = q.start_compaction().unwrap();
-        let info: BaseInfo = run(&job).unwrap();
-        if let Some(c) = q.finish_compaction(info).unwrap() {
+        let out: CompactionOutput = run(job).unwrap();
+        if let Some(c) = q.finish_compaction(out).unwrap() {
             c.run().unwrap();
         }
     }
@@ -151,6 +167,34 @@ mod tests {
     }
 
     #[test]
+    fn compaction_drops_legacy_too_old_pairs() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        {
+            let mut q: Queue = Queue::open(d.path(), params()).unwrap();
+            q.add(5, 0).unwrap();
+            q.mark(5, State::TooOld, Reason::TooOld, None, 1).unwrap();
+            q.add(6, 0).unwrap();
+            q.mark(6, State::Failed, Reason::Other, None, 1).unwrap();
+            compact(&mut q);
+        }
+        // Put back a sidecar that still holds the legacy too_old pair,
+        // the way a queue written before this change has one.
+        let bdir = d.path().join("base");
+        let legacy: HashMap<u64, u32> =
+            [(5u64, 1u32), (6, 1)].into_iter().collect();
+        crate::base::write_terminal(&bdir, 1, &legacy).unwrap();
+        let mut q: Queue = Queue::open(d.path(), params()).unwrap();
+        let job: CompactionJob = q.start_base_rewrite().unwrap();
+        let out: CompactionOutput = run(job).unwrap();
+        assert_eq!(out.dropped, vec![(5, 1)]);
+        let g: u64 = out.info.generation;
+        let kept: HashMap<u64, u32> =
+            crate::base::read_terminal(&bdir, g).unwrap();
+        assert_eq!(kept, [(6u64, 1u32)].into_iter().collect());
+        q.finish_base_rewrite(out).unwrap().unwrap().run().unwrap();
+    }
+
+    #[test]
     fn paced_compaction_matches_unpaced() {
         // A tiny window forces many writeback + throttle rounds.
         let paced_params: QueueParams = QueueParams {
@@ -200,9 +244,8 @@ mod tests {
             q.add(id, 0).unwrap();
         }
         let job: CompactionJob = q.start_compaction().unwrap();
-        let info: BaseInfo = run(&job).unwrap();
-        drop(job);
-        let cleanup = q.finish_compaction(info).unwrap().expect("cleanup");
+        let out: CompactionOutput = run(job).unwrap();
+        let cleanup = q.finish_compaction(out).unwrap().expect("cleanup");
         // Generation 2 is serving; generation 1 is only deleted by the
         // cleanup, which the owner leaves to another thread.
         assert_eq!(q.info().generation, 2);
@@ -230,10 +273,9 @@ mod tests {
                 q.add(id, 0).unwrap();
             }
             let job: CompactionJob = q.start_compaction().unwrap();
-            let info: BaseInfo = run(&job).unwrap();
-            drop(job);
+            let out: CompactionOutput = run(job).unwrap();
             // The process dies before the cleanup runs.
-            let _lost = q.finish_compaction(info).unwrap();
+            let _lost = q.finish_compaction(out).unwrap();
             q.sync().unwrap();
         }
         assert!(crate::base::ids_path(&bdir, 1).exists());
@@ -256,8 +298,8 @@ mod tests {
                 q.add(id, 0).unwrap();
             }
             q.complete(5, 0).unwrap();
-            let info: BaseInfo = run(&job).unwrap();
-            if let Some(c) = q.finish_compaction(info).unwrap() {
+            let out: CompactionOutput = run(job).unwrap();
+            if let Some(c) = q.finish_compaction(out).unwrap() {
                 c.run().unwrap();
             }
             assert_eq!(q.state(149), Some(State::Queued));
@@ -279,7 +321,7 @@ mod tests {
             }
             q.write_checkpoint().unwrap();
             let job: CompactionJob = q.start_compaction().unwrap();
-            run(&job).unwrap();
+            run(job).unwrap();
         }
         let q: Queue = Queue::open(d.path(), params()).unwrap();
         assert_eq!(q.info().generation, 0);

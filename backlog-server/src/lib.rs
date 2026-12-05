@@ -18,4 +18,5 @@ pub mod queue;
 pub mod resp;
 pub mod server;
 pub mod snapshot;
+pub mod terminal_filter;
 pub mod wal;

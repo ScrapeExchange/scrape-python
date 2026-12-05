@@ -479,12 +479,24 @@ pub fn write_terminal_paced(
     terminal: &HashMap<u64, u32>,
     pacing: WritePacing,
 ) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
     let mut pairs: Vec<(u64, u32)> =
         terminal.iter().map(|(k, v)| (*k, *v)).collect();
     pairs.sort_unstable();
+    write_terminal_pairs_paced(dir, generation, &pairs, pacing)
+}
+
+/// Write the terminal-timestamp sidecar for *generation* from an
+/// already sorted list of pairs.
+pub fn write_terminal_pairs_paced(
+    dir: &Path,
+    generation: u64,
+    pairs: &[(u64, u32)],
+    pacing: WritePacing,
+) -> io::Result<()> {
+    debug_assert!(pairs.windows(2).all(|w| w[0].0 < w[1].0));
+    fs::create_dir_all(dir)?;
     let mut payload: Vec<u8> = Vec::with_capacity(pairs.len() * 12);
-    for (id, ts) in &pairs {
+    for (id, ts) in pairs {
         payload.extend_from_slice(&id.to_le_bytes());
         payload.extend_from_slice(&ts.to_le_bytes());
     }
