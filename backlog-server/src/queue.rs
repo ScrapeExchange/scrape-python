@@ -740,8 +740,11 @@ impl Queue {
                 break;
             }
             next = last + 1;
-            pos = self.known.base().lower_bound(next);
-            self.known.base().will_need_range(pos, a.count);
+            // `pos` is already the first base entry >= `next`: every
+            // base entry below it was consumed, and the base cannot
+            // change within one call. The read-ahead advice given at
+            // the start covers the whole call.
+            debug_assert_eq!(pos, self.known.base().lower_bound(next));
             let more: bool = pos < self.known.base().len() as usize
                 || self.known.delta_too_old_from(next).next().is_some();
             if !more {
