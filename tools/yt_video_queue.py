@@ -9,14 +9,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import csv
 import dataclasses
 import json
 import os
 import re
+import signal
 import sys
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from datetime import date
 from pathlib import Path
-from typing import Awaitable, Callable, Iterator
+from typing import Any
 
 import httpx2 as httpx  # ExchangeClient raises httpx2 exception classes
 import redis.asyncio as aioredis
@@ -26,8 +31,12 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from scrape_exchange.backlog_server_queue import (
+    BacklogServerUnsupported,
+    BacklogServerVideoScrapeQueue,
+    TooOldScanPage,
+)
 from scrape_exchange.exchange_client import ExchangeClient
-from scrape_exchange.backlog_server_queue import BacklogServerUnsupported
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.scrape_api import get_data_by_param
 from scrape_exchange.video_queue_factory import make_video_scrape_queue
@@ -36,12 +45,23 @@ from scrape_exchange.video_scrape_queue import (
     VideoScrapeQueueSettings,
     VideoState,
 )
-
+from scrape_exchange.youtube.video_age import YouTubeVideoAgeSettings
 
 _VIDEO_ID_RE: re.Pattern[str] = re.compile(
     r'^[A-Za-z0-9_-]{11}$',
 )
 _ENQUEUE_POLICY_BATCH_SIZE: int = 1_000
+
+# requeue-too-old pacing and guard defaults.
+_DELTA_WAIT_SECONDS: float = 30.0
+_PROGRESS_INTERVAL: int = 100_000_000
+# from_year sent when only --include-unknown is given: no known year
+# can match 9999 (the server caps years at 2035).
+_UNKNOWN_ONLY_FROM_YEAR: int = 9999
+# Largest cursor and batch size the server accepts.
+_U64_MAX: int = 2**64 - 1
+_TOO_OLD_SCAN_MAX: int = 1_000_000
+_DEFAULT_CUTOFF: date = date(1970, 1, 1)
 
 
 _Handler = Callable[
@@ -120,6 +140,31 @@ def _add_enqueue_policy_flags(
     )
 
 
+def _u64_cursor(text: str) -> str:
+    '''argparse type for --cursor: a decimal u64, kept as a string
+    because the server takes it verbatim.'''
+    if not text.isascii() or not text.isdigit() or int(text) > _U64_MAX:
+        raise argparse.ArgumentTypeError(
+            f'{text!r} is not a decimal ID between 0 and {_U64_MAX}',
+        )
+    return text
+
+
+def _batch_size(text: str) -> int:
+    '''argparse type for --batch-size: 1..TOO_OLD_SCAN_MAX.'''
+    try:
+        value: int = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f'{text!r} is not a whole number',
+        ) from None
+    if not 1 <= value <= _TOO_OLD_SCAN_MAX:
+        raise argparse.ArgumentTypeError(
+            f'{value} is outside 1..{_TOO_OLD_SCAN_MAX}',
+        )
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p: argparse.ArgumentParser = (
         argparse.ArgumentParser(
@@ -182,6 +227,90 @@ def _build_parser() -> argparse.ArgumentParser:
     c_search.add_argument(
         '--by',
         choices=['last_error', 'source'],
+    )
+
+    c_requeue = sub.add_parser(
+        'requeue-too-old',
+        help=(
+            'return too_old videos to the scrape queue by publication '
+            'year after the cutoff moved earlier'
+        ),
+        description=(
+            'Requeue terminal too_old videos so they are scraped again '
+            'after YOUTUBE_VIDEO_PUBLISH_CUTOFF was moved to an '
+            'earlier date. The command scans backlog-server in ID '
+            'order and can stop and resume with --cursor. Run it with '
+            'the same cutoff the scrapers and the uploader use; '
+            'without --dry-run it refuses a year before that cutoff.'
+        ),
+        epilog=(
+            'Examples: "requeue-too-old --dry-run '
+            '--include-unknown --from-year 0" prints the full per-year '
+            'histogram. "requeue-too-old --from-year 2015 '
+            '--video-publish-cutoff 2015-03-01" requeues videos '
+            'published in 2015 or later.'
+        ),
+    )
+    c_requeue.add_argument(
+        '--from-year', type=int, default=None, metavar='YYYY',
+        help=(
+            'requeue too_old videos published in this year or later; '
+            'without --dry-run it must not be before the publication '
+            'cutoff year'
+        ),
+    )
+    c_requeue.add_argument(
+        '--include-unknown', action='store_true',
+        help=(
+            'also requeue too_old videos whose publication year is '
+            'unknown; without --dry-run this needs a non-default '
+            '--video-publish-cutoff'
+        ),
+    )
+    c_requeue.add_argument(
+        '--dry-run', action='store_true',
+        help=(
+            'only print the per-year counts, change nothing; always '
+            'allowed, even below the cutoff'
+        ),
+    )
+    c_requeue.add_argument(
+        '--cursor', type=_u64_cursor, default='0', metavar='ID',
+        help=(
+            'decimal u64 ID to resume from; a Ctrl-C run prints the '
+            'value to use (default 0, the start)'
+        ),
+    )
+    c_requeue.add_argument(
+        '--batch-size', type=_batch_size, default=200_000,
+        metavar='N',
+        help=(
+            'IDs scanned per server call (default 200000, at most '
+            '1000000); smaller keeps each call under its time budget'
+        ),
+    )
+    c_requeue.add_argument(
+        '--max-rate', type=int, default=2_000_000, metavar='N',
+        help=(
+            'scan at most N IDs per second (default 2000000) so the '
+            'server and the scrapers are not starved'
+        ),
+    )
+    c_requeue.add_argument(
+        '--max-delta', type=int, default=8_000_000, metavar='N',
+        help=(
+            'wait while the server delta holds more than N entries '
+            '(default 8000000), so requeues cannot outrun compaction'
+        ),
+    )
+    c_requeue.add_argument(
+        '--video-publish-cutoff', type=date.fromisoformat,
+        default=None, metavar='YYYY-MM-DD',
+        help=(
+            'publication cutoff to check against (default: '
+            'YOUTUBE_VIDEO_PUBLISH_CUTOFF from the environment or '
+            '.env); it must match the scrapers'
+        ),
     )
 
     return p
@@ -350,7 +479,7 @@ class EnqueueReport:
         },
     )
 
-    def add(self, other: 'EnqueueReport') -> None:
+    def add(self, other: EnqueueReport) -> None:
         self.processed += other.processed
         self.added += other.added
         self.duplicates += other.duplicates
@@ -371,7 +500,7 @@ def _chunks(
 
 
 async def _build_sources(
-    settings: 'YtVideoQueueSettings', *, remote_check: bool,
+    settings: YtVideoQueueSettings, *, remote_check: bool,
 ) -> _ScrapedBeforeSources:
     '''Construct the 'scraped before' collaborators from settings.
 
@@ -388,7 +517,7 @@ async def _build_sources(
                     settings.api_key_secret,
                     settings.exchange_url,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 warnings.append(
                     f'api check skipped: auth failed: {exc}',
                 )
@@ -426,7 +555,7 @@ async def _source_done(
         uploaded: dict[str, bool] = await queue.uploaded_many(
             video_ids, api_fallback=False,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return list(video_ids), 0, 0  # fail-open
     pending: list[str] = []
     uploaded_hits: int = 0
@@ -451,7 +580,7 @@ async def _source_terminal(
     for vid in video_ids:
         try:
             state: VideoState | None = await queue.get_state(vid)
-        except Exception:
+        except Exception:  # noqa: BLE001
             state = None
         if state is not None and (
             state in VideoState.terminal_states()
@@ -503,7 +632,7 @@ async def _source_api(
                 if exc.response.status_code == 404:
                     return False
                 return None
-            except Exception:
+            except Exception:  # noqa: BLE001
                 return None
 
     results: list[bool | None] = await asyncio.gather(
@@ -579,7 +708,7 @@ async def _run_enqueue_policy(
     *,
     ns: argparse.Namespace,
     queue: VideoScrapeQueue,
-    settings: 'YtVideoQueueSettings',
+    settings: YtVideoQueueSettings,
 ) -> EnqueueReport:
     '''Shared add/import logic: --force re-scrapes regardless;
     otherwise filter out already-scraped ids before enqueuing.'''
@@ -652,10 +781,8 @@ async def _run_enqueue_policy(
         return total_report
     finally:
         if sources.exchange_client is not None:
-            try:
+            with contextlib.suppress(Exception):
                 await sources.exchange_client.aclose()
-            except Exception:
-                pass
 
 
 def _write_enqueue_status(
@@ -833,6 +960,178 @@ async def cmd_import(
     return 0
 
 
+def _write_too_old_table(totals: dict[int | None, int]) -> None:
+    '''Print per-year counts, the unknown row last, then the total.'''
+    sys.stdout.write(f'{"year":<10} {"count":>12}\n')
+    year: int
+    for year in sorted(y for y in totals if y is not None):
+        sys.stdout.write(f'{year:<10} {totals[year]:>12}\n')
+    if None in totals:
+        sys.stdout.write(f'{"unknown":<10} {totals[None]:>12}\n')
+    sys.stdout.write(f'{"total":<10} {sum(totals.values()):>12}\n')
+
+
+class _CutoffSettings(YouTubeVideoAgeSettings):
+    '''Reads only the cutoff; the shared ``.env`` holds many other
+    scraper settings, which are ignored here.'''
+
+    model_config = SettingsConfigDict(env_file='.env', extra='ignore')
+
+
+def _requeue_cutoff(ns: argparse.Namespace) -> date:
+    '''The cutoff the operator asked to check against.
+
+    It must match the scrapers' :class:`YouTubeVideoAgeSettings`, so
+    the default is read from the same environment (and ``.env``).
+    '''
+    if ns.video_publish_cutoff is not None:
+        return ns.video_publish_cutoff
+    settings: _CutoffSettings = _CutoffSettings()
+    return settings.video_publish_cutoff
+
+
+def _requeue_guard(
+    cutoff: date, from_year: int | None,
+    include_unknown: bool, dry_run: bool,
+) -> bool:
+    '''True when the run is allowed; write the reason otherwise.'''
+    if from_year is None and not include_unknown:
+        sys.stderr.write(
+            'requeue-too-old requires --from-year YYYY or '
+            '--include-unknown\n',
+        )
+        return False
+    if dry_run:
+        # A dry run changes nothing, so the histogram
+        # "--dry-run --include-unknown --from-year 0" always runs.
+        return True
+    if from_year is not None and from_year < cutoff.year:
+        sys.stderr.write(
+            f'refusing --from-year {from_year}: it is before the '
+            f'video publish cutoff {cutoff.isoformat()}; those video '
+            'years are still too old. Lower the cutoff on every '
+            'scraper first, or use --dry-run to see the counts.\n',
+        )
+        return False
+    if include_unknown and cutoff == _DEFAULT_CUTOFF:
+        sys.stderr.write(
+            'refusing --include-unknown with the default publication '
+            f'cutoff {cutoff.isoformat()}: unknown-year videos would '
+            'all be requeued and immediately marked too_old again. '
+            'Set --video-publish-cutoff or '
+            'YOUTUBE_VIDEO_PUBLISH_CUTOFF first, or use --dry-run.\n',
+        )
+        return False
+    return True
+
+
+async def cmd_requeue_too_old(
+    ns: argparse.Namespace,
+    queue: VideoScrapeQueue,
+) -> int:
+    '''Requeue too_old videos by publication year, page by page.
+
+    Ctrl-C stops after the page in flight and prints the cursor to
+    resume from; the per-year table is printed at the end either way.
+    '''
+    if not isinstance(queue, BacklogServerVideoScrapeQueue):
+        sys.stderr.write(
+            'requeue-too-old requires backlog-server '
+            '(BACKLOG_SERVER_DSN)\n',
+        )
+        return 2
+    cutoff: date = _requeue_cutoff(ns)
+    sys.stderr.write(
+        f'video publish cutoff: {cutoff.isoformat()} '
+        '(must match the scrapers)\n',
+    )
+    from_year: int | None = ns.from_year
+    include_unknown: bool = bool(ns.include_unknown)
+    dry_run: bool = bool(ns.dry_run)
+    if not _requeue_guard(
+        cutoff, from_year, include_unknown, dry_run,
+    ):
+        return 2
+    sent_year: int = (
+        _UNKNOWN_ONLY_FROM_YEAR if from_year is None else from_year
+    )
+
+    stop: list[bool] = [False]
+
+    def _request_stop(signum: int, frame: object) -> None:
+        stop[0] = True
+
+    previous: Any = None
+    installed: bool = False
+    try:
+        previous = signal.signal(signal.SIGINT, _request_stop)
+        installed = True
+    except ValueError:
+        # Not the main thread (embedded use); Ctrl-C still ends the
+        # process, just without the resume hint.
+        installed = False
+
+    totals: dict[int | None, int] = {}
+    scanned_total: int = 0
+    next_progress: int = _PROGRESS_INTERVAL
+    cursor: str = ns.cursor
+    resume_cursor: str = cursor
+    finished: bool = False
+    try:
+        while True:
+            delta: int = await queue.delta_entries()
+            while delta > ns.max_delta and not stop[0]:
+                sys.stderr.write(
+                    f'delta holds {delta} entries; waiting '
+                    f'{_DELTA_WAIT_SECONDS:.0f}s for compaction '
+                    f'(above --max-delta {ns.max_delta})\n',
+                )
+                await asyncio.sleep(_DELTA_WAIT_SECONDS)
+                if stop[0]:
+                    break
+                delta = await queue.delta_entries()
+            if stop[0]:
+                break
+            started: float = time.monotonic()
+            page: TooOldScanPage = await queue.requeue_too_old_page(
+                cursor, ns.batch_size, sent_year,
+                include_unknown=include_unknown,
+                dry_run=dry_run,
+            )
+            elapsed: float = time.monotonic() - started
+            scanned_total += page.scanned
+            year: int | None
+            n: int
+            for year, n in page.by_year.items():
+                totals[year] = totals.get(year, 0) + n
+            cursor = page.next_cursor
+            resume_cursor = cursor
+            if scanned_total >= next_progress:
+                sys.stderr.write(
+                    f'scanned {scanned_total} ids '
+                    f'({sum(totals.values())} too_old)\n',
+                )
+                while next_progress <= scanned_total:
+                    next_progress += _PROGRESS_INTERVAL
+            finished = page.done
+            if page.done or stop[0]:
+                break
+            if ns.max_rate > 0 and page.scanned > 0:
+                delay: float = page.scanned / ns.max_rate - elapsed
+                if delay > 0:
+                    await asyncio.sleep(delay)
+    finally:
+        if installed:
+            signal.signal(signal.SIGINT, previous)
+
+    _write_too_old_table(totals)
+    if stop[0] and not finished:
+        sys.stderr.write(
+            f'resume with --cursor {resume_cursor}\n',
+        )
+    return 0
+
+
 _HANDLERS: dict[str, _Handler] = {}
 
 _HANDLERS['count'] = cmd_count
@@ -846,6 +1145,7 @@ _HANDLERS['unmark'] = cmd_unmark
 _HANDLERS['import'] = cmd_import
 _HANDLERS['ingest-sentinels'] = cmd_ingest_sentinels
 _HANDLERS['search'] = cmd_search
+_HANDLERS['requeue-too-old'] = cmd_requeue_too_old
 
 
 async def main_async(argv: list[str]) -> int:

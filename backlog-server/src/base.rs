@@ -5,6 +5,8 @@
 //! sorted `(id, ts)` pairs for terminal IDs. Generation 0 means
 //! "empty" and has no files.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -12,6 +14,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use memmap2::Mmap;
+
+// Counts [`Base::get`] calls and the IDs [`Base::get_many`] looks up,
+// so a test can prove a positional scan performs no lookups.
+#[cfg(test)]
+thread_local! {
+    pub static BASE_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_lookups(n: u64) {
+    BASE_LOOKUPS.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(not(test))]
+fn count_lookups(_n: u64) {}
 
 use crate::fileformat::{
     FileKind, FormatError, HEADER_LEN, Header, u32_at, u64_at,
@@ -256,9 +273,55 @@ impl Base {
         Meta(m[HEADER_LEN + i])
     }
 
+    /// First position whose ID is at least *id*; `len()` if none.
+    pub fn lower_bound(&self, id: u64) -> usize {
+        let n: usize = self.info.count as usize;
+        let mut lo: usize = 0;
+        let mut hi: usize = n;
+        while lo < hi {
+            let mid: usize = lo + (hi - lo) / 2;
+            if self.id_at(mid) < id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The `(id, meta)` pair at position *i*; *i* must be `< len()`.
+    pub fn entry_at(&self, i: usize) -> (u64, Meta) {
+        (self.id_at(i), self.meta_at(i))
+    }
+
+    /// Ask the kernel to read the pages of the *n* entries starting at
+    /// *from*, without waiting for them.
+    pub fn will_need_range(&self, from: usize, n: usize) {
+        let len: usize = self.info.count as usize;
+        if n == 0 || from >= len {
+            return;
+        }
+        let n: usize = n.min(len - from);
+        let (Some(ids), Some(states)) = (&self.ids, &self.states) else {
+            return;
+        };
+        // Advice only: a failure costs page faults later, nothing more.
+        let _ = ids.advise_range(
+            memmap2::Advice::WillNeed,
+            HEADER_LEN + from * 8,
+            n * 8,
+        );
+        let _ = states.advise_range(
+            memmap2::Advice::WillNeed,
+            HEADER_LEN + from,
+            n,
+        );
+    }
+
     /// Interpolation search (IDs are uniform over u64), falling back
     /// to binary search if it stops converging.
     pub fn get(&self, id: u64) -> Option<Meta> {
+        count_lookups(1);
         if self.is_empty() {
             return None;
         }
@@ -323,6 +386,7 @@ impl Base {
     /// turns ~3 sequential disk reads per ID into ~3 rounds of
     /// parallel reads for the whole batch.
     pub fn get_many(&self, ids: &[u64]) -> Vec<Option<Meta>> {
+        count_lookups(ids.len() as u64);
         if self.is_empty() {
             return vec![None; ids.len()];
         }
@@ -479,12 +543,24 @@ pub fn write_terminal_paced(
     terminal: &HashMap<u64, u32>,
     pacing: WritePacing,
 ) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
     let mut pairs: Vec<(u64, u32)> =
         terminal.iter().map(|(k, v)| (*k, *v)).collect();
     pairs.sort_unstable();
+    write_terminal_pairs_paced(dir, generation, &pairs, pacing)
+}
+
+/// Write the terminal-timestamp sidecar for *generation* from an
+/// already sorted list of pairs.
+pub fn write_terminal_pairs_paced(
+    dir: &Path,
+    generation: u64,
+    pairs: &[(u64, u32)],
+    pacing: WritePacing,
+) -> io::Result<()> {
+    debug_assert!(pairs.windows(2).all(|w| w[0].0 < w[1].0));
+    fs::create_dir_all(dir)?;
     let mut payload: Vec<u8> = Vec::with_capacity(pairs.len() * 12);
-    for (id, ts) in &pairs {
+    for (id, ts) in pairs {
         payload.extend_from_slice(&id.to_le_bytes());
         payload.extend_from_slice(&ts.to_le_bytes());
     }

@@ -11,7 +11,10 @@ use std::time::Duration;
 use crate::codec::Codec;
 use crate::lane::LaneId;
 use crate::meta::{ALL_STATES, Reason, State};
-use crate::queue::{ForceOutcome, PopItem, QueueInfo};
+use crate::queue::{
+    ForceOutcome, PopItem, QueueInfo, TOO_OLD_SCAN_MAX, TooOldScan,
+    TooOldScanArgs,
+};
 use crate::resp::Value;
 
 /// One operation for a queue's owner task.
@@ -37,11 +40,13 @@ pub enum Request {
         id: u64,
         state: State,
         reason: Reason,
+        year: Option<u16>,
     },
     Requeue {
         id: u64,
         lane: LaneId,
     },
+    RequeueTooOld(TooOldScanArgs),
     State(Vec<u64>),
     Info,
     Snapshot,
@@ -58,6 +63,7 @@ pub enum Reply {
     States(Vec<Option<State>>),
     Info(QueueInfo),
     Path(String),
+    TooOldScan(TooOldScan),
     Err(String),
     /// The queue is still being opened at startup.
     Loading(String),
@@ -359,19 +365,34 @@ async fn backlog(op: &str, args: &[Vec<u8>], c: &Ctx) -> Value {
             Request::Uploaded(ids)
         }
         "MARK" => {
-            let [id, state, reason] = rest else {
-                return wrong_args();
+            let (id, state, reason, year) = match rest {
+                [id, state, reason] => (id, state, reason, None),
+                [id, state, reason, kw, y] if upper(kw) == "YEAR" => {
+                    (id, state, reason, Some(y))
+                }
+                _ => return wrong_args(),
             };
             let state: State = match State::parse(text(state)) {
                 // `uploaded` is not terminal: BACKLOG.UPLOADED sets it.
                 Some(s) if s.is_terminal() => s,
                 _ => return err("ERR bad state"),
             };
+            let year: Option<u16> = match year {
+                None => None,
+                Some(y) => match text(y).parse::<u16>() {
+                    Ok(y) => Some(y),
+                    Err(_) => return err("ERR invalid year"),
+                },
+            };
+            if year.is_some() && state != State::TooOld {
+                return err("ERR year only for too_old");
+            }
             match one_id(id) {
                 Some(id) => Request::Mark {
                     id,
                     state,
                     reason: Reason::from_name(text(reason)),
+                    year,
                 },
                 None => return err("ERR invalid id"),
             }
@@ -386,6 +407,39 @@ async fn backlog(op: &str, args: &[Vec<u8>], c: &Ctx) -> Value {
                 Some(id) => Request::Requeue { id, lane },
                 None => return err("ERR invalid id"),
             }
+        }
+        "REQUEUETOOOLD" => {
+            if rest.len() < 3 {
+                return wrong_args();
+            }
+            let Some(cursor) = parse_u64(&rest[0]) else {
+                return err("ERR invalid cursor");
+            };
+            let Some(count) = parse_u64(&rest[1]) else {
+                return err("ERR count out of range");
+            };
+            if count == 0 || count > TOO_OLD_SCAN_MAX as u64 {
+                return err("ERR count out of range");
+            }
+            let Ok(from_year) = text(&rest[2]).parse::<u16>() else {
+                return err("ERR invalid year");
+            };
+            let mut include_unknown: bool = false;
+            let mut dry_run: bool = false;
+            for flag in &rest[3..] {
+                match upper(flag).as_str() {
+                    "UNKNOWN" => include_unknown = true,
+                    "DRYRUN" => dry_run = true,
+                    _ => return err("ERR syntax error"),
+                }
+            }
+            Request::RequeueTooOld(TooOldScanArgs {
+                cursor,
+                count: count as usize,
+                from_year,
+                include_unknown,
+                dry_run,
+            })
         }
         "STATE" => {
             if rest.is_empty() {
@@ -454,6 +508,22 @@ fn reply_value(r: Reply, codec: Codec) -> Value {
         )),
         Reply::Info(i) => info_value(&i),
         Reply::Path(p) => bulk(&p),
+        Reply::TooOldScan(s) => {
+            let mut out: Vec<Value> = vec![
+                bulk(&s.next_cursor.to_string()),
+                Value::Int(i64::from(s.done)),
+                Value::Int(s.scanned as i64),
+            ];
+            for (year, n) in &s.by_year {
+                let name: String = match year {
+                    Some(y) => y.to_string(),
+                    None => "unknown".to_string(),
+                };
+                out.push(bulk(&name));
+                out.push(Value::Int(*n as i64));
+            }
+            Value::Array(Some(out))
+        }
         Reply::Err(e) => Value::Error(format!("ERR io: {e}")),
         Reply::Loading(q) => {
             Value::Error(format!("LOADING backlog-server is loading {q}"))
@@ -484,6 +554,7 @@ fn info_value(i: &QueueInfo) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -513,6 +584,12 @@ mod tests {
                 Request::Info => Reply::Info(QueueInfo {
                     counts: [1, 2, 3, 4, 5, 6, 0],
                     ..QueueInfo::default()
+                }),
+                Request::RequeueTooOld(_) => Reply::TooOldScan(TooOldScan {
+                    next_cursor: 11,
+                    done: false,
+                    scanned: 3,
+                    by_year: [(Some(2019), 2), (None, 1)].into_iter().collect(),
                 }),
                 _ => Reply::Ok,
             };
@@ -850,6 +927,7 @@ mod tests {
                 id: 1,
                 state: State::Failed,
                 reason: Reason::Other,
+                year: None,
             }
         );
         assert_eq!(
@@ -859,6 +937,215 @@ mod tests {
                 lane: LaneId::Priority
             }
         );
+    }
+
+    #[tokio::test]
+    async fn mark_with_year_parses() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.MARK",
+                "youtube:video",
+                "AAAAAAAAAAE",
+                "too_old",
+                "too_old",
+                "YEAR",
+                "2019",
+            ],
+        )
+        .await;
+        assert_eq!(v, Value::Simple("OK".into()));
+        assert_eq!(
+            fake.seen.lock().unwrap()[0],
+            Request::Mark {
+                id: 1,
+                state: State::TooOld,
+                reason: Reason::TooOld,
+                year: Some(2019),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_year_bad_value_errors() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.MARK",
+                "youtube:video",
+                "AAAAAAAAAAE",
+                "too_old",
+                "too_old",
+                "YEAR",
+                "abc",
+            ],
+        )
+        .await;
+        assert_eq!(v, Value::Error("ERR invalid year".into()));
+        assert!(fake.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mark_year_wrong_state_errors() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.MARK",
+                "youtube:video",
+                "AAAAAAAAAAE",
+                "failed",
+                "other",
+                "YEAR",
+                "2019",
+            ],
+        )
+        .await;
+        assert_eq!(v, Value::Error("ERR year only for too_old".into()));
+        assert!(fake.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn requeuetooold_parses_and_replies() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.REQUEUETOOOLD",
+                "youtube:video",
+                "10",
+                "1000",
+                "2015",
+                "UNKNOWN",
+                "DRYRUN",
+            ],
+        )
+        .await;
+        assert_eq!(
+            v,
+            Value::Array(Some(vec![
+                bulk("11"),
+                Value::Int(0),
+                Value::Int(3),
+                bulk("unknown"),
+                Value::Int(1),
+                bulk("2019"),
+                Value::Int(2),
+            ]))
+        );
+        assert_eq!(
+            fake.seen.lock().unwrap()[0],
+            Request::RequeueTooOld(TooOldScanArgs {
+                cursor: 10,
+                count: 1000,
+                from_year: 2015,
+                include_unknown: true,
+                dry_run: true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn requeuetooold_cursor_above_i64_max() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.REQUEUETOOOLD",
+                "youtube:video",
+                "18446744073709551000",
+                "1000",
+                "0",
+            ],
+        )
+        .await;
+        assert_eq!(
+            fake.seen.lock().unwrap()[0],
+            Request::RequeueTooOld(TooOldScanArgs {
+                cursor: 18_446_744_073_709_551_000,
+                count: 1000,
+                from_year: 0,
+                include_unknown: false,
+                dry_run: false,
+            })
+        );
+        let v: Value = reply_value(
+            Reply::TooOldScan(TooOldScan {
+                next_cursor: u64::MAX - 1,
+                done: true,
+                scanned: 0,
+                by_year: BTreeMap::new(),
+            }),
+            Codec::YoutubeVideo,
+        );
+        assert_eq!(
+            v,
+            Value::Array(Some(vec![
+                bulk("18446744073709551614"),
+                Value::Int(1),
+                Value::Int(0),
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn requeuetooold_count_zero_errors() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &["BACKLOG.REQUEUETOOOLD", "youtube:video", "0", "0", "2015"],
+        )
+        .await;
+        assert_eq!(v, Value::Error("ERR count out of range".into()));
+        assert!(fake.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn requeuetooold_count_over_cap_errors() {
+        let (c, fake) = ctx(None);
+        let mut conn: ConnState = ConnState::default();
+        let v: Value = run(
+            &c,
+            &mut conn,
+            &[
+                "BACKLOG.REQUEUETOOOLD",
+                "youtube:video",
+                "0",
+                "1000001",
+                "2015",
+            ],
+        )
+        .await;
+        assert_eq!(v, Value::Error("ERR count out of range".into()));
+        assert!(fake.seen.lock().unwrap().is_empty());
+        let bad_cursor: Value = run(
+            &c,
+            &mut conn,
+            &["BACKLOG.REQUEUETOOOLD", "youtube:video", "x", "1", "2015"],
+        )
+        .await;
+        assert_eq!(bad_cursor, Value::Error("ERR invalid cursor".into()));
+        let bad_year: Value = run(
+            &c,
+            &mut conn,
+            &["BACKLOG.REQUEUETOOOLD", "youtube:video", "0", "1", "x"],
+        )
+        .await;
+        assert_eq!(bad_year, Value::Error("ERR invalid year".into()));
     }
 
     #[tokio::test]

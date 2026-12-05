@@ -4,17 +4,15 @@
 //! then to the change log, then applied in memory, so a failed write
 //! leaves memory unchanged and never strands a queued ID.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::base::{
-    Base, BaseInfo, list_generations, read_terminal, remove_generation,
-};
+use crate::base::{Base, list_generations, read_terminal, remove_generation};
 use crate::checkpoint::{self, Checkpoint, LaneCkpt};
-use crate::compaction::CompactionJob;
+use crate::compaction::{CompactionJob, CompactionOutput};
 use crate::fileformat::FormatError;
 use crate::fsutil::remove_tmp_files;
 use crate::known::KnownSet;
@@ -66,6 +64,32 @@ pub struct QueueInfo {
     pub delta_entries: u64,
     pub generation: u64,
 }
+
+/// Arguments of one `BACKLOG.REQUEUETOOOLD` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooOldScanArgs {
+    pub cursor: u64,
+    pub count: usize,
+    pub from_year: u16,
+    pub include_unknown: bool,
+    pub dry_run: bool,
+}
+
+/// What one `BACKLOG.REQUEUETOOOLD` call did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooOldScan {
+    pub next_cursor: u64,
+    pub done: bool,
+    pub scanned: u64,
+    pub by_year: BTreeMap<Option<u16>, u64>,
+}
+
+/// Longest a single requeue call may hold the owner task.
+pub const TOO_OLD_SCAN_BUDGET: Duration = Duration::from_millis(250);
+/// Largest `count` a client may ask for.
+pub const TOO_OLD_SCAN_MAX: usize = 1_000_000;
+/// IDs scanned and written between budget checks.
+const TOO_OLD_SCAN_CHUNK: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
@@ -195,6 +219,9 @@ pub struct Queue {
     /// Consecutive failed compactions, and when to try again.
     compaction_failures: u32,
     compaction_retry_at: Option<Instant>,
+    /// Terminal pairs a compaction dropped because their ID is
+    /// `too_old`; pruned from the live map in bounded steps.
+    pending_prune: Vec<(u64, u32)>,
 }
 
 /// First wait after a failed compaction; doubles per failure.
@@ -292,6 +319,7 @@ impl Queue {
             last_compaction: Instant::now(),
             compaction_failures: 0,
             compaction_retry_at: None,
+            pending_prune: Vec::new(),
         };
         let records: Vec<(u64, Record)> = replay(&wal_dir, c.replay_from_lsn)?;
         q.replayed = records.len();
@@ -573,12 +601,22 @@ impl Queue {
         id: u64,
         state: State,
         reason: Reason,
+        year: Option<u16>,
         ts: u32,
     ) -> Result<(), QueueError> {
         if !state.is_terminal() {
             return Err(QueueError::BadState);
         }
-        self.put(id, Meta::new(state, false, reason), ts)?;
+        let m: Meta = match state {
+            State::TooOld => Meta::too_old(year),
+            _ => {
+                if year.is_some() {
+                    return Err(QueueError::BadState);
+                }
+                Meta::new(state, false, reason)
+            }
+        };
+        self.put(id, m, ts)?;
         self.leases.remove(id);
         Ok(())
     }
@@ -596,6 +634,134 @@ impl Queue {
         }
         self.put_append(id, queued(false), ts, lane)?;
         Ok(true)
+    }
+
+    /// Requeue `too_old` IDs selected by publication year.
+    ///
+    /// One ascending-ID pass over the union of the base and the delta's
+    /// `too_old` index. Each chunk is scanned and its selected IDs are
+    /// queued (unless `dry_run`) before the count and *budget* are
+    /// checked, so a call never holds the owner task much past the
+    /// budget.
+    pub fn requeue_too_old(
+        &mut self,
+        a: &TooOldScanArgs,
+        ts: u32,
+        budget: Duration,
+    ) -> Result<TooOldScan, QueueError> {
+        let started: Instant = Instant::now();
+        let mut next: u64 = a.cursor;
+        let mut pos: usize = self.known.base().lower_bound(next);
+        self.known.base().will_need_range(pos, a.count);
+        let mut scanned: u64 = 0;
+        let mut by_year: BTreeMap<Option<u16>, u64> = BTreeMap::new();
+        let done: bool;
+        loop {
+            let remaining: u64 = (a.count as u64).saturating_sub(scanned);
+            if remaining == 0 {
+                done = false;
+                break;
+            }
+            let limit: usize =
+                remaining.min(TOO_OLD_SCAN_CHUNK as u64) as usize;
+            let (batch, last): (Vec<u64>, Option<u64>) = {
+                let base: Arc<Base> = self.known.base().clone();
+                let base_len: usize = base.len() as usize;
+                let mut batch: Vec<u64> = Vec::new();
+                let mut last: Option<u64> = None;
+                let mut delta = self.known.delta_too_old_from(next);
+                let mut d: Option<u64> = delta.next();
+                let mut n: usize = 0;
+                while n < limit {
+                    let b: Option<(u64, Meta)> =
+                        (pos < base_len).then(|| base.entry_at(pos));
+                    let (id, mut m): (u64, Option<Meta>) = match (b, d) {
+                        (None, None) => break,
+                        (Some((bid, bm)), Some(did)) => {
+                            if bid < did {
+                                pos += 1;
+                                (bid, Some(bm))
+                            } else if bid == did {
+                                pos += 1;
+                                d = delta.next();
+                                (bid, Some(bm))
+                            } else {
+                                d = delta.next();
+                                (did, None)
+                            }
+                        }
+                        (Some((bid, bm)), None) => {
+                            pos += 1;
+                            (bid, Some(bm))
+                        }
+                        (None, Some(did)) => {
+                            d = delta.next();
+                            (did, None)
+                        }
+                    };
+                    // The delta wins; the base is only read at the
+                    // scanned position and never looked up again.
+                    if let Some(dm) = self.known.delta_get(id) {
+                        m = Some(dm);
+                    }
+                    let meta: Meta = m.expect("every candidate has a meta");
+                    n += 1;
+                    scanned += 1;
+                    last = Some(id);
+                    if meta.state() == State::TooOld {
+                        let year: Option<u16> = meta.year();
+                        let take: bool = match year {
+                            Some(y) => y >= a.from_year,
+                            None => a.include_unknown,
+                        };
+                        if take {
+                            *by_year.entry(year).or_insert(0) += 1;
+                            if !a.dry_run {
+                                batch.push(id);
+                            }
+                        }
+                    }
+                    if id == u64::MAX {
+                        break;
+                    }
+                }
+                (batch, last)
+            };
+            for id in batch {
+                self.put_append(id, queued(false), ts, LaneId::Main)?;
+            }
+            let Some(last) = last else {
+                done = true;
+                break;
+            };
+            if last == u64::MAX {
+                done = true;
+                next = last;
+                break;
+            }
+            next = last + 1;
+            // `pos` is already the first base entry >= `next`: every
+            // base entry below it was consumed, and the base cannot
+            // change within one call. The read-ahead advice given at
+            // the start covers the whole call.
+            debug_assert_eq!(pos, self.known.base().lower_bound(next));
+            let more: bool = pos < self.known.base().len() as usize
+                || self.known.delta_too_old_from(next).next().is_some();
+            if !more {
+                done = true;
+                break;
+            }
+            if scanned >= a.count as u64 || started.elapsed() >= budget {
+                done = false;
+                break;
+            }
+        }
+        Ok(TooOldScan {
+            next_cursor: next,
+            done,
+            scanned,
+            by_year,
+        })
     }
 
     pub fn info(&self) -> QueueInfo {
@@ -700,9 +866,9 @@ impl Queue {
     /// the checkpoint's cut, and the next compaction truncates it.
     pub fn finish_compaction(
         &mut self,
-        info: BaseInfo,
+        out: CompactionOutput,
     ) -> Result<Option<CompactionCleanup>, QueueError> {
-        self.finish_install(info, false)
+        self.finish_install(out, false)
     }
 
     /// [`Queue::finish_compaction`] for a generation from
@@ -710,16 +876,17 @@ impl Queue {
     /// input: the per-state counts are recounted from it.
     pub fn finish_base_rewrite(
         &mut self,
-        info: BaseInfo,
+        out: CompactionOutput,
     ) -> Result<Option<CompactionCleanup>, QueueError> {
-        self.finish_install(info, true)
+        self.finish_install(out, true)
     }
 
     fn finish_install(
         &mut self,
-        info: BaseInfo,
+        out: CompactionOutput,
         recount: bool,
     ) -> Result<Option<CompactionCleanup>, QueueError> {
+        let CompactionOutput { info, dropped } = out;
         let Some((generation, wal_cut)) = self.compacting else {
             return Ok(None);
         };
@@ -733,6 +900,7 @@ impl Queue {
         } else {
             self.known.install_base(base);
         }
+        self.pending_prune.extend(dropped);
         self.compacting = None;
         self.last_compaction = Instant::now();
         self.compaction_failures = 0;
@@ -745,6 +913,20 @@ impl Queue {
             wal_dir: self.dir.join("wal"),
             wal_cut,
         }))
+    }
+
+    /// Prune up to *max* pairs from [`KnownSet::terminal_ts`] and
+    /// return how many remain. Drains from the end with `split_off`
+    /// so the vector shrinks as it goes.
+    pub fn prune_terminal_step(&mut self, max: usize) -> usize {
+        let n: usize = self.pending_prune.len();
+        if n == 0 || max == 0 {
+            return n;
+        }
+        let chunk: Vec<(u64, u32)> =
+            self.pending_prune.split_off(n.saturating_sub(max));
+        self.known.prune_terminal(&chunk);
+        self.pending_prune.len()
     }
 
     /// Give the frozen delta back after a failed compaction, remove
@@ -854,8 +1036,9 @@ mod tests {
         }
         let job: crate::compaction::CompactionJob =
             q.start_compaction().unwrap();
-        let info: crate::base::BaseInfo = crate::compaction::run(&job).unwrap();
-        if let Some(c) = q.finish_compaction(info).unwrap() {
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        if let Some(c) = q.finish_compaction(out).unwrap() {
             c.run().unwrap();
         }
         for id in 3000..6000u64 {
@@ -868,9 +1051,11 @@ mod tests {
         }
         // Runs of records for one ID, for base IDs and new IDs alike.
         for id in [14u64, 700, 21_007, 35_000] {
-            q.mark(id, State::Failed, Reason::Transient, 2).unwrap();
+            q.mark(id, State::Failed, Reason::Transient, None, 2)
+                .unwrap();
             q.requeue(id, LaneId::Priority, 3).unwrap();
-            q.mark(id, State::Unavailable, Reason::Upcoming, 4).unwrap();
+            q.mark(id, State::Unavailable, Reason::Upcoming, None, 4)
+                .unwrap();
             q.requeue(id, LaneId::Main, 5).unwrap();
             q.complete(id, 6).unwrap();
         }
@@ -962,7 +1147,7 @@ mod tests {
         assert!(!q.add(1, 0).unwrap());
         q.complete(1, 0).unwrap();
         assert!(!q.add(1, 0).unwrap());
-        q.mark(1, State::Failed, Reason::Other, 0).unwrap();
+        q.mark(1, State::Failed, Reason::Other, None, 0).unwrap();
         assert!(!q.add(1, 0).unwrap());
         assert_eq!(q.info().counts, [0, 0, 1, 0, 0, 0, 0]);
     }
@@ -1017,7 +1202,8 @@ mod tests {
         let now: Instant = Instant::now();
         q.force(1, 0).unwrap();
         q.pop(10, L, now).unwrap();
-        q.mark(1, State::Failed, Reason::BotDetection, 5).unwrap();
+        q.mark(1, State::Failed, Reason::BotDetection, None, 5)
+            .unwrap();
         assert_eq!(q.state(1), Some(State::Failed));
         assert_eq!(q.force(1, 0).unwrap(), ForceOutcome::Revived);
         assert_eq!(ids(&q.pop(10, L, now).unwrap()), vec![(1, true)]);
@@ -1127,9 +1313,39 @@ mod tests {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let mut q: Queue = q(&d);
         assert!(matches!(
-            q.mark(1, State::Scraped, Reason::None, 0),
+            q.mark(1, State::Scraped, Reason::None, None, 0),
             Err(QueueError::BadState)
         ));
+    }
+
+    #[test]
+    fn mark_too_old_with_year() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.mark(1, State::TooOld, Reason::TooOld, Some(2019), 5)
+            .unwrap();
+        assert_eq!(q.meta(1).unwrap().year(), Some(2019));
+        assert_eq!(q.meta(1).unwrap().state(), State::TooOld);
+    }
+
+    #[test]
+    fn mark_too_old_no_year() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.mark(1, State::TooOld, Reason::None, None, 5).unwrap();
+        assert_eq!(q.meta(1).unwrap().0, 0xB6);
+        assert_eq!(q.meta(1).unwrap().year(), None);
+    }
+
+    #[test]
+    fn mark_year_other_state_errors() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        assert!(matches!(
+            q.mark(1, State::Failed, Reason::Other, Some(2019), 5),
+            Err(QueueError::BadState)
+        ));
+        assert_eq!(q.meta(1), None);
     }
 
     #[test]
@@ -1138,7 +1354,9 @@ mod tests {
         {
             let mut queue: Queue = q(&d);
             queue.add(42, 0).unwrap();
-            queue.mark(42, State::TooOld, Reason::TooOld, 1).unwrap();
+            queue
+                .mark(42, State::TooOld, Reason::TooOld, None, 1)
+                .unwrap();
             queue.write_checkpoint().unwrap();
         }
         let mut queue: Queue = q(&d);
@@ -1146,6 +1364,371 @@ mod tests {
         assert!(!queue.add(42, 2).unwrap());
         assert!(drain(&mut queue).is_empty());
         assert_eq!(queue.info().counts[6], 1);
+    }
+
+    #[test]
+    fn info_counts_ignore_year_bits() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.known.put(1, Meta::too_old(Some(2010)), 0);
+        q.known.put(2, Meta::too_old(None), 0);
+        assert_eq!(q.info().counts[State::TooOld as usize], 2);
+    }
+
+    fn compact(q: &mut Queue) {
+        let job: crate::compaction::CompactionJob =
+            q.start_compaction().unwrap();
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        q.finish_compaction(out).unwrap().unwrap().run().unwrap();
+    }
+
+    fn mark_year(q: &mut Queue, id: u64, year: Option<u16>) {
+        q.mark(id, State::TooOld, Reason::TooOld, year, 0).unwrap();
+    }
+
+    fn scan_args(
+        cursor: u64,
+        count: usize,
+        from_year: u16,
+        include_unknown: bool,
+        dry_run: bool,
+    ) -> TooOldScanArgs {
+        TooOldScanArgs {
+            cursor,
+            count,
+            from_year,
+            include_unknown,
+            dry_run,
+        }
+    }
+
+    fn by_year(pairs: &[(Option<u16>, u64)]) -> BTreeMap<Option<u16>, u64> {
+        pairs.iter().copied().collect()
+    }
+
+    /// One call when it fits; otherwise follow `next_cursor` to done.
+    fn scan_all(q: &mut Queue, a: &TooOldScanArgs) -> TooOldScan {
+        let mut cursor: u64 = a.cursor;
+        let mut total: TooOldScan = TooOldScan {
+            next_cursor: cursor,
+            done: false,
+            scanned: 0,
+            by_year: BTreeMap::new(),
+        };
+        loop {
+            let step: TooOldScanArgs = TooOldScanArgs {
+                cursor,
+                ..a.clone()
+            };
+            let s: TooOldScan = q
+                .requeue_too_old(&step, 1, Duration::from_secs(3600))
+                .unwrap();
+            total.scanned += s.scanned;
+            for (y, n) in s.by_year {
+                *total.by_year.entry(y).or_insert(0) += n;
+            }
+            total.next_cursor = s.next_cursor;
+            if s.done {
+                total.done = true;
+                break;
+            }
+            assert!(s.next_cursor > cursor, "cursor must advance");
+            cursor = s.next_cursor;
+        }
+        total
+    }
+
+    #[test]
+    fn requeue_by_year() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        let years: [(u64, Option<u16>); 4] =
+            [(1, Some(2010)), (2, Some(2015)), (3, Some(2020)), (4, None)];
+        for (id, y) in years {
+            mark_year(&mut q, id, y);
+        }
+        compact(&mut q);
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2015, false, false));
+        assert_eq!(s.scanned, 4);
+        assert!(s.done);
+        assert_eq!(s.by_year, by_year(&[(Some(2015), 1), (Some(2020), 1)]));
+        assert_eq!(q.state(1), Some(State::TooOld));
+        assert_eq!(q.state(2), Some(State::Queued));
+        assert_eq!(q.state(3), Some(State::Queued));
+        assert_eq!(q.state(4), Some(State::TooOld));
+        assert_eq!(q.info().lane_main, 2);
+    }
+
+    #[test]
+    fn requeue_unknown_flag() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for (id, y) in [(1u64, Some(2010)), (2, Some(2015)), (3, None)] {
+            mark_year(&mut q, id, y);
+        }
+        compact(&mut q);
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2015, true, false));
+        assert_eq!(s.scanned, 3);
+        assert_eq!(s.by_year, by_year(&[(Some(2015), 1), (None, 1)]));
+        assert_eq!(q.state(1), Some(State::TooOld));
+        assert_eq!(q.state(2), Some(State::Queued));
+        assert_eq!(q.state(3), Some(State::Queued));
+    }
+
+    #[test]
+    fn dry_run_writes_nothing() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for (id, y) in [(1u64, Some(2010)), (2, Some(2015)), (3, None)] {
+            mark_year(&mut q, id, y);
+        }
+        compact(&mut q);
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2015, true, true));
+        assert_eq!(s.scanned, 3);
+        assert_eq!(s.by_year, by_year(&[(Some(2015), 1), (None, 1)]));
+        for id in 1..=3 {
+            assert_eq!(q.state(id), Some(State::TooOld), "{id}");
+        }
+        assert_eq!(q.info().lane_main, 0);
+    }
+
+    #[test]
+    fn single_call_done_when_small() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 1..=4 {
+            mark_year(&mut q, id, Some(2015));
+        }
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1000, 2015, false, false),
+                1,
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(s.done);
+        assert_eq!(s.scanned, 4);
+    }
+
+    #[test]
+    fn cursor_resume() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for (id, y) in [
+            (1u64, Some(2010)),
+            (2, Some(2015)),
+            (3, Some(2020)),
+            (4, None),
+        ] {
+            mark_year(&mut q, id, y);
+        }
+        let one: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2015, false, true));
+        let two: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 2, 2015, false, true));
+        assert_eq!(one.scanned, two.scanned);
+        assert_eq!(one.by_year, two.by_year);
+        assert!(two.done);
+    }
+
+    #[test]
+    fn compaction_between_calls_skips_nothing() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in [10, 20, 30] {
+            mark_year(&mut q, id, Some(2010));
+        }
+        let first: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1, 2010, false, false),
+                1,
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(!first.done);
+        assert_eq!(first.scanned, 1);
+        assert_eq!(first.next_cursor, 11);
+        assert_eq!(q.state(10), Some(State::Queued));
+        compact(&mut q);
+        let rest: TooOldScan = scan_all(
+            &mut q,
+            &scan_args(first.next_cursor, 1_000_000, 2010, false, false),
+        );
+        assert!(rest.done);
+        assert_eq!(rest.scanned, 2);
+        assert_eq!(q.state(20), Some(State::Queued));
+        assert_eq!(q.state(30), Some(State::Queued));
+        assert_eq!(q.info().lane_main, 3);
+    }
+
+    #[test]
+    fn delta_only_ids_requeued() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 2, Some(2010));
+        let _frozen = q.known.freeze();
+        mark_year(&mut q, 1, Some(2010));
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2005, false, false));
+        assert_eq!(s.scanned, 2);
+        assert_eq!(q.state(1), Some(State::Queued));
+        assert_eq!(q.state(2), Some(State::Queued));
+        assert_eq!(q.info().lane_main, 2);
+    }
+
+    #[test]
+    fn empty_base_delta_only() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 7, None);
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 0, true, false));
+        assert_eq!(s.scanned, 1);
+        assert_eq!(s.by_year, by_year(&[(None, 1)]));
+        assert_eq!(q.state(7), Some(State::Queued));
+    }
+
+    #[test]
+    fn base_and_delta_overlap_counted_once() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 5, Some(2010));
+        compact(&mut q);
+        mark_year(&mut q, 5, Some(2020));
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2005, false, true));
+        assert_eq!(s.scanned, 1);
+        assert_eq!(s.by_year, by_year(&[(Some(2020), 1)]));
+    }
+
+    #[test]
+    fn delta_override_not_requeued() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 5, Some(2010));
+        compact(&mut q);
+        q.known.put(5, queued(false), 0);
+        let before: u64 = q.main_mut().len();
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2005, false, false));
+        assert_eq!(s.scanned, 1);
+        assert!(s.by_year.is_empty());
+        assert_eq!(q.main_mut().len(), before);
+        assert_eq!(q.state(5), Some(State::Queued));
+    }
+
+    #[test]
+    fn cursor_at_u64_max() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, u64::MAX, Some(2010));
+        compact(&mut q);
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1000, 2005, false, false),
+                1,
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(s.done);
+        assert_eq!(s.scanned, 1);
+        assert_eq!(q.state(u64::MAX), Some(State::Queued));
+    }
+
+    #[test]
+    fn cursor_past_last_id() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 1..=3 {
+            mark_year(&mut q, id, Some(2010));
+        }
+        compact(&mut q);
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(100, 1000, 2005, false, false),
+                1,
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(s.done);
+        assert_eq!(s.scanned, 0);
+        assert_eq!(q.state(1), Some(State::TooOld));
+    }
+
+    #[test]
+    fn budget_stops_early() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 0..10_000u64 {
+            mark_year(&mut q, id, Some(2010));
+        }
+        compact(&mut q);
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1_000_000, 2005, false, true),
+                1,
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(!s.done);
+        assert!(s.scanned > 0);
+        assert!(
+            s.scanned <= TOO_OLD_SCAN_CHUNK as u64,
+            "scanned {}",
+            s.scanned
+        );
+    }
+
+    #[test]
+    fn budget_bounds_writes() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 0..10_000u64 {
+            mark_year(&mut q, id, Some(2010));
+        }
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1_000_000, 2005, false, false),
+                1,
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(!s.done);
+        assert!(s.scanned <= TOO_OLD_SCAN_CHUNK as u64);
+        let written: u64 = s.by_year.values().sum();
+        assert!(written <= TOO_OLD_SCAN_CHUNK as u64);
+        assert_eq!(q.info().lane_main, written);
+    }
+
+    #[test]
+    fn no_base_lookup_per_entry() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 0..1_000u64 {
+            mark_year(&mut q, id, Some(2010));
+        }
+        compact(&mut q);
+        crate::base::BASE_LOOKUPS.with(|c| c.set(0));
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2005, false, true));
+        assert_eq!(s.scanned, 1_000);
+        assert_eq!(crate::base::BASE_LOOKUPS.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    fn delta_index_tracks_compaction() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 5, Some(2010));
+        assert_eq!(q.known.delta_too_old_from(0).count(), 1);
+        compact(&mut q);
+        assert_eq!(q.known.delta_too_old_from(0).count(), 0);
+        assert_eq!(q.meta(5).unwrap().year(), Some(2010));
+        assert_eq!(q.state(5), Some(State::TooOld));
     }
 
     #[test]
@@ -1177,7 +1760,8 @@ mod tests {
             for id in [5, 6, 7] {
                 q.add(id, 0).unwrap();
             }
-            q.mark(6, State::Failed, Reason::Premiere, 42).unwrap();
+            q.mark(6, State::Failed, Reason::Premiere, None, 42)
+                .unwrap();
             q.force(8, 0).unwrap();
             q.sync().unwrap();
         }
@@ -1263,7 +1847,7 @@ mod tests {
                 q.complete(id, 0).unwrap();
             }
             for id in 30..40 {
-                q.mark(id, State::Unavailable, Reason::Unavailable, 1)
+                q.mark(id, State::Unavailable, Reason::Unavailable, None, 1)
                     .unwrap();
             }
             q.write_checkpoint().unwrap();
@@ -1297,7 +1881,8 @@ mod tests {
         }
         drain(&mut q);
         q.complete(1, 0).unwrap();
-        q.mark(2, State::Failed, Reason::Transient, 9).unwrap();
+        q.mark(2, State::Failed, Reason::Transient, None, 9)
+            .unwrap();
         let snap: PathBuf = q.snapshot(root.path()).unwrap();
         assert!(snap.starts_with(root.path().join("youtube_video")));
         for id in 6..=8 {
@@ -1404,12 +1989,14 @@ mod tests {
         q.add(1, 0).unwrap();
         q.complete(1, 0).unwrap();
         q.add(2, 0).unwrap();
-        q.mark(2, State::Failed, Reason::Transient, 5).unwrap();
+        q.mark(2, State::Failed, Reason::Transient, None, 5)
+            .unwrap();
         q.add(3, 0).unwrap();
-        q.mark(3, State::Unavailable, Reason::Unavailable, 5)
+        q.mark(3, State::Unavailable, Reason::Unavailable, None, 5)
             .unwrap();
         q.add(4, 0).unwrap();
-        q.mark(4, State::Removed, Reason::Operator, 5).unwrap();
+        q.mark(4, State::Removed, Reason::Operator, None, 5)
+            .unwrap();
         for id in [1, 2, 3, 4] {
             assert!(q.uploaded(id, 10).unwrap(), "{id}");
             assert_eq!(q.state(id), Some(State::Uploaded), "{id}");
@@ -1417,6 +2004,76 @@ mod tests {
         assert_eq!(q.info().counts[5], 4);
         // `uploaded` is not terminal, so no retention timestamp stays.
         assert!(q.known.terminal_ts().get(&2).is_none());
+    }
+
+    /// A queue whose generation 1 holds `too_old` ID 5 and `failed`
+    /// ID 6, with a sidecar that still carries both pairs, the way a
+    /// queue written before this change has one.
+    fn legacy_too_old_dir(dir: &Path) {
+        let mut q: Queue = Queue::open(dir, params()).unwrap();
+        q.add(5, 0).unwrap();
+        q.mark(5, State::TooOld, Reason::TooOld, None, 1).unwrap();
+        q.add(6, 0).unwrap();
+        q.mark(6, State::Failed, Reason::Other, None, 1).unwrap();
+        let job: crate::compaction::CompactionJob =
+            q.start_compaction().unwrap();
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        q.finish_compaction(out).unwrap().unwrap().run().unwrap();
+        let legacy: HashMap<u64, u32> =
+            [(5u64, 1u32), (6, 1)].into_iter().collect();
+        crate::base::write_terminal(&dir.join("base"), 1, &legacy).unwrap();
+    }
+
+    #[test]
+    fn first_compaction_frees_legacy_map() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        legacy_too_old_dir(d.path());
+        let mut q: Queue = Queue::open(d.path(), params()).unwrap();
+        assert_eq!(q.known.terminal_ts().get(&5), Some(&1));
+        q.add(7, 0).unwrap();
+        let job: crate::compaction::CompactionJob =
+            q.start_compaction().unwrap();
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        q.finish_compaction(out).unwrap().unwrap().run().unwrap();
+        assert_eq!(q.prune_terminal_step(1_000_000), 0);
+        assert_eq!(q.known.terminal_ts().get(&5), None);
+        assert_eq!(q.known.terminal_ts().get(&6), Some(&1));
+    }
+
+    #[test]
+    fn prune_step_is_bounded() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.pending_prune = vec![(1, 1), (2, 2), (3, 3)];
+        assert_eq!(q.prune_terminal_step(2), 1);
+        assert_eq!(q.prune_terminal_step(2), 0);
+    }
+
+    #[test]
+    fn legacy_directory_opens_same() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let base_dir: PathBuf = d.path().join("base");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let mut w: BaseWriter = BaseWriter::create(&base_dir, 1, 0).unwrap();
+        w.push(1, Meta(0xB6)).unwrap();
+        w.push(2, Meta(0x06)).unwrap();
+        w.finish().unwrap();
+        let sidecar: HashMap<u64, u32> =
+            [(1u64, 1u32), (2, 2)].into_iter().collect();
+        crate::base::write_terminal(&base_dir, 1, &sidecar).unwrap();
+        let c: Checkpoint = Checkpoint {
+            generation: 1,
+            ..Checkpoint::default()
+        };
+        crate::checkpoint::write(d.path(), &c).unwrap();
+        let q: Queue = Queue::open(d.path(), params()).unwrap();
+        assert_eq!(q.state(1), Some(State::TooOld));
+        assert_eq!(q.state(2), Some(State::TooOld));
+        assert_eq!(q.meta(1).unwrap().year(), None);
+        assert_eq!(q.meta(2).unwrap().year(), Some(2026));
+        assert_eq!(q.info().counts, [0, 0, 0, 0, 0, 0, 2]);
     }
 
     #[test]

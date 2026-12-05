@@ -388,6 +388,7 @@ class VideoScrapeQueue(ABC):
         state: VideoState,
         last_error: str | None = None,
         note: str | None = None,
+        published_year: int | None = None,
     ) -> None: ...
 
     @abstractmethod
@@ -830,7 +831,11 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
         state: VideoState,
         last_error: str | None = None,
         note: str | None = None,
+        published_year: int | None = None,
     ) -> None:
+        # The year is a backlog-server meta-byte concern; the Redis
+        # record keeps the timestamp only.
+        del published_year
         if state not in VideoState.terminal_states():
             raise ValueError(
                 f'mark target must be terminal, got '

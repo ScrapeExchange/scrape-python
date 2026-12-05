@@ -17,15 +17,17 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{error, info, warn};
 
-use crate::base::BaseInfo;
 use crate::commands::{
     BoxReply, ConnState, Ctx, QueueEntry, QueueOps, Reply, Request, dispatch,
 };
 use crate::compaction;
+use crate::compaction::CompactionOutput;
 use crate::config::ServeConfig;
 use crate::fsutil::check_data_dir;
 use crate::metrics::{self, QueueMetrics};
-use crate::queue::{CompactionCleanup, Queue, QueueError, QueueParams};
+use crate::queue::{
+    CompactionCleanup, Queue, QueueError, QueueParams, TOO_OLD_SCAN_BUDGET,
+};
 use crate::resp::{self, Value};
 
 const CHANNEL_BOUND: usize = 1024;
@@ -364,6 +366,7 @@ fn op_name(r: &Request) -> &'static str {
         Request::Uploaded(_) => "UPLOADED",
         Request::Mark { .. } => "MARK",
         Request::Requeue { .. } => "REQUEUE",
+        Request::RequeueTooOld(_) => "REQUEUETOOOLD",
         Request::State(_) => "STATE",
         Request::Info => "INFO",
         Request::Snapshot => "SNAPSHOT",
@@ -410,11 +413,19 @@ fn handle(
             }
             Reply::Count(n)
         }
-        Request::Mark { id, state, reason } => {
-            q.mark(id, state, reason, ts)?;
+        Request::Mark {
+            id,
+            state,
+            reason,
+            year,
+        } => {
+            q.mark(id, state, reason, year, ts)?;
             Reply::Ok
         }
         Request::Requeue { id, lane } => Reply::Bool(q.requeue(id, lane, ts)?),
+        Request::RequeueTooOld(a) => {
+            Reply::TooOldScan(q.requeue_too_old(&a, ts, TOO_OLD_SCAN_BUDGET)?)
+        }
         Request::State(ids) => Reply::States(if ids.len() > 1 {
             q.states(&ids)
         } else {
@@ -427,7 +438,7 @@ fn handle(
     })
 }
 
-type CompactionTask = JoinHandle<(std::io::Result<BaseInfo>, Instant)>;
+type CompactionTask = JoinHandle<(std::io::Result<CompactionOutput>, Instant)>;
 
 async fn owner(
     name: String,
@@ -498,6 +509,10 @@ async fn owner(
                 }
             }
             _ = comp_tick.tick(), if compaction.is_none() => {
+                // Free the terminal pairs a compaction dropped as
+                // `too_old` in bounded steps, so one tick never holds
+                // the owner task for long.
+                q.prune_terminal_step(1_000_000);
                 if q.should_compact(Instant::now())
                     && let Some(job) = q.start_compaction()
                 {
@@ -505,7 +520,7 @@ async fn owner(
                           "compaction started");
                     let started: Instant = Instant::now();
                     compaction = Some(tokio::task::spawn_blocking(move || {
-                        (compaction::run(&job), started)
+                        (compaction::run(job), started)
                     }));
                 }
             }
@@ -531,12 +546,16 @@ fn finish(
     name: &str,
     q: &mut Queue,
     m: &QueueMetrics,
-    done: Result<(std::io::Result<BaseInfo>, Instant), tokio::task::JoinError>,
+    done: Result<
+        (std::io::Result<CompactionOutput>, Instant),
+        tokio::task::JoinError,
+    >,
 ) {
     match done {
-        Ok((Ok(info), started)) => {
+        Ok((Ok(out), started)) => {
+            let info: crate::base::BaseInfo = out.info;
             let installing: Instant = Instant::now();
-            match q.finish_compaction(info) {
+            match q.finish_compaction(out) {
                 Ok(cleanup) => {
                     let secs: f64 = started.elapsed().as_secs_f64();
                     m.compaction(secs, unix_now_f64());

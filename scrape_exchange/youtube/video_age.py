@@ -1,10 +1,8 @@
 '''Publication-age policy shared by scraping and uploading.'''
 
-import time
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 
-import orjson
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings
 
@@ -69,6 +67,15 @@ def is_too_old(
     return published_at < boundary
 
 
+def publication_year(published_at: datetime | date) -> int:
+    '''UTC publication year; naive datetimes are already UTC.'''
+    if isinstance(published_at, datetime):
+        if published_at.tzinfo is None:
+            return published_at.year
+        return published_at.astimezone(UTC).year
+    return published_at.year
+
+
 def raise_if_too_old(
     video_id: str, published_at: datetime | None,
     cutoff: date = DEFAULT_VIDEO_PUBLISH_CUTOFF,
@@ -82,34 +89,20 @@ async def mark_too_old(
     video_id: str, published_at: datetime, *,
     queue: VideoScrapeQueue, redis: aioredis.Redis | None,
 ) -> None:
-    '''Persist the Dragonfly tombstone and terminal queue state first.
+    '''Record the terminal queue state with the UTC publication year.
 
-    The Redis queue already writes the tombstone itself. Backlog-server
-    users also retain a compact record in the scraper Redis/Dragonfly.
-    Failures propagate so callers never delete a file before persistence.
-    The cross-service writes are not atomic: a Redis tombstone may remain
-    after backlog-server fails. Retry both writes; do not roll back a row
-    another producer might have successfully recorded in the meantime.
+    The Redis backend keeps its own Dragonfly tombstone; backlog-server
+    stores too_old and its year in its meta byte and needs no Dragonfly
+    record. Failures propagate so callers never delete a file before
+    persistence.
     '''
-    from scrape_exchange.video_scrape_queue import (
-        RedisVideoScrapeQueue,
-        VideoState,
-    )
+    from scrape_exchange.video_scrape_queue import VideoState
 
-    # Publication dates are policy inputs, not retained audit metadata.
-    # Both backends keep the same compact timestamp-only tombstone.
-    del published_at
     try:
-        if not isinstance(queue, RedisVideoScrapeQueue):
-            if redis is None:
-                raise TooOldPersistenceError(
-                    'Redis is required to record too_old videos',
-                )
-            await redis.hset(TOO_OLD_KEY, video_id, orjson.dumps({
-                'ts': int(time.time()),
-            }))
-        await queue.mark(video_id, state=VideoState.TOO_OLD,
-                         last_error='too_old')
+        await queue.mark(
+            video_id, state=VideoState.TOO_OLD, last_error='too_old',
+            published_year=publication_year(published_at),
+        )
     except Exception as exc:
         raise TooOldPersistenceError(
             f'Could not persist too_old state for {video_id}',

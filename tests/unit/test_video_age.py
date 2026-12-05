@@ -2,7 +2,7 @@
 
 import tempfile
 import unittest
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,6 +12,7 @@ from scrape_exchange.youtube import youtube_video_innertube as parser
 from scrape_exchange.youtube.video_age import (
     YouTubeVideoTooOldError,
     is_too_old,
+    publication_year,
 )
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
 from tests.unit.test_innertube_concurrent_transcript import (
@@ -22,6 +23,15 @@ from tests.unit.test_innertube_concurrent_transcript import (
 
 
 class TestEarlyPublishCutoff(unittest.IsolatedAsyncioTestCase):
+
+    def test_publication_year_utc(self) -> None:
+        aware: datetime = datetime(
+            2010, 1, 1, 0, 30,
+            tzinfo=timezone(timedelta(hours=5)),
+        )
+        self.assertEqual(publication_year(aware), 2009)
+        self.assertEqual(publication_year(datetime(2010, 1, 1)), 2010)
+        self.assertEqual(publication_year(date(2018, 6, 1)), 2018)
 
     def test_pydantic_cutoff_defaults_and_environment(self) -> None:
         from scrape_exchange.youtube.settings import YouTubeScraperSettings
@@ -255,12 +265,10 @@ class TestTooOldQueue(unittest.IsolatedAsyncioTestCase):
                 )
             queue.mark.assert_awaited_once_with(
                 'dQw4w9WgXcQ', state=VideoState.TOO_OLD,
-                last_error='too_old',
+                last_error='too_old', published_year=2021,
             )
             queue.complete.assert_not_awaited()
             queue.bump_attempts.assert_not_awaited()
-            self.assertTrue(await redis.hexists('youtube:video:too_old',
-                                                'dQw4w9WgXcQ'))
         finally:
             await redis.aclose()
 
