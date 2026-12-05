@@ -1149,6 +1149,15 @@ mod tests {
     }
 
     #[test]
+    fn info_counts_ignore_year_bits() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        q.known.put(1, Meta::too_old(Some(2010)), 0);
+        q.known.put(2, Meta::too_old(None), 0);
+        assert_eq!(q.info().counts[State::TooOld as usize], 2);
+    }
+
+    #[test]
     fn wal_failure_leaves_memory_unchanged() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let mut q: Queue = q(&d);

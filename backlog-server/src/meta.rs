@@ -139,6 +139,14 @@ impl Reason {
 
 const FORCE_BIT: u8 = 1 << 3;
 
+/// Earliest year the meta byte can store; earlier years clamp to it.
+pub const YEAR_MIN: u16 = 2005;
+/// Latest year the meta byte can store; later years are unknown.
+pub const YEAR_MAX: u16 = 2035;
+
+/// XOR key that keeps legacy reason bytes (`0xB6`) decoding as unknown.
+const YEAR_XOR: u8 = 22;
+
 /// The packed per-ID byte.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Meta(pub u8);
@@ -147,6 +155,22 @@ impl Meta {
     pub fn new(state: State, force: bool, reason: Reason) -> Meta {
         let f: u8 = if force { FORCE_BIT } else { 0 };
         Meta(state as u8 | f | ((reason as u8) << 4))
+    }
+
+    /// Build a `too_old` byte carrying an optional publication year.
+    ///
+    /// Years before [`YEAR_MIN`] clamp to it; years after [`YEAR_MAX`]
+    /// are stored as unknown. The result for `None` is exactly `0xB6`,
+    /// matching every `too_old` record written before this encoding.
+    pub fn too_old(year: Option<u16>) -> Meta {
+        let code: u8 = match year {
+            Some(y) if y < YEAR_MIN => 1,
+            Some(y) if y > YEAR_MAX => 0,
+            Some(y) => (y - 2004) as u8,
+            None => 0,
+        };
+        let state: u8 = State::TooOld as u8;
+        Meta(state | ((code ^ YEAR_XOR) << 3))
     }
 
     pub fn state(self) -> State {
@@ -158,10 +182,31 @@ impl Meta {
     }
 
     pub fn reason(self) -> Reason {
+        if self.state() == State::TooOld {
+            return Reason::TooOld;
+        }
         Reason::from_bits(self.0 >> 4)
     }
 
+    /// The stored publication year, for `too_old` only.
+    pub fn year(self) -> Option<u16> {
+        if self.state() != State::TooOld {
+            return None;
+        }
+        let code: u8 = (self.0 >> 3) ^ YEAR_XOR;
+        if code == 0 {
+            None
+        } else {
+            Some(2004 + u16::from(code))
+        }
+    }
+
+    /// Terminal bytes carry no force bit; return them unchanged so a
+    /// `too_old` year (which lives in the same bits) survives.
     pub fn with_force(self, force: bool) -> Meta {
+        if self.state().is_terminal() {
+            return self;
+        }
         Meta::new(self.state(), force, self.reason())
     }
 }
@@ -187,7 +232,8 @@ mod tests {
             (m.state(), m.force(), m.reason()),
             (State::Failed, true, Reason::BotDetection)
         );
-        assert_eq!(m.with_force(false).0, 2 | (6 << 4));
+        // Terminal bytes are kept as is, even when clearing force.
+        assert_eq!(m.with_force(false), m);
     }
 
     #[test]
@@ -238,5 +284,50 @@ mod tests {
         assert!(State::Failed.is_terminal());
         assert!(!State::Scraped.is_terminal());
         assert_eq!(State::parse("hot"), None);
+    }
+
+    #[test]
+    fn too_old_without_year_is_b6() {
+        assert_eq!(Meta::too_old(None).0, 0xB6);
+    }
+
+    #[test]
+    fn legacy_b6_is_unknown() {
+        assert_eq!(Meta(0xB6).year(), None);
+        assert_eq!(Meta(0xB6).state(), State::TooOld);
+    }
+
+    #[test]
+    fn year_round_trip() {
+        for y in YEAR_MIN..=YEAR_MAX {
+            let m: Meta = Meta::too_old(Some(y));
+            assert_eq!((m.state(), m.year()), (State::TooOld, Some(y)));
+            assert_eq!(m.reason(), Reason::TooOld);
+        }
+        assert_eq!(Meta::too_old(Some(2026)).0, 0x06);
+    }
+
+    #[test]
+    fn year_out_of_range() {
+        assert_eq!(Meta::too_old(Some(1999)).year(), Some(2005));
+        assert_eq!(Meta::too_old(Some(2036)).year(), None);
+    }
+
+    #[test]
+    fn legacy_other_reasons_decode_as_years() {
+        assert_eq!(Meta(0x06).year(), Some(2026));
+        assert_eq!(Meta(0xF6).year(), Some(2012));
+    }
+
+    #[test]
+    fn year_none_for_other_states() {
+        let m: Meta = Meta::new(State::Failed, false, Reason::Other);
+        assert_eq!(m.year(), None);
+    }
+
+    #[test]
+    fn with_force_keeps_terminal_byte() {
+        let m: Meta = Meta::too_old(Some(2019));
+        assert_eq!(m.with_force(true), m);
     }
 }
