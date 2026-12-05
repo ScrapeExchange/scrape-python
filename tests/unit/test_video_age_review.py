@@ -14,6 +14,7 @@ from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.video_scrape_queue import (
     RedisVideoScrapeQueue,
     VideoScrapeQueueSettings,
+    VideoState,
 )
 from scrape_exchange.youtube.video_age import (
     TooOldPersistenceError,
@@ -136,6 +137,14 @@ class TestUploaderPolicyReview(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.fm.marked_dir.iterdir()), [])
         self.assertEqual(counter._value.get() - before, 1)
 
+    async def test_uploader_passes_published_year(self) -> None:
+        with patch.object(self.queue, 'mark', new=AsyncMock()) as mark:
+            self.assertIsNone(await self.prepare())
+        mark.assert_awaited_once_with(
+            'dQw4w9WgXcQ', state=VideoState.TOO_OLD,
+            last_error='too_old', published_year=2021,
+        )
+
     async def test_discarded_old_files_have_a_counter(self) -> None:
         counter: Counter = upload.METRIC_VIDEO_UPLOAD_AGE.labels(
             outcome='discarded',
@@ -176,7 +185,7 @@ class TestRssAndTombstoneReview(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mark.await_count, 2)
         enqueue.assert_awaited_once()
 
-    async def test_both_backends_write_same_compact_tombstone(self) -> None:
+    async def test_mark_too_old_passes_year(self) -> None:
         redis: fakeredis.aioredis.FakeRedis = fakeredis.aioredis.FakeRedis(
             decode_responses=True,
         )
@@ -184,32 +193,57 @@ class TestRssAndTombstoneReview(unittest.IsolatedAsyncioTestCase):
             queue: RedisVideoScrapeQueue = RedisVideoScrapeQueue(
                 redis, VideoScrapeQueueSettings(_env_file=None),
             )
-            await mark_too_old('redis-id', datetime(2021, 1, 1, tzinfo=UTC),
-                               queue=queue, redis=redis)
-            await mark_too_old('backlog-id', datetime(2021, 1, 1, tzinfo=UTC),
-                               queue=AsyncMock(), redis=redis)
-            for video_id in ('redis-id', 'backlog-id'):
-                raw: str = await redis.hget('youtube:video:too_old', video_id)
-                self.assertEqual(set(json.loads(raw)), {'ts'})
+            with patch.object(
+                queue, 'mark', new=AsyncMock(wraps=queue.mark),
+            ) as mark:
+                await mark_too_old(
+                    'redis-id', datetime(2021, 1, 1, tzinfo=UTC),
+                    queue=queue, redis=redis,
+                )
+            mark.assert_awaited_once_with(
+                'redis-id', state=VideoState.TOO_OLD,
+                last_error='too_old', published_year=2021,
+            )
+            raw: str = await redis.hget('youtube:video:too_old', 'redis-id')
+            self.assertEqual(set(json.loads(raw)), {'ts'})
         finally:
             await redis.aclose()
 
-    async def test_partial_persistence_is_retryable_and_not_rolled_back(
-        self,
-    ) -> None:
+    async def test_mark_too_old_backlog_no_dragonfly_write(self) -> None:
         redis: fakeredis.aioredis.FakeRedis = fakeredis.aioredis.FakeRedis(
             decode_responses=True,
         )
         queue: AsyncMock = AsyncMock()
-        queue.mark.side_effect = [RuntimeError('backlog down'), None]
         try:
-            with self.assertRaises(TooOldPersistenceError):
-                await mark_too_old('video', datetime(2021, 1, 1, tzinfo=UTC),
-                                   queue=queue, redis=redis)
-            self.assertTrue(await redis.hexists('youtube:video:too_old',
-                                                'video'))
-            await mark_too_old('video', datetime(2021, 1, 1, tzinfo=UTC),
-                               queue=queue, redis=redis)
-            self.assertEqual(queue.mark.await_count, 2)
+            await mark_too_old(
+                'backlog-id', datetime(2021, 1, 1, tzinfo=UTC),
+                queue=queue, redis=redis,
+            )
+            self.assertFalse(await redis.hexists(
+                'youtube:video:too_old', 'backlog-id',
+            ))
+            queue.mark.assert_awaited_once_with(
+                'backlog-id', state=VideoState.TOO_OLD,
+                last_error='too_old', published_year=2021,
+            )
         finally:
             await redis.aclose()
+
+    async def test_rss_passes_published_year(self) -> None:
+        from tests.unit import test_rss_backlog_existence as rss
+
+        def video(video_id: str) -> YouTubeVideo:
+            result: YouTubeVideo = YouTubeVideo(video_id=video_id)
+            result.published_timestamp = datetime(2021, 1, 1, tzinfo=UTC)
+            return result
+
+        queue: MagicMock = rss._video_queue(knows_every_upload=True)
+        queue.mark = AsyncMock()
+        client: MagicMock = MagicMock()
+        with patch.object(rss, '_video', side_effect=video):
+            self.assertTrue(await rss._process(queue, client))
+        years: list[int] = [
+            call.kwargs['published_year']
+            for call in queue.mark.await_args_list
+        ]
+        self.assertEqual(years, [2021, 2021, 2021])

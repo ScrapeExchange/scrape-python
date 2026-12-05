@@ -330,13 +330,17 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
         state: VideoState,
         last_error: str | None = None,
         note: str | None = None,
+        published_year: int | None = None,
     ) -> None:
         if state not in VideoState.terminal_states():
             raise ValueError(f'not a terminal state: {state!r}')
         self._forced.discard(video_id)
-        await self._cmd(
-            'MARK', video_id, state.value, normalize_reason(last_error),
+        args: tuple[str, ...] = (
+            video_id, state.value, normalize_reason(last_error),
         )
+        if state is VideoState.TOO_OLD and published_year is not None:
+            args += ('YEAR', f'{published_year}')
+        await self._cmd('MARK', *args)
 
     async def unmark(
         self, video_id: str, *, priority: bool = False,

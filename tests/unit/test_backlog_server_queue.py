@@ -193,6 +193,36 @@ class TestBacklogServerQueue(unittest.IsolatedAsyncioTestCase):
             'retries_exhausted',
         ))
 
+    async def test_backlog_mark_sends_year(self) -> None:
+        queue, fake = make(['OK'])
+        await queue.mark(
+            'vid', state=VideoState.TOO_OLD, last_error='too_old',
+            published_year=2019,
+        )
+        self.assertEqual(fake.calls, [(
+            'BACKLOG.MARK', QUEUE, 'vid', 'too_old', 'too_old',
+            'YEAR', '2019',
+        )])
+
+    async def test_backlog_mark_without_year_unchanged(self) -> None:
+        queue, fake = make(['OK'])
+        await queue.mark(
+            'vid', state=VideoState.TOO_OLD, last_error='too_old',
+        )
+        self.assertEqual(fake.calls, [(
+            'BACKLOG.MARK', QUEUE, 'vid', 'too_old', 'too_old',
+        )])
+
+    async def test_backlog_mark_year_ignored_for_other_states(self) -> None:
+        queue, fake = make(['OK'])
+        await queue.mark(
+            'vid', state=VideoState.FAILED, last_error='transient',
+            published_year=2019,
+        )
+        self.assertEqual(fake.calls, [(
+            'BACKLOG.MARK', QUEUE, 'vid', 'failed', 'transient',
+        )])
+
     async def test_mark_rejects_queued(self) -> None:
         queue, _ = make()
         with self.assertRaises(ValueError):
