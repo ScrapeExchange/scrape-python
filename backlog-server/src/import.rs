@@ -358,15 +358,10 @@ pub fn run(args: &ImportArgs) -> Result<ImportReport> {
                 } else {
                     Meta::new(state, false, Reason::from_name(reason.trim()))
                 };
-                let ts: u32 = if state == State::TooOld {
-                    0
-                } else {
-                    parse_ts(ts)?
-                };
                 Some(Known {
                     id,
                     rank: RANK_TERMINAL,
-                    ts,
+                    ts: parse_ts(ts)?,
                     meta: m.0,
                 })
             },
@@ -574,6 +569,38 @@ mod tests {
         assert_eq!(q.state(1), Some(State::Unavailable));
         assert_eq!(q.meta(1).unwrap().reason(), Reason::Premiere);
         assert_eq!(pop_all(&mut q), vec![2]);
+    }
+
+    #[test]
+    fn import_too_old_keeps_terminal_tie_order() {
+        // Terminal rows for one ID: the earliest timestamp wins, also
+        // when one of them is too_old.
+        let t: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let data: PathBuf = t.path().join("data");
+        let mut a: ImportArgs = args(&data);
+        a.terminal = Some(write(
+            t.path(),
+            "t.tsv",
+            &format!("{A}\ttoo_old\ttoo_old\t9\n{A}\tfailed\tother\t3\n"),
+        ));
+        run(&a).unwrap();
+        let qdir: PathBuf = data.join("youtube_video");
+        let q: Queue = Queue::open(&qdir, params()).unwrap();
+        assert_eq!(q.state(0), Some(State::Failed));
+    }
+
+    #[test]
+    fn import_too_old_rejects_bad_timestamp() {
+        let t: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let data: PathBuf = t.path().join("data");
+        let mut a: ImportArgs = args(&data);
+        a.terminal = Some(write(
+            t.path(),
+            "t.tsv",
+            &format!("{A}\ttoo_old\ttoo_old\tnot-a-ts\n"),
+        ));
+        let r: ImportReport = run(&a).unwrap();
+        assert_eq!(r.final_counts.too_old, 0);
     }
 
     #[test]
