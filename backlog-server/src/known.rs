@@ -1,7 +1,7 @@
 //! Every known ID: the immutable base generation plus in-memory
 //! deltas, with per-state counters kept up to date incrementally.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::base::Base;
@@ -13,6 +13,8 @@ pub struct KnownSet {
     active: HashMap<u64, Meta>,
     counts: [u64; 7],
     terminal_ts: HashMap<u64, u32>,
+    /// IDs whose meta in the active or frozen delta is `too_old`.
+    delta_too_old: BTreeSet<u64>,
 }
 
 impl KnownSet {
@@ -24,6 +26,7 @@ impl KnownSet {
             active: HashMap::new(),
             counts,
             terminal_ts,
+            delta_too_old: BTreeSet::new(),
         }
     }
 
@@ -43,6 +46,23 @@ impl KnownSet {
     /// never reaches the frozen delta or the base.
     pub fn in_active(&self, id: u64) -> bool {
         self.active.contains_key(&id)
+    }
+
+    /// The delta's meta for *id*: active first, then frozen. Never the
+    /// base, so a scan can use it as an override only.
+    pub fn delta_get(&self, id: u64) -> Option<Meta> {
+        if let Some(m) = self.active.get(&id) {
+            return Some(*m);
+        }
+        self.frozen.as_ref().and_then(|f| f.get(&id).copied())
+    }
+
+    /// IDs in the delta index that are at least *id*, ascending.
+    pub fn delta_too_old_from(
+        &self,
+        id: u64,
+    ) -> impl Iterator<Item = u64> + '_ {
+        self.delta_too_old.range(id..).copied()
     }
 
     /// [`KnownSet::get`] for many IDs: the in-memory layers answer
@@ -77,6 +97,11 @@ impl KnownSet {
         }
         self.counts[meta.state() as usize] += 1;
         self.active.insert(id, meta);
+        if meta.state() == State::TooOld {
+            self.delta_too_old.insert(id);
+        } else {
+            self.delta_too_old.remove(&id);
+        }
         let state: State = meta.state();
         if state.is_terminal() && state != State::TooOld {
             self.terminal_ts.insert(id, ts);
@@ -154,6 +179,10 @@ impl KnownSet {
     pub fn install_base(&mut self, base: Arc<Base>) {
         self.base = base;
         self.frozen = None;
+        // Frozen entries now live in the base; only active too_old
+        // IDs still need the delta index.
+        let active: &HashMap<u64, Meta> = &self.active;
+        self.delta_too_old.retain(|id| active.contains_key(id));
     }
 
     /// Swap in a generation rewritten from outside input (the offline
@@ -170,6 +199,8 @@ impl KnownSet {
         self.counts = counts;
         self.base = base;
         self.frozen = None;
+        let active: &HashMap<u64, Meta> = &self.active;
+        self.delta_too_old.retain(|id| active.contains_key(id));
     }
 
     /// Count of IDs in *state*.

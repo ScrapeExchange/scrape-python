@@ -4,7 +4,7 @@
 //! then to the change log, then applied in memory, so a failed write
 //! leaves memory unchanged and never strands a queued ID.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,6 +64,32 @@ pub struct QueueInfo {
     pub delta_entries: u64,
     pub generation: u64,
 }
+
+/// Arguments of one `BACKLOG.REQUEUETOOOLD` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooOldScanArgs {
+    pub cursor: u64,
+    pub count: usize,
+    pub from_year: u16,
+    pub include_unknown: bool,
+    pub dry_run: bool,
+}
+
+/// What one `BACKLOG.REQUEUETOOOLD` call did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooOldScan {
+    pub next_cursor: u64,
+    pub done: bool,
+    pub scanned: u64,
+    pub by_year: BTreeMap<Option<u16>, u64>,
+}
+
+/// Longest a single requeue call may hold the owner task.
+pub const TOO_OLD_SCAN_BUDGET: Duration = Duration::from_millis(250);
+/// Largest `count` a client may ask for.
+pub const TOO_OLD_SCAN_MAX: usize = 1_000_000;
+/// IDs scanned and written between budget checks.
+const TOO_OLD_SCAN_CHUNK: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
@@ -608,6 +634,131 @@ impl Queue {
         }
         self.put_append(id, queued(false), ts, lane)?;
         Ok(true)
+    }
+
+    /// Requeue `too_old` IDs selected by publication year.
+    ///
+    /// One ascending-ID pass over the union of the base and the delta's
+    /// `too_old` index. Each chunk is scanned and its selected IDs are
+    /// queued (unless `dry_run`) before the count and *budget* are
+    /// checked, so a call never holds the owner task much past the
+    /// budget.
+    pub fn requeue_too_old(
+        &mut self,
+        a: &TooOldScanArgs,
+        ts: u32,
+        budget: Duration,
+    ) -> Result<TooOldScan, QueueError> {
+        let started: Instant = Instant::now();
+        let mut next: u64 = a.cursor;
+        let mut pos: usize = self.known.base().lower_bound(next);
+        self.known.base().will_need_range(pos, a.count);
+        let mut scanned: u64 = 0;
+        let mut by_year: BTreeMap<Option<u16>, u64> = BTreeMap::new();
+        let done: bool;
+        loop {
+            let remaining: u64 = (a.count as u64).saturating_sub(scanned);
+            if remaining == 0 {
+                done = false;
+                break;
+            }
+            let limit: usize =
+                remaining.min(TOO_OLD_SCAN_CHUNK as u64) as usize;
+            let (batch, last): (Vec<u64>, Option<u64>) = {
+                let base: Arc<Base> = self.known.base().clone();
+                let base_len: usize = base.len() as usize;
+                let mut batch: Vec<u64> = Vec::new();
+                let mut last: Option<u64> = None;
+                let mut delta = self.known.delta_too_old_from(next);
+                let mut d: Option<u64> = delta.next();
+                let mut n: usize = 0;
+                while n < limit {
+                    let b: Option<(u64, Meta)> =
+                        (pos < base_len).then(|| base.entry_at(pos));
+                    let (id, mut m): (u64, Option<Meta>) = match (b, d) {
+                        (None, None) => break,
+                        (Some((bid, bm)), Some(did)) => {
+                            if bid < did {
+                                pos += 1;
+                                (bid, Some(bm))
+                            } else if bid == did {
+                                pos += 1;
+                                d = delta.next();
+                                (bid, Some(bm))
+                            } else {
+                                d = delta.next();
+                                (did, None)
+                            }
+                        }
+                        (Some((bid, bm)), None) => {
+                            pos += 1;
+                            (bid, Some(bm))
+                        }
+                        (None, Some(did)) => {
+                            d = delta.next();
+                            (did, None)
+                        }
+                    };
+                    // The delta wins; the base is only read at the
+                    // scanned position and never looked up again.
+                    if let Some(dm) = self.known.delta_get(id) {
+                        m = Some(dm);
+                    }
+                    let meta: Meta = m.expect("every candidate has a meta");
+                    n += 1;
+                    scanned += 1;
+                    last = Some(id);
+                    if meta.state() == State::TooOld {
+                        let year: Option<u16> = meta.year();
+                        let take: bool = match year {
+                            Some(y) => y >= a.from_year,
+                            None => a.include_unknown,
+                        };
+                        if take {
+                            *by_year.entry(year).or_insert(0) += 1;
+                            if !a.dry_run {
+                                batch.push(id);
+                            }
+                        }
+                    }
+                    if id == u64::MAX {
+                        break;
+                    }
+                }
+                (batch, last)
+            };
+            for id in batch {
+                self.put_append(id, queued(false), ts, LaneId::Main)?;
+            }
+            let Some(last) = last else {
+                done = true;
+                break;
+            };
+            if last == u64::MAX {
+                done = true;
+                next = last;
+                break;
+            }
+            next = last + 1;
+            pos = self.known.base().lower_bound(next);
+            self.known.base().will_need_range(pos, a.count);
+            let more: bool = pos < self.known.base().len() as usize
+                || self.known.delta_too_old_from(next).next().is_some();
+            if !more {
+                done = true;
+                break;
+            }
+            if scanned >= a.count as u64 || started.elapsed() >= budget {
+                done = false;
+                break;
+            }
+        }
+        Ok(TooOldScan {
+            next_cursor: next,
+            done,
+            scanned,
+            by_year,
+        })
     }
 
     pub fn info(&self) -> QueueInfo {
@@ -1219,6 +1370,362 @@ mod tests {
         q.known.put(1, Meta::too_old(Some(2010)), 0);
         q.known.put(2, Meta::too_old(None), 0);
         assert_eq!(q.info().counts[State::TooOld as usize], 2);
+    }
+
+    fn compact(q: &mut Queue) {
+        let job: crate::compaction::CompactionJob =
+            q.start_compaction().unwrap();
+        let out: crate::compaction::CompactionOutput =
+            crate::compaction::run(job).unwrap();
+        q.finish_compaction(out).unwrap().unwrap().run().unwrap();
+    }
+
+    fn mark_year(q: &mut Queue, id: u64, year: Option<u16>) {
+        q.mark(id, State::TooOld, Reason::TooOld, year, 0).unwrap();
+    }
+
+    fn scan_args(
+        cursor: u64,
+        count: usize,
+        from_year: u16,
+        include_unknown: bool,
+        dry_run: bool,
+    ) -> TooOldScanArgs {
+        TooOldScanArgs {
+            cursor,
+            count,
+            from_year,
+            include_unknown,
+            dry_run,
+        }
+    }
+
+    fn by_year(pairs: &[(Option<u16>, u64)]) -> BTreeMap<Option<u16>, u64> {
+        pairs.iter().copied().collect()
+    }
+
+    /// One call when it fits; otherwise follow `next_cursor` to done.
+    fn scan_all(q: &mut Queue, a: &TooOldScanArgs) -> TooOldScan {
+        let mut cursor: u64 = a.cursor;
+        let mut total: TooOldScan = TooOldScan {
+            next_cursor: cursor,
+            done: false,
+            scanned: 0,
+            by_year: BTreeMap::new(),
+        };
+        loop {
+            let step: TooOldScanArgs = TooOldScanArgs {
+                cursor,
+                ..a.clone()
+            };
+            let s: TooOldScan = q
+                .requeue_too_old(&step, 1, Duration::from_secs(3600))
+                .unwrap();
+            total.scanned += s.scanned;
+            for (y, n) in s.by_year {
+                *total.by_year.entry(y).or_insert(0) += n;
+            }
+            total.next_cursor = s.next_cursor;
+            if s.done {
+                total.done = true;
+                break;
+            }
+            assert!(s.next_cursor > cursor, "cursor must advance");
+            cursor = s.next_cursor;
+        }
+        total
+    }
+
+    #[test]
+    fn requeue_by_year() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        let years: [(u64, Option<u16>); 4] =
+            [(1, Some(2010)), (2, Some(2015)), (3, Some(2020)), (4, None)];
+        for (id, y) in years {
+            mark_year(&mut q, id, y);
+        }
+        compact(&mut q);
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2015, false, false));
+        assert_eq!(s.scanned, 4);
+        assert!(s.done);
+        assert_eq!(s.by_year, by_year(&[(Some(2015), 1), (Some(2020), 1)]));
+        assert_eq!(q.state(1), Some(State::TooOld));
+        assert_eq!(q.state(2), Some(State::Queued));
+        assert_eq!(q.state(3), Some(State::Queued));
+        assert_eq!(q.state(4), Some(State::TooOld));
+        assert_eq!(q.info().lane_main, 2);
+    }
+
+    #[test]
+    fn requeue_unknown_flag() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for (id, y) in [(1u64, Some(2010)), (2, Some(2015)), (3, None)] {
+            mark_year(&mut q, id, y);
+        }
+        compact(&mut q);
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2015, true, false));
+        assert_eq!(s.scanned, 3);
+        assert_eq!(s.by_year, by_year(&[(Some(2015), 1), (None, 1)]));
+        assert_eq!(q.state(1), Some(State::TooOld));
+        assert_eq!(q.state(2), Some(State::Queued));
+        assert_eq!(q.state(3), Some(State::Queued));
+    }
+
+    #[test]
+    fn dry_run_writes_nothing() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for (id, y) in [(1u64, Some(2010)), (2, Some(2015)), (3, None)] {
+            mark_year(&mut q, id, y);
+        }
+        compact(&mut q);
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2015, true, true));
+        assert_eq!(s.scanned, 3);
+        assert_eq!(s.by_year, by_year(&[(Some(2015), 1), (None, 1)]));
+        for id in 1..=3 {
+            assert_eq!(q.state(id), Some(State::TooOld), "{id}");
+        }
+        assert_eq!(q.info().lane_main, 0);
+    }
+
+    #[test]
+    fn single_call_done_when_small() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 1..=4 {
+            mark_year(&mut q, id, Some(2015));
+        }
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1000, 2015, false, false),
+                1,
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(s.done);
+        assert_eq!(s.scanned, 4);
+    }
+
+    #[test]
+    fn cursor_resume() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for (id, y) in [
+            (1u64, Some(2010)),
+            (2, Some(2015)),
+            (3, Some(2020)),
+            (4, None),
+        ] {
+            mark_year(&mut q, id, y);
+        }
+        let one: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2015, false, true));
+        let two: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 2, 2015, false, true));
+        assert_eq!(one.scanned, two.scanned);
+        assert_eq!(one.by_year, two.by_year);
+        assert!(two.done);
+    }
+
+    #[test]
+    fn compaction_between_calls_skips_nothing() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in [10, 20, 30] {
+            mark_year(&mut q, id, Some(2010));
+        }
+        let first: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1, 2010, false, false),
+                1,
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(!first.done);
+        assert_eq!(first.scanned, 1);
+        assert_eq!(first.next_cursor, 11);
+        assert_eq!(q.state(10), Some(State::Queued));
+        compact(&mut q);
+        let rest: TooOldScan = scan_all(
+            &mut q,
+            &scan_args(first.next_cursor, 1_000_000, 2010, false, false),
+        );
+        assert!(rest.done);
+        assert_eq!(rest.scanned, 2);
+        assert_eq!(q.state(20), Some(State::Queued));
+        assert_eq!(q.state(30), Some(State::Queued));
+        assert_eq!(q.info().lane_main, 3);
+    }
+
+    #[test]
+    fn delta_only_ids_requeued() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 2, Some(2010));
+        let _frozen = q.known.freeze();
+        mark_year(&mut q, 1, Some(2010));
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2005, false, false));
+        assert_eq!(s.scanned, 2);
+        assert_eq!(q.state(1), Some(State::Queued));
+        assert_eq!(q.state(2), Some(State::Queued));
+        assert_eq!(q.info().lane_main, 2);
+    }
+
+    #[test]
+    fn empty_base_delta_only() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 7, None);
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 0, true, false));
+        assert_eq!(s.scanned, 1);
+        assert_eq!(s.by_year, by_year(&[(None, 1)]));
+        assert_eq!(q.state(7), Some(State::Queued));
+    }
+
+    #[test]
+    fn base_and_delta_overlap_counted_once() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 5, Some(2010));
+        compact(&mut q);
+        mark_year(&mut q, 5, Some(2020));
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2005, false, true));
+        assert_eq!(s.scanned, 1);
+        assert_eq!(s.by_year, by_year(&[(Some(2020), 1)]));
+    }
+
+    #[test]
+    fn delta_override_not_requeued() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 5, Some(2010));
+        compact(&mut q);
+        q.known.put(5, queued(false), 0);
+        let before: u64 = q.main_mut().len();
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2005, false, false));
+        assert_eq!(s.scanned, 1);
+        assert!(s.by_year.is_empty());
+        assert_eq!(q.main_mut().len(), before);
+        assert_eq!(q.state(5), Some(State::Queued));
+    }
+
+    #[test]
+    fn cursor_at_u64_max() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, u64::MAX, Some(2010));
+        compact(&mut q);
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1000, 2005, false, false),
+                1,
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(s.done);
+        assert_eq!(s.scanned, 1);
+        assert_eq!(q.state(u64::MAX), Some(State::Queued));
+    }
+
+    #[test]
+    fn cursor_past_last_id() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 1..=3 {
+            mark_year(&mut q, id, Some(2010));
+        }
+        compact(&mut q);
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(100, 1000, 2005, false, false),
+                1,
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(s.done);
+        assert_eq!(s.scanned, 0);
+        assert_eq!(q.state(1), Some(State::TooOld));
+    }
+
+    #[test]
+    fn budget_stops_early() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 0..10_000u64 {
+            mark_year(&mut q, id, Some(2010));
+        }
+        compact(&mut q);
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1_000_000, 2005, false, true),
+                1,
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(!s.done);
+        assert!(s.scanned > 0);
+        assert!(
+            s.scanned <= TOO_OLD_SCAN_CHUNK as u64,
+            "scanned {}",
+            s.scanned
+        );
+    }
+
+    #[test]
+    fn budget_bounds_writes() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 0..10_000u64 {
+            mark_year(&mut q, id, Some(2010));
+        }
+        let s: TooOldScan = q
+            .requeue_too_old(
+                &scan_args(0, 1_000_000, 2005, false, false),
+                1,
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert!(!s.done);
+        assert!(s.scanned <= TOO_OLD_SCAN_CHUNK as u64);
+        let written: u64 = s.by_year.values().sum();
+        assert!(written <= TOO_OLD_SCAN_CHUNK as u64);
+        assert_eq!(q.info().lane_main, written);
+    }
+
+    #[test]
+    fn no_base_lookup_per_entry() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        for id in 0..1_000u64 {
+            mark_year(&mut q, id, Some(2010));
+        }
+        compact(&mut q);
+        crate::base::BASE_LOOKUPS.with(|c| c.set(0));
+        let s: TooOldScan =
+            scan_all(&mut q, &scan_args(0, 1_000_000, 2005, false, true));
+        assert_eq!(s.scanned, 1_000);
+        assert_eq!(crate::base::BASE_LOOKUPS.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    fn delta_index_tracks_compaction() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut q: Queue = q(&d);
+        mark_year(&mut q, 5, Some(2010));
+        assert_eq!(q.known.delta_too_old_from(0).count(), 1);
+        compact(&mut q);
+        assert_eq!(q.known.delta_too_old_from(0).count(), 0);
+        assert_eq!(q.meta(5).unwrap().year(), Some(2010));
+        assert_eq!(q.state(5), Some(State::TooOld));
     }
 
     #[test]

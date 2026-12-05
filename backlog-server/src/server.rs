@@ -25,7 +25,9 @@ use crate::compaction::CompactionOutput;
 use crate::config::ServeConfig;
 use crate::fsutil::check_data_dir;
 use crate::metrics::{self, QueueMetrics};
-use crate::queue::{CompactionCleanup, Queue, QueueError, QueueParams};
+use crate::queue::{
+    CompactionCleanup, Queue, QueueError, QueueParams, TOO_OLD_SCAN_BUDGET,
+};
 use crate::resp::{self, Value};
 
 const CHANNEL_BOUND: usize = 1024;
@@ -364,6 +366,7 @@ fn op_name(r: &Request) -> &'static str {
         Request::Uploaded(_) => "UPLOADED",
         Request::Mark { .. } => "MARK",
         Request::Requeue { .. } => "REQUEUE",
+        Request::RequeueTooOld(_) => "REQUEUETOOOLD",
         Request::State(_) => "STATE",
         Request::Info => "INFO",
         Request::Snapshot => "SNAPSHOT",
@@ -420,6 +423,9 @@ fn handle(
             Reply::Ok
         }
         Request::Requeue { id, lane } => Reply::Bool(q.requeue(id, lane, ts)?),
+        Request::RequeueTooOld(a) => {
+            Reply::TooOldScan(q.requeue_too_old(&a, ts, TOO_OLD_SCAN_BUDGET)?)
+        }
         Request::State(ids) => Reply::States(if ids.len() > 1 {
             q.states(&ids)
         } else {
