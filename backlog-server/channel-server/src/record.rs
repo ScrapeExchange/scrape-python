@@ -56,6 +56,8 @@
 //! (`tools/yt_channel_scrape.py:1877`), but only for `h:` handle
 //! members, which the design keeps in Redis; it has no record field.
 
+use std::cmp::Ordering;
+
 /// Length of one fixed record in bytes.
 pub const RECORD_LEN: usize = 112;
 /// Version of the record layout, stored in each partition header.
@@ -260,6 +262,20 @@ wire_enum!(ListingStatus, NeverScraped {
     PreTracking = 2 => "pre_tracking",
     NeverScraped = 3 => "never_scraped",
 });
+
+// Listing buckets are keys of the partition counters' `BTreeMap`, so
+// the status needs a total order; the variant value gives it.
+impl PartialOrd for ListingStatus {
+    fn partial_cmp(&self, other: &ListingStatus) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ListingStatus {
+    fn cmp(&self, other: &ListingStatus) -> Ordering {
+        (*self as u8).cmp(&(*other as u8))
+    }
+}
 
 /// Bits of [`Record::flags`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -7,6 +7,7 @@ edition = "2024"
 backlog_core = { path = "../backlog-core" }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 crc32fast = "1.5.2"
+memmap2 = "0.9.11"
 thiserror = "2.0.21"
 
 [dev-dependencies]
