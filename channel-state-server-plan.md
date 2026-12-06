@@ -347,7 +347,8 @@ stated; package `channel_server`, binary `channel-server`.
   (one command's entries form one group; returns the group's LSN);
   `Wal::sync(&mut self) -> Result<(), WalError>`;
   `pub fn replay(dir: &Path, from: u64, f: impl FnMut(u64, Entry)) -> Result<u64, WalError>`;
-  `Wal::size_bytes(&self) -> u64`; `Wal::truncate_before(&mut self, lsn: u64)`.
+  `Wal::size_bytes(&self) -> u64` (tracked in memory, no file system access); `Wal::truncate_before(&mut self, lsn: u64) -> Result<(), WalError>`.
+  A failed group is a torn tail only when its body reaches end of file or the rest of the file is zeros; any other bad group is `WalError::Corrupt` (fixed after the Task 7 review).
   Groups are length-prefixed with a CRC32; a torn group at the tail is
   dropped on replay.
 
