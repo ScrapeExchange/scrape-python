@@ -68,10 +68,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "backlog_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32fast",
+ "libc",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "backlog_server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "backlog_core",
  "bytes",
  "clap",
  "crc32fast",

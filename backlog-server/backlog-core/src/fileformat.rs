@@ -23,6 +23,12 @@ pub enum FileKind {
     Terminal = 3,
     LaneSegment = 4,
     Wal = 5,
+    ChannelIds = 6,
+    ChannelRecs = 7,
+    ChannelBlobs = 8,
+    SchedHour = 9,
+    SchedNear = 10,
+    ChannelWal = 11,
 }
 
 impl FileKind {
@@ -33,6 +39,12 @@ impl FileKind {
             FileKind::Terminal,
             FileKind::LaneSegment,
             FileKind::Wal,
+            FileKind::ChannelIds,
+            FileKind::ChannelRecs,
+            FileKind::ChannelBlobs,
+            FileKind::SchedHour,
+            FileKind::SchedNear,
+            FileKind::ChannelWal,
         ]
         .into_iter()
         .find(|k| *k as u8 == v)
@@ -171,6 +183,33 @@ pub fn u32_at(b: &[u8], o: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The on-disk numbers of the existing file kinds are frozen, and a
+    /// generation-1 header written by the pre-refactor code still
+    /// parses. The golden fixture is the parity check for the move.
+    #[test]
+    fn existing_file_kinds_keep_their_bytes() {
+        assert_eq!(FileKind::BaseIds as u8, 1);
+        assert_eq!(FileKind::BaseState as u8, 2);
+        assert_eq!(FileKind::Terminal as u8, 3);
+        assert_eq!(FileKind::LaneSegment as u8, 4);
+        assert_eq!(FileKind::Wal as u8, 5);
+        assert_eq!(FileKind::ChannelIds as u8, 6);
+        assert_eq!(FileKind::ChannelRecs as u8, 7);
+        assert_eq!(FileKind::ChannelBlobs as u8, 8);
+        assert_eq!(FileKind::SchedHour as u8, 9);
+        assert_eq!(FileKind::SchedNear as u8, 10);
+        assert_eq!(FileKind::ChannelWal as u8, 11);
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../backlog-server/tests/golden/post/base/ids.00000001");
+        let bytes: Vec<u8> = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let header: Header = Header::decode(&bytes).unwrap();
+        assert_eq!(header.kind, FileKind::BaseIds);
+        assert_eq!(header.generation, 1);
+        assert_eq!(header.key_type, KeyType::U64);
+    }
 
     #[test]
     fn header_can_retain_too_old_count() {

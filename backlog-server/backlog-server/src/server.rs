@@ -5,21 +5,19 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use backlog_core::conn::{
+    self, AppHandler, BoxFuture, ConnState, ServeOptions, ServerName,
+};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{error, info, warn};
 
-use crate::commands::{
-    BoxReply, ConnState, Ctx, QueueEntry, QueueOps, Reply, Request, dispatch,
-};
+use crate::commands::{BoxReply, Ctx, QueueEntry, QueueOps, Reply, Request};
 use crate::compaction;
 use crate::compaction::CompactionOutput;
 use crate::config::ServeConfig;
@@ -28,23 +26,13 @@ use crate::metrics::{self, QueueMetrics};
 use crate::queue::{
     CompactionCleanup, Queue, QueueError, QueueParams, TOO_OLD_SCAN_BUDGET,
 };
-use crate::resp::{self, Value};
+use crate::resp;
 
 const CHANNEL_BOUND: usize = 1024;
 const LEASE_TICK: Duration = Duration::from_secs(10);
 const COMPACTION_TICK: Duration = Duration::from_secs(1);
 /// Upper bound on one POP batch.
 const MAX_POP: usize = 10_000;
-/// How long one connection may wait for the queue owner before the
-/// command is refused. Without this a connection whose request is
-/// stuck behind the owner's channel never reads again, so a client
-/// that gave up is only noticed as a CLOSE-WAIT socket holding a
-/// descriptor it will never release.
-const OWNER_WAIT: Duration = Duration::from_secs(30);
-/// Pause after `accept()` fails, so an exhausted descriptor table
-/// cannot turn the listener into a hot loop that writes ~1,500 log
-/// lines a second and rotates its own evidence away.
-const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 type Envelope = (Request, oneshot::Sender<Reply>);
 
@@ -248,10 +236,7 @@ pub async fn start_loading(
         pending.push((name, h, m));
     }
     let queue_count: usize = pending.len();
-    let ctx: Arc<Ctx> = Arc::new(Ctx {
-        queues,
-        password: cfg.password.clone(),
-    });
+    let ctx: Arc<Ctx> = Arc::new(Ctx { queues });
     let listener: TcpListener = TcpListener::bind(cfg.listen)
         .await
         .with_context(|| format!("binding {}", cfg.listen))?;
@@ -261,21 +246,21 @@ pub async fn start_loading(
     let addr: SocketAddr = listener.local_addr()?;
     let metrics_addr: SocketAddr = mlistener.local_addr()?;
     info!(%addr, %metrics_addr, "listening");
-    let live: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
-    let accept: JoinHandle<()> = tokio::spawn(accept_loop(
-        listener,
+    let handler: Arc<dyn AppHandler> = Arc::new(VideoHandler {
         ctx,
-        Arc::new(Semaphore::new(cfg.max_connections)),
-        live.clone(),
-        stop_rx.clone(),
-    ));
-    let mserve: JoinHandle<()> = tokio::spawn(metrics_loop(
-        mlistener,
-        all_metrics.clone(),
-        live,
-        cfg.max_connections as u64,
-        stop_rx.clone(),
-    ));
+        queues: Arc::new(all_metrics),
+        connection_limit: cfg.max_connections as u64,
+    });
+    let opts: ServeOptions = ServeOptions {
+        name: ServerName("backlog-server"),
+        auth: cfg.password.clone(),
+        limits: resp::AUTHED,
+        max_connections: cfg.max_connections,
+        metrics_listener: Some(mlistener),
+        stop: stop_rx.clone(),
+    };
+    let serving: JoinHandle<Result<()>> =
+        tokio::spawn(conn::serve(listener, opts, handler));
     let (loaded_tx, loaded_rx) = watch::channel::<Result<usize, String>>(Ok(0));
     let loaded_tx: Arc<watch::Sender<Result<usize, String>>> =
         Arc::new(loaded_tx);
@@ -351,8 +336,7 @@ pub async fn start_loading(
     let mut wait = stop_rx;
     let join: JoinHandle<Result<()>> = tokio::spawn(async move {
         let _ = wait.wait_for(|s| *s).await;
-        let _ = accept.await;
-        let _ = mserve.await;
+        serving.await.context("server task panicked")??;
         for l in loaders {
             let _ = l.await;
         }
@@ -389,6 +373,37 @@ impl From<&ServeConfig> for OwnerTimers {
             fsync: Duration::from_millis(c.fsync_interval_ms),
             checkpoint: Duration::from_secs(c.checkpoint_interval_secs),
         }
+    }
+}
+
+/// The video queue server's [`AppHandler`]: `BACKLOG.*` commands go to
+/// the queue dispatch, and `/metrics` is the per-queue families
+/// followed by the process-wide families.
+struct VideoHandler {
+    ctx: Arc<Ctx>,
+    queues: Arc<Vec<Arc<QueueMetrics>>>,
+    connection_limit: u64,
+}
+
+impl AppHandler for VideoHandler {
+    fn call<'a>(
+        &'a self,
+        cmd: &'a [Vec<u8>],
+        conn: &'a mut ConnState,
+    ) -> BoxFuture<'a, crate::resp::Value> {
+        Box::pin(async move {
+            crate::commands::dispatch(cmd, conn, &self.ctx).await
+        })
+    }
+
+    fn info_sections(&self) -> String {
+        String::new()
+    }
+
+    fn metrics(&self) -> String {
+        let stats: metrics::ProcessStats =
+            metrics::process_stats(conn::connections(), self.connection_limit);
+        metrics::render(&self.queues, &stats)
     }
 }
 
@@ -667,194 +682,6 @@ fn spawn_cleanup(name: String, cleanup: CompactionCleanup) {
                             "compaction cleanup failed"),
         }
     });
-}
-
-async fn accept_loop(
-    listener: TcpListener,
-    ctx: Arc<Ctx>,
-    slots: Arc<Semaphore>,
-    live: Arc<AtomicU64>,
-    mut stop: watch::Receiver<bool>,
-) {
-    loop {
-        let mut pause: bool = false;
-        tokio::select! {
-            res = listener.accept() => match res {
-                Ok((mut stream, _)) => {
-                    live.fetch_add(1, Ordering::Relaxed);
-                    let live = live.clone();
-                    let Ok(slot) = slots.clone().try_acquire_owned() else {
-                        warn!("connection refused: limit reached");
-                        tokio::spawn(async move {
-                            let _ = stream
-                                .write_all(
-                                    b"-ERR max number of clients reached\r\n",
-                                )
-                                .await;
-                            live.fetch_sub(1, Ordering::Relaxed);
-                        });
-                        continue;
-                    };
-                    let ctx: Arc<Ctx> = ctx.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = serve_conn(stream, ctx).await {
-                            warn!(error = %e, "connection error");
-                        }
-                        drop(slot);
-                        live.fetch_sub(1, Ordering::Relaxed);
-                    });
-                }
-                Err(e) => {
-                    // EMFILE and friends: pausing keeps the listener
-                    // from turning one exhausted descriptor table into
-                    // a log flood that rotates the evidence away.
-                    warn!(error = %e, "accept failed");
-                    pause = true;
-                }
-            },
-            _ = stop.wait_for(|s| *s) => return,
-        }
-        if pause {
-            tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
-        }
-    }
-}
-
-async fn serve_conn(mut stream: TcpStream, ctx: Arc<Ctx>) -> Result<()> {
-    let _ = stream.set_nodelay(true);
-    let mut buf: BytesMut = BytesMut::with_capacity(16 * 1024);
-    let mut out: Vec<u8> = Vec::new();
-    let mut conn: ConnState = ConnState::default();
-    let mut parser: resp::Parser = resp::Parser::default();
-    loop {
-        loop {
-            // Small frames only until the client has authenticated.
-            let lim: &resp::Limits = if conn.authed || ctx.password.is_none() {
-                &resp::AUTHED
-            } else {
-                &resp::PRE_AUTH
-            };
-            match parser.parse(&mut buf, lim) {
-                Ok(Some(args)) => {
-                    if args.is_empty() {
-                        continue;
-                    }
-                    let quit: bool = args[0].eq_ignore_ascii_case(b"QUIT");
-                    let v: Value = match tokio::time::timeout(
-                        OWNER_WAIT,
-                        dispatch(&args, &mut conn, &ctx),
-                    )
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(_) => {
-                            // The owner never got to this command: the
-                            // client is told to retry and the socket is
-                            // closed here, so an abandoned connection
-                            // cannot hold a descriptor as CLOSE-WAIT
-                            // waiting for an owner that is stuck.
-                            warn!("request timed out waiting for the owner");
-                            out.clear();
-                            resp::encode(
-                                &Value::Error(
-                                    "ERR backlog busy, retry".to_string(),
-                                ),
-                                &mut out,
-                            );
-                            stream.write_all(&out).await?;
-                            return Ok(());
-                        }
-                    };
-                    resp::encode_proto(&v, &mut out, conn.proto);
-                    if quit {
-                        stream.write_all(&out).await?;
-                        return Ok(());
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    let v: Value = Value::Error(format!("ERR {e}"));
-                    resp::encode(&v, &mut out);
-                    stream.write_all(&out).await?;
-                    return Ok(());
-                }
-            }
-        }
-        if !out.is_empty() {
-            stream.write_all(&out).await?;
-            out.clear();
-        }
-        if stream.read_buf(&mut buf).await? == 0 {
-            return Ok(());
-        }
-    }
-}
-
-async fn metrics_loop(
-    listener: TcpListener,
-    queues: Vec<Arc<QueueMetrics>>,
-    live: Arc<AtomicU64>,
-    connection_limit: u64,
-    mut stop: watch::Receiver<bool>,
-) {
-    let queues: Arc<Vec<Arc<QueueMetrics>>> = Arc::new(queues);
-    loop {
-        tokio::select! {
-            res = listener.accept() => {
-                let Ok((stream, _)) = res else { continue };
-                let queues = queues.clone();
-                let live = live.clone();
-                tokio::spawn(async move {
-                    let _ = serve_metrics(
-                        stream, &queues, &live, connection_limit,
-                    )
-                    .await;
-                });
-            }
-            _ = stop.wait_for(|s| *s) => return,
-        }
-    }
-}
-
-async fn serve_metrics(
-    mut s: TcpStream,
-    queues: &[Arc<QueueMetrics>],
-    live: &AtomicU64,
-    connection_limit: u64,
-) -> std::io::Result<()> {
-    let mut req: Vec<u8> = Vec::new();
-    let mut chunk: [u8; 1024] = [0; 1024];
-    while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
-        let n: usize = s.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        req.extend_from_slice(&chunk[..n]);
-    }
-    let first: String = String::from_utf8_lossy(&req)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let path: &str = first.split_whitespace().nth(1).unwrap_or("");
-    let (status, body): (&str, String) =
-        if first.starts_with("GET ") && path == "/metrics" {
-            let stats: metrics::ProcessStats = metrics::process_stats(
-                live.load(Ordering::Relaxed),
-                connection_limit,
-            );
-            ("200 OK", metrics::render(queues, &stats))
-        } else {
-            ("404 Not Found", "not found\n".to_string())
-        };
-    let head: String = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    s.write_all(head.as_bytes()).await?;
-    s.write_all(body.as_bytes()).await?;
-    s.shutdown().await
 }
 
 #[cfg(test)]

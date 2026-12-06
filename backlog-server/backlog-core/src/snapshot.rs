@@ -7,8 +7,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::base::{ids_path, state_path, terminal_path};
 use crate::fsutil::fsync_dir;
+
+pub fn ids_path(dir: &Path, generation: u64) -> PathBuf {
+    dir.join(format!("ids.{generation:08}"))
+}
+
+pub fn state_path(dir: &Path, generation: u64) -> PathBuf {
+    dir.join(format!("state.{generation:08}"))
+}
+
+pub fn terminal_path(dir: &Path, generation: u64) -> PathBuf {
+    dir.join(format!("terminal.{generation:08}"))
+}
 
 /// `YYYYmmddTHHMMSSZ` for a unix time (UTC).
 pub fn utc_stamp(secs: u64) -> String {

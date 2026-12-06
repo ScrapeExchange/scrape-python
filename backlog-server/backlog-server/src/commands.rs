@@ -2,11 +2,12 @@
 //! and the `BACKLOG.*` commands.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+pub use backlog_core::conn::{BoxFuture, ConnState};
 
 use crate::codec::Codec;
 use crate::lane::LaneId;
@@ -97,23 +98,6 @@ impl QueueEntry {
 
 pub struct Ctx {
     pub queues: HashMap<String, QueueEntry>,
-    pub password: Option<String>,
-}
-
-#[derive(Debug)]
-pub struct ConnState {
-    pub authed: bool,
-    /// Negotiated protocol: 2 until a successful `HELLO 3`.
-    pub proto: u8,
-}
-
-impl Default for ConnState {
-    fn default() -> ConnState {
-        ConnState {
-            authed: false,
-            proto: 2,
-        }
-    }
 }
 
 fn ok() -> Value {
@@ -158,106 +142,18 @@ fn parse_lease(b: &[u8]) -> Result<Duration, Value> {
     }
 }
 
-fn check_password(c: &Ctx, user: Option<&[u8]>, pass: &[u8]) -> bool {
-    if user.is_some_and(|u| u != b"default") {
-        return false;
-    }
-    match &c.password {
-        Some(p) => p.as_bytes() == pass,
-        None => true,
-    }
-}
-
-fn auth(c: &Ctx, conn: &mut ConnState, args: &[Vec<u8>]) -> Value {
-    let (user, pass): (Option<&[u8]>, &[u8]) = match args.len() {
-        2 => (None, &args[1]),
-        3 => (Some(&args[1]), &args[2]),
-        _ => return wrong_args(),
-    };
-    if check_password(c, user, pass) {
-        conn.authed = true;
-        ok()
-    } else {
-        err("WRONGPASS invalid username-password pair")
-    }
-}
-
-fn hello(c: &Ctx, conn: &mut ConnState, args: &[Vec<u8>]) -> Value {
-    let proto: u8 = match args.get(1).map(|v| text(v)) {
-        None => conn.proto,
-        Some("2") => 2,
-        Some("3") => 3,
-        Some(_) => return err("NOPROTO unsupported protocol version"),
-    };
-    let mut i: usize = 2;
-    while i < args.len() {
-        match upper(&args[i]).as_str() {
-            "AUTH" if i + 2 < args.len() => {
-                if !check_password(c, Some(&args[i + 1]), &args[i + 2]) {
-                    return err("WRONGPASS invalid username-password pair");
-                }
-                conn.authed = true;
-                i += 3;
-            }
-            "SETNAME" if i + 1 < args.len() => i += 2,
-            _ => return err("ERR syntax error"),
-        }
-    }
-    conn.proto = proto;
-    Value::Map(vec![
-        (bulk("server"), bulk("backlog-server")),
-        (bulk("version"), bulk(env!("CARGO_PKG_VERSION"))),
-        (bulk("proto"), Value::Int(i64::from(proto))),
-        (bulk("id"), Value::Int(0)),
-        (bulk("mode"), bulk("standalone")),
-        (bulk("role"), bulk("master")),
-        (bulk("modules"), Value::Array(Some(Vec::new()))),
-    ])
-}
-
-/// Execute one command.
+/// Execute one `BACKLOG.*` command. The shared connection layer has
+/// already handled authentication and the generic commands.
 pub async fn dispatch(
     args: &[Vec<u8>],
-    conn: &mut ConnState,
+    _conn: &mut ConnState,
     c: &Ctx,
 ) -> Value {
     let Some(first) = args.first() else {
         return err("ERR empty command");
     };
     let name: String = upper(first);
-    if c.password.is_none() {
-        conn.authed = true;
-    }
     match name.as_str() {
-        "AUTH" => return auth(c, conn, args),
-        "HELLO" => return hello(c, conn, args),
-        "PING" => {
-            return match args.get(1) {
-                Some(m) => Value::Bulk(Some(m.clone())),
-                None => Value::Simple("PONG".into()),
-            };
-        }
-        _ => {}
-    }
-    if !conn.authed {
-        return err("NOAUTH Authentication required.");
-    }
-    match name.as_str() {
-        "CLIENT" => {
-            if args.get(1).is_some_and(|s| upper(s) == "GETNAME") {
-                Value::Bulk(None)
-            } else {
-                ok()
-            }
-        }
-        "SELECT" => match args.get(1).map(|v| text(v)) {
-            Some("0") => ok(),
-            Some(_) => err("ERR DB index is out of range"),
-            None => wrong_args(),
-        },
-        "COMMAND" => Value::Array(Some(Vec::new())),
-        "INFO" => bulk("# Server\r\nserver:backlog-server\r\n"),
-        "QUIT" => ok(),
         n if n.starts_with("BACKLOG.") => backlog(&n[8..], args, c).await,
         _ => err("ERR unknown command"),
     }
@@ -601,20 +497,14 @@ mod tests {
         }
     }
 
-    fn ctx(password: Option<&str>) -> (Ctx, Arc<Fake>) {
+    fn ctx(_password: Option<&str>) -> (Ctx, Arc<Fake>) {
         let fake: Arc<Fake> = Arc::new(Fake::default());
         let mut queues: HashMap<String, QueueEntry> = HashMap::new();
         queues.insert(
             "youtube:video".into(),
             QueueEntry::new(Codec::YoutubeVideo, fake.clone()),
         );
-        (
-            Ctx {
-                queues,
-                password: password.map(String::from),
-            },
-            fake,
-        )
+        (Ctx { queues }, fake)
     }
 
     fn a(v: &[&str]) -> Vec<Vec<u8>> {
@@ -627,80 +517,6 @@ mod tests {
 
     fn bulk(s: &str) -> Value {
         Value::Bulk(Some(s.as_bytes().to_vec()))
-    }
-
-    #[tokio::test]
-    async fn noauth_before_auth() {
-        let (c, _) = ctx(Some("pw"));
-        let mut conn: ConnState = ConnState::default();
-        let v: Value =
-            run(&c, &mut conn, &["BACKLOG.INFO", "youtube:video"]).await;
-        assert_eq!(v, Value::Error("NOAUTH Authentication required.".into()));
-        assert_eq!(
-            run(&c, &mut conn, &["PING"]).await,
-            Value::Simple("PONG".into())
-        );
-        assert_eq!(
-            run(&c, &mut conn, &["AUTH", "pw"]).await,
-            Value::Simple("OK".into())
-        );
-        assert!(matches!(
-            run(&c, &mut conn, &["BACKLOG.INFO", "youtube:video"]).await,
-            Value::Array(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn auth_wrong_password() {
-        let (c, _) = ctx(Some("pw"));
-        let mut conn: ConnState = ConnState::default();
-        let v: Value = run(&c, &mut conn, &["AUTH", "default", "nope"]).await;
-        assert_eq!(
-            v,
-            Value::Error("WRONGPASS invalid username-password pair".into())
-        );
-        assert!(!conn.authed);
-        let v: Value = run(&c, &mut conn, &["AUTH", "default", "pw"]).await;
-        assert_eq!(v, Value::Simple("OK".into()));
-        let mut conn3: ConnState = ConnState::default();
-        let v: Value =
-            run(&c, &mut conn3, &["HELLO", "3", "AUTH", "default", "pw"]).await;
-        assert!(matches!(v, Value::Map(_)));
-        assert!(conn3.authed);
-    }
-
-    #[tokio::test]
-    async fn handshake_commands_ok() {
-        let (c, _) = ctx(None);
-        let mut conn: ConnState = ConnState::default();
-        for cmd in [
-            &["CLIENT", "SETNAME", "x"][..],
-            &["CLIENT", "SETINFO", "LIB-NAME", "redis-py"],
-            &["client", "setinfo", "LIB-VER", "8.1.0"],
-            &["SELECT", "0"],
-        ] {
-            assert_eq!(
-                run(&c, &mut conn, cmd).await,
-                Value::Simple("OK".into()),
-                "{cmd:?}"
-            );
-        }
-        assert!(matches!(
-            run(&c, &mut conn, &["SELECT", "3"]).await,
-            Value::Error(_)
-        ));
-        assert!(matches!(run(&c, &mut conn, &["HELLO", "4"]).await,
-                         Value::Error(e) if e.starts_with("NOPROTO")));
-        assert!(matches!(
-            run(&c, &mut conn, &["HELLO", "2"]).await,
-            Value::Map(_)
-        ));
-        assert_eq!(conn.proto, 2);
-        let Value::Map(m) = run(&c, &mut conn, &["HELLO", "3"]).await else {
-            panic!("not a map");
-        };
-        assert!(m.contains(&(bulk("proto"), Value::Int(3))));
-        assert_eq!(conn.proto, 3);
     }
 
     #[test]

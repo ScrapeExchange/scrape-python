@@ -7,9 +7,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::fileformat::{FileKind, HEADER_LEN, Header, u32_at, u64_at};
-use crate::fsutil::fsync_dir;
+use crate::fileformat::{HEADER_LEN, Header, u32_at, u64_at};
 use crate::meta::Meta;
+pub use backlog_core::walseg::truncate_dir_before;
+use backlog_core::walseg::{check_segment_header, create_segment};
+pub use backlog_core::walseg::{segment_firsts, segment_path};
 
 pub const RECORD_LEN: usize = 24;
 pub const WAL_SEGMENT_RECORDS: u64 = 4_194_304;
@@ -121,28 +123,6 @@ pub enum WalError {
     Io(#[from] io::Error),
 }
 
-pub fn segment_path(dir: &Path, first_lsn: u64) -> PathBuf {
-    dir.join(format!("{first_lsn:020}.log"))
-}
-
-/// First LSNs of all segments, ascending.
-pub fn segment_firsts(dir: &Path) -> io::Result<Vec<u64>> {
-    let mut out: Vec<u64> = Vec::new();
-    if !dir.exists() {
-        return Ok(out);
-    }
-    for entry in fs::read_dir(dir)? {
-        let name: String = entry?.file_name().to_string_lossy().into_owned();
-        if let Some(n) = name.strip_suffix(".log")
-            && let Ok(v) = n.parse::<u64>()
-        {
-            out.push(v);
-        }
-    }
-    out.sort_unstable();
-    Ok(out)
-}
-
 /// Valid records of one segment, and whether the file had anything
 /// after them (a torn or corrupt tail).
 fn read_segment(
@@ -151,11 +131,7 @@ fn read_segment(
 ) -> Result<(Vec<Record>, bool), WalError> {
     let mut b: Vec<u8> = Vec::new();
     File::open(segment_path(dir, first))?.read_to_end(&mut b)?;
-    let h: Header = Header::decode(&b)
-        .map_err(|e| WalError::Corrupt(format!("segment {first}: {e}")))?;
-    if h.kind != FileKind::Wal || h.wal_cut != first {
-        return Err(WalError::Corrupt(format!("segment {first}: header")));
-    }
+    check_segment_header(&b, first).map_err(WalError::Corrupt)?;
     let body: &[u8] = &b[HEADER_LEN..];
     let mut out: Vec<Record> = Vec::with_capacity(body.len() / RECORD_LEN);
     for chunk in body.chunks(RECORD_LEN) {
@@ -328,52 +304,13 @@ impl Wal {
     /// Delete segments whose records all lie below *lsn*. The current
     /// segment is never deleted.
     pub fn truncate_before(&mut self, lsn: u64) -> Result<(), WalError> {
-        truncate_dir_before(&self.dir, lsn)
+        Ok(truncate_dir_before(&self.dir, lsn)?)
     }
 
     #[cfg(test)]
     pub fn fail_next_write(&mut self) {
         self.fail_next = true;
     }
-}
-
-/// Delete the segments in *dir* whose records all lie below *lsn*; the
-/// newest segment is never deleted.
-///
-/// Only touches sealed segments, so it may run on another thread while
-/// the owner keeps appending to (and rotating) the current one.
-pub fn truncate_dir_before(dir: &Path, lsn: u64) -> Result<(), WalError> {
-    let firsts: Vec<u64> = segment_firsts(dir)?;
-    for (i, first) in firsts.iter().enumerate() {
-        let Some(next) = firsts.get(i + 1) else { break };
-        if *next <= lsn {
-            fs::remove_file(segment_path(dir, *first))?;
-        }
-    }
-    fsync_dir(dir)?;
-    Ok(())
-}
-
-/// Create segment *first* atomically (temp file, header, fsync,
-/// rename), replacing any partial file a failed attempt left, and
-/// return it opened for appending.
-fn create_segment(dir: &Path, first: u64) -> io::Result<File> {
-    let path: PathBuf = segment_path(dir, first);
-    let tmp: PathBuf = crate::fsutil::tmp_path(&path);
-    {
-        let mut f: File = File::create(&tmp)?;
-        let h: Header = Header {
-            wal_cut: first,
-            ..Header::new(FileKind::Wal)
-        };
-        f.write_all(&h.encode())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, &path)?;
-    fsync_dir(dir)?;
-    let mut f: File = OpenOptions::new().write(true).open(&path)?;
-    f.seek(SeekFrom::End(0))?;
-    Ok(f)
 }
 
 #[cfg(test)]

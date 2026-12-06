@@ -39,17 +39,7 @@ use crate::pacing::{
     DropBehindReader, PacedFile, Pacer, READ_CHUNK_BYTES, WritePacing,
 };
 
-pub fn ids_path(dir: &Path, generation: u64) -> PathBuf {
-    dir.join(format!("ids.{generation:08}"))
-}
-
-pub fn state_path(dir: &Path, generation: u64) -> PathBuf {
-    dir.join(format!("state.{generation:08}"))
-}
-
-pub fn terminal_path(dir: &Path, generation: u64) -> PathBuf {
-    dir.join(format!("terminal.{generation:08}"))
-}
+pub use backlog_core::snapshot::{ids_path, state_path, terminal_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BaseInfo {
