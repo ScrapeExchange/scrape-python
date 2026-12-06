@@ -33,27 +33,42 @@ pub fn segment_firsts(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(out)
 }
 
-/// The header a segment whose first LSN is *first* carries.
-pub fn segment_header(first: u64) -> Header {
+/// The header a segment of *kind* whose first LSN is *first* carries.
+pub fn segment_header_kind(kind: FileKind, first: u64) -> Header {
     Header {
         wal_cut: first,
-        ..Header::new(FileKind::Wal)
+        ..Header::new(kind)
     }
 }
 
-/// Decode *bytes* and check that it is the header of segment *first*.
-/// The error text includes the segment number, as the old WAL reader's
-/// error did.
+/// The header a video-WAL segment whose first LSN is *first* carries.
+pub fn segment_header(first: u64) -> Header {
+    segment_header_kind(FileKind::Wal, first)
+}
+
+/// Decode *bytes* and check that it is the header of segment *first*
+/// of file kind *kind*. The error text includes the segment number, as
+/// the old WAL reader's error did.
+pub fn check_segment_header_kind(
+    bytes: &[u8],
+    first: u64,
+    kind: FileKind,
+) -> Result<Header, String> {
+    let header: Header =
+        Header::decode(bytes).map_err(|e| format!("segment {first}: {e}"))?;
+    if header.kind != kind || header.wal_cut != first {
+        return Err(format!("segment {first}: header"));
+    }
+    Ok(header)
+}
+
+/// Decode *bytes* and check that it is the header of video-WAL segment
+/// *first*.
 pub fn check_segment_header(
     bytes: &[u8],
     first: u64,
 ) -> Result<Header, String> {
-    let header: Header =
-        Header::decode(bytes).map_err(|e| format!("segment {first}: {e}"))?;
-    if header.kind != FileKind::Wal || header.wal_cut != first {
-        return Err(format!("segment {first}: header"));
-    }
-    Ok(header)
+    check_segment_header_kind(bytes, first, FileKind::Wal)
 }
 
 /// Delete the segments in *dir* whose records all lie below *lsn*; the
@@ -72,15 +87,19 @@ pub fn truncate_dir_before(dir: &Path, lsn: u64) -> io::Result<()> {
     fsync_dir(dir)
 }
 
-/// Create segment *first* atomically (temp file, header, fsync,
-/// rename), replacing any partial file a failed attempt left, and
-/// return it opened for appending.
-pub fn create_segment(dir: &Path, first: u64) -> io::Result<File> {
+/// Create segment *first* of file kind *kind* atomically (temp file,
+/// header, fsync, rename), replacing any partial file a failed attempt
+/// left, and return it opened for appending.
+pub fn create_segment_kind(
+    dir: &Path,
+    first: u64,
+    kind: FileKind,
+) -> io::Result<File> {
     let path: PathBuf = segment_path(dir, first);
     let tmp: PathBuf = tmp_path(&path);
     {
         let mut f: File = File::create(&tmp)?;
-        let h: Header = segment_header(first);
+        let h: Header = segment_header_kind(kind, first);
         f.write_all(&h.encode())?;
         f.sync_all()?;
     }
@@ -89,6 +108,11 @@ pub fn create_segment(dir: &Path, first: u64) -> io::Result<File> {
     let mut f: File = OpenOptions::new().write(true).open(&path)?;
     f.seek(SeekFrom::End(0))?;
     Ok(f)
+}
+
+/// Create video-WAL segment *first* atomically.
+pub fn create_segment(dir: &Path, first: u64) -> io::Result<File> {
+    create_segment_kind(dir, first, FileKind::Wal)
 }
 
 #[cfg(test)]
@@ -118,5 +142,23 @@ mod tests {
         assert_eq!(segment_firsts(d.path()).unwrap(), vec![0, 4]);
         truncate_dir_before(d.path(), 4).unwrap();
         assert_eq!(segment_firsts(d.path()).unwrap(), vec![4]);
+    }
+
+    #[test]
+    fn wrong_kind_segment_rejected() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        create_segment_kind(d.path(), 0, FileKind::ChannelWal).unwrap();
+        let bytes: Vec<u8> = fs::read(segment_path(d.path(), 0)).unwrap();
+        let h: Header =
+            check_segment_header_kind(&bytes, 0, FileKind::ChannelWal).unwrap();
+        assert_eq!(h.kind, FileKind::ChannelWal);
+        // The video WAL reader must not accept a channel-WAL segment.
+        assert!(check_segment_header(&bytes, 0).is_err());
+        // Nor may the channel reader accept a video-WAL segment.
+        create_segment(d.path(), 4).unwrap();
+        let video: Vec<u8> = fs::read(segment_path(d.path(), 4)).unwrap();
+        assert!(
+            check_segment_header_kind(&video, 4, FileKind::ChannelWal).is_err()
+        );
     }
 }

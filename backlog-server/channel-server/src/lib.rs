@@ -8,3 +8,4 @@
 pub mod blobs;
 pub mod id;
 pub mod record;
+pub mod wal;

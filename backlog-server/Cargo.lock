@@ -125,7 +125,9 @@ version = "0.1.0"
 dependencies = [
  "backlog_core",
  "clap",
+ "crc32fast",
  "fastrand",
+ "tempfile",
  "thiserror",
 ]
 
