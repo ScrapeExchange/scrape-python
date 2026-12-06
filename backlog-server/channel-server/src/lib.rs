@@ -5,3 +5,4 @@
 //! schedule, leases and the RESP command layer.
 
 pub mod id;
+pub mod record;
