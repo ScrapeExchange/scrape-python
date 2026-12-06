@@ -211,6 +211,7 @@ impl Store {
             .map(|partition| partition.wal_cut)
             .collect();
         let from: u64 = self.manifest.wal_start;
+        let sched_lsn: u64 = self.manifest.sched_lsn;
         let wal_dir: PathBuf = self.dir.join("wal");
         let mut replayed: Vec<(u64, Entry)> = Vec::new();
         let mut highest_token: Option<u64> = None;
@@ -218,6 +219,11 @@ impl Store {
             Entry::Sched { .. }
             | Entry::LeaseGrant { .. }
             | Entry::LeaseEnd { .. } => {
+                // The last checkpoint's schedule files and lease list
+                // already hold everything up to `sched_lsn`.
+                if lsn <= sched_lsn {
+                    return;
+                }
                 if let Entry::LeaseGrant { token, .. } = &entry {
                     let seen: u64 = highest_token.unwrap_or(0);
                     highest_token = Some(seen.max(*token));
@@ -464,6 +470,7 @@ impl Store {
         self.manifest.leases = leases;
         self.manifest.next_lease_token = next_lease_token;
         self.manifest.wal_start = wal_start;
+        self.manifest.sched_lsn = last_lsn;
         self.next_lease_token = next_lease_token;
         manifest::write(&self.dir, &self.manifest)?;
         self.wal.truncate_before(wal_start)?;
@@ -951,6 +958,36 @@ mod tests {
         assert!(!tmp.exists(), "a temp file survived open");
         assert!(part.join("ids.00000002").exists());
         assert_eq!(store.get(a).unwrap().rec.tier, 2);
+    }
+
+    #[test]
+    fn checkpointed_schedule_entries_are_not_replayed() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let sched = |id: u128, seq: u32| Entry::Sched {
+            tier: 0,
+            id: ChannelId(id),
+            due: 100,
+            seq,
+        };
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            // A dirty partition keeps wal_start low, so the WAL still
+            // holds the first entry after the checkpoint.
+            store.commit(vec![put(ChannelId(5), 1, 10)]).unwrap();
+            store.commit(vec![sched(1, 1)]).unwrap();
+            store.checkpoint(vec![], vec![], 0).unwrap();
+            store.commit(vec![sched(2, 1)]).unwrap();
+        }
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let replayed: Vec<(u64, Entry)> = store.take_replayed_schedule();
+        assert_eq!(replayed.len(), 1, "{replayed:?}");
+        assert!(matches!(
+            replayed[0].1,
+            Entry::Sched {
+                id: ChannelId(2),
+                ..
+            }
+        ));
     }
 
     #[test]

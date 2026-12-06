@@ -35,7 +35,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use backlog_core::fileformat::{FileKind, HEADER_LEN, Header, KeyType};
+use backlog_core::fileformat::{FileKind, HEADER_LEN, Header, KeyType, MAGIC};
 use backlog_core::fsutil::{fsync_dir, write_atomic};
 
 use crate::id::ChannelId;
@@ -312,9 +312,9 @@ impl Schedule {
                     Ok(entries) => entries,
                     Err(_) => break,
                 };
-                if state.heap_len() + entries.len() > cap {
-                    break;
-                }
+                // Loading may take the heap past the cap once: an
+                // hour file larger than the cap must still load when
+                // the heap has drained, or the tier would stall.
                 if state.append_near(&entries).is_err() {
                     break;
                 }
@@ -493,8 +493,15 @@ fn read_entries(path: &Path, kind: FileKind) -> io::Result<Vec<Entry3>> {
         }
         Err(err) => return Err(err),
     };
-    if bytes.is_empty() {
-        return Ok(Vec::new());
+    // Shorter than a header and either zeros or the start of a header:
+    // a crash while the file was being created (the header is not
+    // fsynced on creation); it holds no entries yet. Other short
+    // content is damage and fails the header decode below.
+    if bytes.len() < HEADER_LEN {
+        let prefix: usize = bytes.len().min(MAGIC.len());
+        if bytes.iter().all(|&b| b == 0) || bytes[..prefix] == MAGIC[..prefix] {
+            return Ok(Vec::new());
+        }
     }
     let header: Header = Header::decode(&bytes).map_err(|err| {
         io::Error::new(
@@ -795,16 +802,36 @@ mod tests {
         };
         let mut sched: Schedule =
             Schedule::open(d.path(), &[], cfg, now).unwrap();
+        // Hour 1 alone is larger than the cap.
         for n in 0..150u128 {
             sched.add(0, id(n + 1), H + 10, 1, now).unwrap();
         }
         for n in 0..10u128 {
             sched.add(0, id(n + 1000), 2 * H + 10, 1, now).unwrap();
         }
+        // The heap is empty, so hour 1 loads even though it overshoots
+        // the cap; hour 2 then waits while the heap is at or over it.
+        let popped: Vec<(ChannelId, u8)> =
+            sched.pop(&[0], 10, 3 * H, &mut always_live, &never_leased);
+        assert_eq!(popped.len(), 10);
+        assert!(popped.iter().all(|(c, _)| c.0 <= 150));
+        assert_eq!(sched.heap_len(0), 140);
+        // Draining the heap lets hour 2 load.
         let popped: Vec<(ChannelId, u8)> =
             sched.pop(&[0], 1000, 3 * H, &mut always_live, &never_leased);
-        assert!(popped.is_empty(), "{} popped", popped.len());
+        assert_eq!(popped.len(), 150);
         assert_eq!(sched.heap_len(0), 0);
+    }
+
+    #[test]
+    fn short_file_from_crashed_create_is_empty() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let path: PathBuf = d.path().join("sched/0/5.seg");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [0u8; 10]).unwrap();
+        assert!(read_entries(&path, FileKind::SchedHour).unwrap().is_empty());
+        fs::write(&path, &MAGIC[..3]).unwrap();
+        assert!(read_entries(&path, FileKind::SchedHour).unwrap().is_empty());
     }
 
     #[test]

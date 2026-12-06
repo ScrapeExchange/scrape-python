@@ -22,6 +22,7 @@
 //! [per lease: id u128, tier u8, deadline u32, token u64]
 //! [next_lease_token u64]
 //! [wal_start u64]
+//! [sched_lsn u64]
 //! [imported_at present u8, imported_at u32]
 //! ```
 //!
@@ -82,6 +83,11 @@ pub struct Manifest {
     pub next_lease_token: u64,
     /// The first LSN the WAL must still hold.
     pub wal_start: u64,
+    /// The last LSN covered by the persisted schedule (`tiers`) and
+    /// `leases`: replay re-applies `Sched`/`LeaseGrant`/`LeaseEnd`
+    /// entries only above it, so a restart never re-adds what the
+    /// schedule files already hold.
+    pub sched_lsn: u64,
     /// When the store was imported, if it ever was.
     pub imported_at: Option<u32>,
 }
@@ -95,6 +101,7 @@ impl Manifest {
             leases: Vec::new(),
             next_lease_token: 0,
             wal_start: 1,
+            sched_lsn: 0,
             imported_at: None,
         }
     }
@@ -123,6 +130,7 @@ impl Manifest {
         }
         body.extend_from_slice(&self.next_lease_token.to_le_bytes());
         body.extend_from_slice(&self.wal_start.to_le_bytes());
+        body.extend_from_slice(&self.sched_lsn.to_le_bytes());
         match self.imported_at {
             None => {
                 body.push(0);
@@ -210,6 +218,7 @@ impl Manifest {
         }
         let next_lease_token: u64 = cursor.u64()?;
         let wal_start: u64 = cursor.u64()?;
+        let sched_lsn: u64 = cursor.u64()?;
         let imported_at: Option<u32> = match cursor.u8()? {
             0 => {
                 let _ = cursor.u32()?;
@@ -231,6 +240,7 @@ impl Manifest {
             leases,
             next_lease_token,
             wal_start,
+            sched_lsn,
             imported_at,
         })
     }
@@ -364,6 +374,7 @@ mod tests {
             ],
             next_lease_token: 79,
             wal_start: 42,
+            sched_lsn: 41,
             imported_at: Some(1_700_000_000),
         }
     }
