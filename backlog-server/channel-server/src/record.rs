@@ -22,8 +22,9 @@
 //!   `channel` (`scrape_exchange/youtube/channel_video_refresh.py:380`),
 //!   `discovered_popular` (`tools/yt_discover_search.py:629`) and
 //!   `rss_discover`. `Unknown` is the sentinel for an absent source;
-//!   open-ended labels (`3rdparty:<source>` from the import tool) have
-//!   no fixed name here.
+//!   open-ended labels (`3rdparty:<source>` from the import tool, a
+//!   custom `DISCOVER_SOURCE`) are stored as `Other`, with the label
+//!   text kept as a blob (Task 6).
 //! - [`ForceMode`][]: `'default' | 'full' | 'metadata'`
 //!   (`channel_scrape_queue.py:2016`); `default` means "no force
 //!   fields", which the Python code expresses by deleting them.
@@ -219,6 +220,10 @@ wire_enum!(Source, Unknown {
     DiscoveredPopular = 9 => "discovered_popular",
     DiscoveredLink = 10 => "discovered_link",
     ChannelRedirect = 11 => "channel_redirect",
+    // An open-ended label (`3rdparty:kaggle:<slug>`, a custom
+    // `DISCOVER_SOURCE`, ...). The record keeps only this code; the
+    // label text itself is kept as a blob (Task 6).
+    Other = 255 => "other",
 });
 
 wire_enum!(ForceMode, Default {
@@ -762,8 +767,11 @@ impl Record {
                 Err(FieldError::Reserved)
             }
             RecordField::Source => {
-                self.source =
-                    parse_enum_or(value, Source::Unknown, Source::from_name)?;
+                self.source = if value.is_empty() {
+                    Source::Unknown
+                } else {
+                    Source::from_name(value).unwrap_or(Source::Other)
+                };
                 Ok(())
             }
             RecordField::Flag(flag) => {
@@ -1189,6 +1197,22 @@ mod tests {
         assert_eq!(record.field("next_full_scrape"), None);
         record.set_field("next_full_scrape", "11").unwrap();
         assert_eq!(record.field("next_full_scrape").as_deref(), Some("11"));
+    }
+
+    #[test]
+    fn open_ended_source_is_other() {
+        let mut rec: Record = Record::default();
+        rec.set_field("source", "3rdparty:kaggle:some-slug")
+            .unwrap();
+        assert_eq!(rec.source, Source::Other);
+        assert_eq!(rec.field("source").as_deref(), Some("other"));
+        rec.set_field("source", "rss").unwrap();
+        assert_eq!(rec.source, Source::Rss);
+        let decoded: Record = Record::decode(&{
+            rec.source = Source::Other;
+            rec.encode()
+        });
+        assert_eq!(decoded.source, Source::Other);
     }
 
     #[test]
