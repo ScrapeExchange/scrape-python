@@ -495,7 +495,7 @@ pub fn write_generation(
     generation: u64,
     wal_cut: u64,
     items: impl Iterator<Item = (ChannelId, Record, Option<Blobs>)>,
-    pacer: &Pacer,
+    pacer: &Arc<Pacer>,
 ) -> io::Result<Counts> {
     let part: PathBuf = partition_dir(dir, p);
     fs::create_dir_all(&part)?;
@@ -503,14 +503,11 @@ pub fn write_generation(
     let recs_path: PathBuf = generation_path(&part, "recs", generation);
     let blobs_path: PathBuf = generation_path(&part, "blobs", generation);
 
-    // The three files share one rate budget derived from the caller's
-    // pacer; `PacedFile` needs an owned `Arc`, while the interface
-    // hands over a reference.
-    let local: Arc<Pacer> = Pacer::new(pacer.pacing());
-    let mut ids_writer: BufWriter<PacedFile> = paced_tmp(&ids_path, &local)?;
-    let mut recs_writer: BufWriter<PacedFile> = paced_tmp(&recs_path, &local)?;
-    let mut blobs_writer: BufWriter<PacedFile> =
-        paced_tmp(&blobs_path, &local)?;
+    // The three files draw on the caller's pacer, so every merge
+    // shares the server-wide write budget.
+    let mut ids_writer: BufWriter<PacedFile> = paced_tmp(&ids_path, pacer)?;
+    let mut recs_writer: BufWriter<PacedFile> = paced_tmp(&recs_path, pacer)?;
+    let mut blobs_writer: BufWriter<PacedFile> = paced_tmp(&blobs_path, pacer)?;
 
     let mut counts: Counts = Counts::default();
     let mut ids: Vec<u8> = Vec::new();
