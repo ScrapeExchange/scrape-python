@@ -74,7 +74,8 @@ A fixed record plus a small variable part per channel on disk replaces
   again; one channel handed to two workers.
 - Lower channel scrape throughput than today.
 - Video or RSS scrapers classifying channels differently (privacy,
-  tiering) because channel state moved (R5, S7, S9).
+  tiering) because channel state moved (R5, S9), apart from the one
+  deliberate change below (S7, decided by the owner).
 
 ## Constraints
 
@@ -171,12 +172,18 @@ each partition's base header and a rebuild path for layout changes
   subscriber count missing, force requested, low-subs `checked_at`
   (S21), reconciled.
 - **meta counts**: subscriber (u32), video (u32), view (u64), each with
-  an absent encoding. Only these are visible to privacy and RSS readers.
+  an absent encoding.
 - **parked counts** (S7): subscriber, video, view as written into the
-  end-state record by `mark(extra=…)`, kept apart from the meta counts.
-  Today `lookup_channel_privacy` reads only the meta hash, so a
-  terminal channel whose counts are only in its parked record reads as
-  "count absent" (→ TINY). Keeping the two sets apart preserves that.
+  end-state record by `mark(extra=…)`, kept apart from the meta counts
+  so the parked record can be rebuilt as it is today.
+- **Reader view (owner decision, S7):** today `lookup_channel_privacy`
+  reads only the meta hash, so a terminal channel whose counts are
+  only in its parked record reads as "count absent" (→ TINY) and its
+  videos are saved as `.low_subs`. That stops: in the reader view
+  (`MGETMETA`) each count is the meta count when present, else the
+  parked count. Terminal channels with a known count are classified by
+  that count. The Redis reader keeps today's behaviour until the
+  read-side cutover.
 - counters: successful scrapes (u16), attempts (u8 each: unavailable,
   not found, partial, missing subscriber), retries done (u8, R4).
 
@@ -351,8 +358,8 @@ including every branch and return value (R12, S16):
   `RELEASE`, `TOUCH`, `ENQUEUE` (new/scheduled), `POP`, `GETMETA`,
   `SETMETA`, `DELMETA`, `GETSTATE`, counts.
 - `MGETMETA <fields> <id>...` for other scrapers: per ID an exists
-  flag and one nullable value per field, reading the meta view (meta
-  counts, not parked counts) (S7, S8).
+  flag and one nullable value per field, reading the reader view (meta
+  count, else parked count) (S7, S8).
 - `ITERSTATE <state> <cursor> <count> [CHECKED_BEFORE <ts>] [FIELDS …]`
   and `TOPSTATE <state> <n> CHECKED_BEFORE <ts>` (S15, R17): cursor is
   `(partition, last id)`; both scan on a background thread over the
@@ -439,8 +446,9 @@ including every branch and return value (R12, S16):
    - per tier, pop and release 100 channels and validate each;
    - a random sample of 10,000 channels compares every field,
      including `listing_resume`, `channel_title` and parked counts;
-   - video privacy markers for a sample of terminal channels, before
-     and after (S7).
+   - video privacy classification for a sample of terminal channels,
+     before and after: channels with a parked count change from TINY to
+     the class of that count; all others are unchanged (S7).
 5. **Write-side cutover** (S22): set `CHANNEL_QUEUE_BACKEND=server` on
    the channel scraper and channel tools; start the channel scraper.
    The video and RSS scrapers still read Redis channel meta, which is
@@ -540,15 +548,15 @@ owner's decision then.
 - The channel scraper may stop for the migration.
 - Channel data shares the backlog LV; VG free space is reserved for
   MongoDB backups.
+- Terminal channels' videos are no longer saved as `.low_subs` just
+  because their count sits in the parked record: the reader view falls
+  back to the parked count.
+- The video scraper fails closed when the channel server is
+  unreachable: the video is not saved and is retried.
 
 ## Calls made in this design (not yet confirmed by the owner)
 
 - Handle-keyed members and `low_subs_released` stay in Dragonfly.
-- Terminal channels keep today's privacy behaviour: parked counts stay
-  invisible to the privacy lookup (their videos keep being saved as
-  `.low_subs`).
-- The video scraper fails closed when the channel server is
-  unreachable: the video is not saved and is retried.
 - 256 hash partitions; near heap plus hour files; lease touch every 5
   minutes with a 30-minute timeout.
 - Back-pressure: refuse new work at the caps, keep accepting
