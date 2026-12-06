@@ -31,6 +31,7 @@ from ..datatypes import SocialNetworks
 import random
 
 from prometheus_client import Counter
+from scrape_exchange.scraper_metrics import METRIC_CHANNEL_ABOUT_FAILURES
 
 from scrape_exchange.worker_id import get_worker_id
 from scrape_exchange.proxy_loader import proxy_file_label
@@ -1023,7 +1024,10 @@ class YouTubeChannel:
             except Exception as exc:
                 # /about is best-effort: InnerTube populates most
                 # channel metadata, so HTML failures keep going.
-                _LOGGER.warning(
+                METRIC_CHANNEL_ABOUT_FAILURES.labels(
+                    reason='scrape_failed',
+                ).inc()
+                _LOGGER.debug(
                     'About page scrape failed; '
                     'continuing with InnerTube',
                     extra={
@@ -1203,7 +1207,7 @@ class YouTubeChannel:
             page_data
         )
         if not about_data:
-            _LOGGER.warning('Could not find about tab renderer', extra=extra)
+            _LOGGER.debug('Could not find about tab renderer', extra=extra)
             raise RuntimeError(
                 'Could not find about tab renderer for channel '
                 f'{self.channel_handle}'
@@ -1267,7 +1271,10 @@ class YouTubeChannel:
                     if about_view_model:
                         return about_view_model
 
-        _LOGGER.warning(
+        METRIC_CHANNEL_ABOUT_FAILURES.labels(
+            reason='missing_renderer',
+        ).inc()
+        _LOGGER.debug(
             'Could not find about tab renderer',
             extra={'channel_handle': self.channel_handle, 'url': self.url}
         )

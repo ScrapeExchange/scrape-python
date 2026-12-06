@@ -86,7 +86,7 @@ class TestScrapeOneQueued(
         proxy: str = 'http://user:secret@localhost:8080'
         from tools.yt_video_scrape import _scrape_one_queued
 
-        with self.assertLogs(level='WARNING') as logs:
+        with self.assertLogs(level='DEBUG') as logs:
             await _scrape_one_queued(
                 'video-123',
                 queue=queue,
@@ -95,15 +95,21 @@ class TestScrapeOneQueued(
                 creator_map_backend=_creator_map(),
             )
 
-        record: logging.LogRecord = logs.records[0]
+        records: list[logging.LogRecord] = [
+            record for record in logs.records
+            if record.getMessage() == 'YouTube video scrape failed'
+        ]
+        self.assertEqual(len(records), 1)
+        record: logging.LogRecord = records[0]
+        self.assertEqual(record.levelno, logging.DEBUG)
         self.assertEqual(getattr(record, 'video_id'), 'video-123')
         self.assertEqual(getattr(record, 'reason'), 'other')
         self.assertEqual(getattr(record, 'api'), 'innertube')
         self.assertTrue(getattr(record, 'worker_id'))
         self.assertEqual(getattr(record, 'proxy_ip'), 'localhost')
         self.assertEqual(getattr(record, 'proxy_port'), '8080')
-        self.assertNotIn(proxy, logs.output[0])
-        self.assertNotIn('secret', logs.output[0])
+        self.assertNotIn(proxy, record.getMessage())
+        self.assertNotIn('secret', record.getMessage())
         self.assertFalse(hasattr(record, 'proxy'))
         self.assertIsNotNone(record.exc_info)
 

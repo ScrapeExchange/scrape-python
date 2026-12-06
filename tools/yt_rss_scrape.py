@@ -830,7 +830,7 @@ def _handle_http_status_error(
     Classify an HTTP status error, bump the appropriate failure metric,
     and raise the caller-facing exception. Always raises.
     '''
-    logging.warning(
+    logging.debug(
         'HTTP error fetching RSS feed',
         extra=extra | {
             'status_code': exc.response.status_code,
@@ -1047,7 +1047,7 @@ async def fetch_rss(
             _record_rss_failure(
                 'unknown', proxy_ip, proxy_port, pfl,
             )
-            logging.warning(
+            logging.debug(
                 'Getting RSS data failed',
                 exc=exc,
                 extra=extra | {'duration': duration},
