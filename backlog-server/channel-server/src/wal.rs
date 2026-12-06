@@ -274,6 +274,14 @@ fn read_segment(dir: &Path, first: u64) -> Result<SegmentRead, WalError> {
             tail_bad = true;
             break;
         };
+        // A failed group is a torn tail only when nothing valid can
+        // follow it: its body reaches the end of the file, or the rest
+        // of the file is zeros (blocks allocated but never written).
+        // Anything else is corruption in the middle of the segment;
+        // cutting there would drop groups already acknowledged.
+        let rest_is_tail = |end: usize| -> bool {
+            end >= bytes.len() || bytes[pos..].iter().all(|&b| b == 0)
+        };
         let len: usize =
             u32::from_le_bytes(head[0..4].try_into().expect("four bytes"))
                 as usize;
@@ -289,10 +297,20 @@ fn read_segment(dir: &Path, first: u64) -> Result<SegmentRead, WalError> {
             break;
         };
         if len < MIN_BODY || crc32fast::hash(body) != crc {
+            if !rest_is_tail(end) {
+                return Err(WalError::Corrupt(format!(
+                    "segment {first}: bad group at offset {pos}"
+                )));
+            }
             tail_bad = true;
             break;
         }
         let Some(group) = decode_group(body) else {
+            if !rest_is_tail(end) {
+                return Err(WalError::Corrupt(format!(
+                    "segment {first}: undecodable group at offset {pos}"
+                )));
+            }
             tail_bad = true;
             break;
         };
@@ -337,12 +355,28 @@ pub fn replay(
     Ok(last)
 }
 
+/// Bytes over all segment files in *dir* (0 when unreadable).
+fn dir_size(dir: &Path) -> u64 {
+    let mut total: u64 = 0;
+    if let Ok(firsts) = segment_firsts(dir) {
+        for first in firsts {
+            if let Ok(meta) = fs::metadata(segment_path(dir, first)) {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
 pub struct Wal {
     dir: PathBuf,
     segment_bytes: u64,
     file: File,
     next_lsn: u64,
     size: u64,
+    /// Bytes over all segments, kept up to date so callers checking
+    /// the WAL cap on every command never touch the file system.
+    total: u64,
     poisoned: bool,
 }
 
@@ -406,6 +440,7 @@ impl Wal {
             file,
             next_lsn,
             size,
+            total: dir_size(dir),
             poisoned: false,
         }
     }
@@ -446,6 +481,7 @@ impl Wal {
         }
         let lsn: u64 = self.next_lsn;
         self.size += record.len() as u64;
+        self.total += record.len() as u64;
         self.next_lsn += 1;
         Ok(lsn)
     }
@@ -458,6 +494,7 @@ impl Wal {
             FileKind::ChannelWal,
         )?;
         self.size = HEADER_LEN as u64;
+        self.total += HEADER_LEN as u64;
         Ok(())
     }
 
@@ -467,23 +504,19 @@ impl Wal {
         Ok(())
     }
 
-    /// Total size of every segment file.
+    /// Total size of every segment file (tracked, no file system
+    /// access).
     pub fn size_bytes(&self) -> u64 {
-        let mut total: u64 = 0;
-        if let Ok(firsts) = segment_firsts(&self.dir) {
-            for first in firsts {
-                if let Ok(meta) = fs::metadata(segment_path(&self.dir, first)) {
-                    total += meta.len();
-                }
-            }
-        }
-        total
+        self.total
     }
 
     /// Delete whole segments whose entries all lie below *lsn*. The
     /// current segment is never deleted.
-    pub fn truncate_before(&mut self, lsn: u64) {
-        let _ = truncate_dir_before(&self.dir, lsn);
+    pub fn truncate_before(&mut self, lsn: u64) -> Result<(), WalError> {
+        let result: io::Result<()> = truncate_dir_before(&self.dir, lsn);
+        self.total = dir_size(&self.dir);
+        result?;
+        Ok(())
     }
 }
 
@@ -659,7 +692,7 @@ mod tests {
         }
         assert_eq!(segment_firsts(d.path()).unwrap(), vec![1, 2, 3, 4, 5]);
         let before: u64 = w.size_bytes();
-        w.truncate_before(4);
+        w.truncate_before(4).unwrap();
         assert_eq!(segment_firsts(d.path()).unwrap(), vec![4, 5]);
         let after: u64 = w.size_bytes();
         assert!(after < before, "{after} not below {before}");
@@ -692,6 +725,60 @@ mod tests {
         // Opening for append must refuse it too, since it is not the
         // last segment.
         assert!(Wal::open_with(d.path(), threshold).is_err());
+    }
+
+    #[test]
+    fn corrupt_group_mid_last_segment_is_error() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        {
+            let mut w: Wal = Wal::open(d.path()).unwrap();
+            for i in 0..3 {
+                w.append(&[put(i)]).unwrap();
+            }
+        }
+        let path: PathBuf = segment_path(d.path(), 1);
+        let mut bytes: Vec<u8> = std::fs::read(&path).unwrap();
+        // Flip a byte in the first group's body; groups 2 and 3 follow.
+        bytes[HEADER_LEN + GROUP_HEADER_LEN + 12] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let err: WalError =
+            replay(d.path(), 0, |_, _| {}).expect_err("corrupt group replayed");
+        assert!(matches!(err, WalError::Corrupt(_)), "{err:?}");
+        assert!(Wal::open(d.path()).is_err(), "open truncated good groups");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "file was changed");
+    }
+
+    #[test]
+    fn zero_filled_tail_is_dropped() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        {
+            let mut w: Wal = Wal::open(d.path()).unwrap();
+            w.append(&[put(1)]).unwrap();
+            w.append(&[put(2)]).unwrap();
+        }
+        let path: PathBuf = segment_path(d.path(), 1);
+        let mut bytes: Vec<u8> = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(&[0u8; 4096]);
+        std::fs::write(&path, &bytes).unwrap();
+        let last: u64 = replay(d.path(), 0, |_, _| {}).unwrap();
+        assert_eq!(last, 2);
+        let mut w: Wal = Wal::open(d.path()).unwrap();
+        assert_eq!(w.append(&[put(3)]).unwrap(), 3);
+    }
+
+    #[test]
+    fn size_bytes_tracks_appends_and_truncation() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let threshold: u64 = HEADER_LEN as u64 + 1;
+        let mut w: Wal = Wal::open_with(d.path(), threshold).unwrap();
+        for i in 0..4 {
+            w.append(&[put(i)]).unwrap();
+        }
+        assert_eq!(w.size_bytes(), dir_size(d.path()));
+        w.truncate_before(3).unwrap();
+        assert_eq!(w.size_bytes(), dir_size(d.path()));
+        w.append(&[put(9)]).unwrap();
+        assert_eq!(w.size_bytes(), dir_size(d.path()));
     }
 
     #[test]
