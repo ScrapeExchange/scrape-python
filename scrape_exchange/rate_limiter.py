@@ -1547,7 +1547,7 @@ class RateLimiter(ABC, Generic[CallTypeT]):
         await self._backend.penalise(
             call_type, proxy, penalty_seconds,
         )
-        _LOGGER.warning(
+        _LOGGER.debug(
             'Rate limiter penalised',
             extra={
                 'call_type': call_type.value,

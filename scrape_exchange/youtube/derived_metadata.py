@@ -13,7 +13,15 @@ import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from httpx2 import HTTPStatusError
+from httpx2 import (
+    ConnectTimeout,
+    HTTPError,
+    HTTPStatusError,
+    ReadTimeout,
+    TimeoutException,
+)
+
+from scrape_exchange.scraper_metrics import METRIC_CHANNEL_COUNTRY_FAILURES
 
 from scrape_exchange.file_management import (
     AssetFileManagement,
@@ -256,28 +264,54 @@ async def api_channel_country(
         if exc.response.status_code == 404:
             # No record for this channel on scrape.exchange.
             return ApiCountry(country=None, known=True)
-        _log_api_country_failure(channel_id)
+        _log_api_country_failure(channel_id, exc, stage='metadata')
         return unknown
-    except Exception:
-        _log_api_country_failure(channel_id)
+    except Exception as exc:
+        _log_api_country_failure(channel_id, exc, stage='metadata')
         return unknown
     try:
         channel: YouTubeChannel = await fetch_youtube_channel(
             client, entry,
         )
-    except Exception:
+    except Exception as exc:
         # The record exists but its data could not be fetched: that
         # says nothing about the channel's country.
-        _log_api_country_failure(channel_id)
+        _log_api_country_failure(channel_id, exc, stage='data')
         return unknown
     return ApiCountry(country=channel.country or None, known=True)
 
 
-def _log_api_country_failure(channel_id: str) -> None:
-    LOGGER.warning(
+def _log_api_country_failure(
+    channel_id: str, exc: Exception, *, stage: str,
+) -> None:
+    reason: str = 'unexpected'
+    if isinstance(exc, ConnectTimeout):
+        reason = 'connect_timeout'
+    elif isinstance(exc, ReadTimeout):
+        reason = 'read_timeout'
+    elif isinstance(exc, TimeoutException):
+        reason = 'timeout'
+    elif isinstance(exc, HTTPStatusError):
+        status: int = exc.response.status_code
+        reason = (
+            'http_5xx' if 500 <= status < 600
+            else 'http_4xx' if 400 <= status < 500 else 'http_other'
+        )
+    elif isinstance(exc, HTTPError):
+        reason = 'transport_error'
+    METRIC_CHANNEL_COUNTRY_FAILURES.labels(stage=stage, reason=reason).inc()
+    # Transport and HTTP failures are expected during outages. Keep
+    # diagnostics without emitting a traceback for optional enrichment.
+    extra: dict[str, Any] = {
+        'channel_id': channel_id,
+        'exc_type': type(exc).__name__,
+    }
+    if isinstance(exc, HTTPStatusError):
+        extra['status_code'] = exc.response.status_code
+    LOGGER.debug(
         'Failed API channel country lookup',
-        exc_info=True,
-        extra={'channel_id': channel_id},
+        exc_info=not isinstance(exc, HTTPError),
+        extra=extra,
     )
 
 

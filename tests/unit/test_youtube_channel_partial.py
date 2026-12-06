@@ -7,6 +7,7 @@ which record keys it fetched.
 import json
 import tempfile
 import unittest
+from prometheus_client import REGISTRY
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -136,7 +137,22 @@ class TestPartialScrape(PartialScrapeTestCase):
 
     async def test_about_failure_makes_scrape_partial(self) -> None:
         channel: YouTubeChannel = _channel()
-        await self._scrape(channel, _tabs_mock(), _about_fails)
+        metric: str = 'youtube_channel_about_failures_total'
+        labels: dict[str, str] = {'reason': 'scrape_failed'}
+        before: float = REGISTRY.get_sample_value(metric, labels) or 0.0
+        with self.assertLogs(
+            'scrape_exchange.youtube.youtube_channel', level='DEBUG',
+        ) as logs:
+            await self._scrape(channel, _tabs_mock(), _about_fails)
+        self.assertEqual(
+            REGISTRY.get_sample_value(metric, labels), before + 1,
+        )
+        records: list = [
+            record for record in logs.records
+            if record.getMessage().startswith('About page scrape failed;')
+        ]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].levelname, 'DEBUG')
         self.assertIsNotNone(channel.partial_error)
         self.assertFalse(channel.content_partial)
         self.assertEqual(

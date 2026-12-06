@@ -29,6 +29,21 @@ from prometheus_client import Counter, Gauge, Histogram
 from scrape_exchange.wait_tracking import ScrapeTimer
 from scrape_exchange.worker_id import get_worker_id
 
+METRIC_CHANNEL_ABOUT_FAILURES: Counter = Counter(
+    'youtube_channel_about_failures_total',
+    'Channel about-page failure events: missing_renderer when parsing '
+    'finds no renderer, scrape_failed when the about-page attempt fails. '
+    'A missing renderer can produce both events during one scrape.',
+    ['reason'],
+)
+
+METRIC_CHANNEL_COUNTRY_FAILURES: Counter = Counter(
+    'youtube_channel_country_failures_total',
+    'Failed API channel country lookups after client retries. '
+    'Metadata 404 responses and channels without country are not failures.',
+    ['stage', 'reason'],
+)
+
 # ---------------------------------------------------------------------------
 # scrapes_completed_total
 #   Incremented once per successfully scraped entity (video, channel,

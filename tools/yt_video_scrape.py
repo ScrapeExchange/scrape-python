@@ -1030,7 +1030,7 @@ async def _scrape_one_queued(
         except Exception as exc:
             reason: str = _classify_scrape_error(exc)
             last_reason = reason
-            logging.warning(
+            logging.debug(
                 'YouTube video scrape failed',
                 exc_info=exc,
                 extra={

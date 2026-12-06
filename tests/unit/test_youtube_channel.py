@@ -11,6 +11,7 @@ import logging
 import inspect
 import unittest
 import unittest.mock
+from prometheus_client import REGISTRY
 
 
 # A handful of tests exercise parse/extract branches that log a
@@ -870,7 +871,15 @@ class TestFindAboutRenderer(unittest.TestCase):
     def test_returns_none_when_no_endpoints(self) -> None:
         ch = YouTubeChannel(channel_handle='Test')
         ch.url = 'https://www.youtube.com/@Test'
-        self.assertIsNone(ch._find_about_renderer({}))
+        metric: str = 'youtube_channel_about_failures_total'
+        labels: dict[str, str] = {'reason': 'missing_renderer'}
+        before: float = REGISTRY.get_sample_value(metric, labels) or 0.0
+        with self.assertLogs(_YC_LOGGER, level='DEBUG') as logs:
+            self.assertIsNone(ch._find_about_renderer({}))
+        self.assertEqual(logs.records[0].levelno, logging.DEBUG)
+        self.assertEqual(
+            REGISTRY.get_sample_value(metric, labels), before + 1,
+        )
 
 
 # ---------------------------------------------------------------------------

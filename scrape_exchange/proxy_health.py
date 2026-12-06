@@ -617,7 +617,7 @@ class ProxyHealth:
             proxy_file=proxy_file_label(proxy),
             worker_id=get_worker_id(), reason='bot_detection',
         ).inc()
-        _LOGGER.warning(
+        _LOGGER.debug(
             'Proxy put in cooldown on this host after bot detection',
             extra={
                 'proxy': proxy,

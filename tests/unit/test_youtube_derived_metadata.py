@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import httpx2
+from prometheus_client import REGISTRY
 
 from scrape_exchange.brotli import brotli_write_async
 from scrape_exchange.youtube.derived_metadata import (
@@ -256,6 +257,105 @@ class TestDerivedMetadata(unittest.IsolatedAsyncioTestCase):
 class TestChannelNoCountryCache(unittest.IsolatedAsyncioTestCase):
     '''Negative cache: channels the API says have no country skip the
     API for NO_COUNTRY_TTL_SECONDS; errors are never cached.'''
+
+    async def test_country_failure_counter(self) -> None:
+        cases: list[tuple[Exception, str]] = [
+            (httpx2.ConnectTimeout(''), 'connect_timeout'),
+            (httpx2.ReadTimeout(''), 'read_timeout'),
+            (httpx2.WriteTimeout(''), 'timeout'),
+            (httpx2.ConnectError(''), 'transport_error'),
+            (_http_error(502), 'http_5xx'),
+            (_http_error(403), 'http_4xx'),
+            (ValueError('bad record'), 'unexpected'),
+        ]
+        stage: str
+        error: Exception
+        reason: str
+        for stage in ('metadata', 'data'):
+            for error, reason in cases:
+                with self.subTest(stage=stage, reason=reason):
+                    labels: dict[str, str] = {
+                        'stage': stage, 'reason': reason,
+                    }
+                    metric: str = 'youtube_channel_country_failures_total'
+                    before: float = (
+                        REGISTRY.get_sample_value(metric, labels) or 0.0
+                    )
+                    target: str = (
+                        'get_data_by_param' if stage == 'metadata'
+                        else 'fetch_youtube_channel'
+                    )
+                    redis: FakeRedis = FakeRedis()
+                    with patch(
+                        f'{DERIVED}.get_data_by_param', AsyncMock(),
+                    ), patch(
+                        f'{DERIVED}.{target}', AsyncMock(side_effect=error),
+                    ):
+                        await _enrich_via_api(redis, _video())
+                    self.assertEqual(
+                        REGISTRY.get_sample_value(metric, labels),
+                        before + 1,
+                    )
+                    self.assertNotIn(CHANNEL_NO_COUNTRY_HASH, redis.hashes)
+
+    async def test_metadata_404_does_not_count_as_failure(self) -> None:
+        labels: dict[str, str] = {
+            'stage': 'metadata', 'reason': 'http_4xx',
+        }
+        metric: str = 'youtube_channel_country_failures_total'
+        before: float | None = REGISTRY.get_sample_value(metric, labels)
+        with patch(
+            f'{DERIVED}.get_data_by_param',
+            AsyncMock(side_effect=_http_error(404)),
+        ):
+            await _enrich_via_api(FakeRedis(), _video())
+        self.assertEqual(REGISTRY.get_sample_value(metric, labels), before)
+
+    async def test_api_failures_log_without_tracebacks(self) -> None:
+        errors: list[Exception] = [
+            httpx2.ConnectTimeout(''),
+            httpx2.ReadTimeout('timed out'),
+            _http_error(502),
+            _http_error(504),
+        ]
+        stage: str
+        error: Exception
+        for stage in ('get_data_by_param', 'fetch_youtube_channel'):
+            for error in errors:
+                with self.subTest(stage=stage, error=type(error).__name__):
+                    redis: FakeRedis = FakeRedis()
+                    video: YouTubeVideo = _video()
+                    with patch(
+                        f'{DERIVED}.get_data_by_param', AsyncMock(),
+                    ), patch(
+                        f'{DERIVED}.{stage}',
+                        AsyncMock(side_effect=error),
+                    ), self.assertLogs(DERIVED, level='DEBUG') as logs:
+                        await _enrich_via_api(redis, video)
+
+                    self.assertIsNone(video.channel_country)
+                    self.assertNotIn(CHANNEL_NO_COUNTRY_HASH, redis.hashes)
+                    self.assertEqual(len(logs.records), 1)
+                    self.assertFalse(logs.records[0].exc_info)
+                    self.assertEqual(logs.records[0].channel_id, 'UC123')
+                    self.assertEqual(
+                        logs.records[0].exc_type, type(error).__name__,
+                    )
+                    if isinstance(error, httpx2.HTTPStatusError):
+                        self.assertEqual(
+                            logs.records[0].status_code,
+                            error.response.status_code,
+                        )
+
+    async def test_unexpected_api_failure_keeps_traceback(self) -> None:
+        redis: FakeRedis = FakeRedis()
+        with patch(
+            f'{DERIVED}.get_data_by_param',
+            AsyncMock(side_effect=ValueError('bad record')),
+        ), self.assertLogs(DERIVED, level='DEBUG') as logs:
+            await _enrich_via_api(redis, _video())
+
+        self.assertIsNotNone(logs.records[0].exc_info)
 
     async def test_api_404_marks_channel_and_skips_next_lookup(
         self,
