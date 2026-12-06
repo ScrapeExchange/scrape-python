@@ -389,7 +389,7 @@ stated; package `channel_server`, binary `channel-server`.
 
 **Interfaces:**
 - Consumes: Tasks 5–8.
-- Produces: `pub struct Manifest { pub partitions: Vec<PartitionRef>, pub tiers: Vec<TierCursor>, pub leases: Vec<(ChannelId, u8, u32, u64)>, pub next_lease_token: u64, pub wal_start: u64, pub imported_at: Option<u32> }` (P7, P17; each lease is `(id, tier, deadline, token)`, and `next_lease_token` persists Task 11's never-reused token counter: on open it is `max(manifest value, highest token replayed from the WAL + 1)`),
+- Produces: `pub struct Manifest { pub partitions: Vec<PartitionRef>, pub tiers: Vec<TierCursor>, pub leases: Vec<(ChannelId, u8, u32, u64)>, pub next_lease_token: u64, pub wal_start: u64, pub sched_lsn: u64, pub imported_at: Option<u32> }` (P7, P17; each lease is `(id, tier, deadline, token)`, and `next_lease_token` persists Task 11's never-reused token counter: on open it is `max(manifest value, highest token replayed from the WAL + 1)`),
   `PartitionRef { generation: u64, wal_cut: u64 }`, `TierCursor { hour: u32, near_file: String }`;
   `manifest::write(dir: &Path, m: &Manifest) -> io::Result<()>` (temp, fsync, rename, fsync dir), `manifest::read(dir: &Path) -> io::Result<Option<Manifest>>`;
   `pub struct Channel { pub rec: Record, pub blobs: Blobs }`;
@@ -397,7 +397,7 @@ stated; package `channel_server`, binary `channel-server`.
   (reads the manifest, opens partitions, deletes unpublished generation
   files, replays the WAL from `Manifest.wal_start`: `Put` and `Blob`
   entries are skipped when `lsn <= wal_cut` of their partition; `Sched`,
-  `LeaseGrant` and `LeaseEnd` entries are always replayed (idempotent:
+  `LeaseGrant` and `LeaseEnd` entries are replayed when `lsn > Manifest.sched_lsn` (the last LSN the persisted schedule and lease list cover; set by `checkpoint`; added after the Task 10 review so a restart does not re-add entries the schedule files hold) (idempotent:
   schedule entries are checked for validity at pop, leases keep the
   latest deadline); rebuilds counts = sum of headers + replay) (Q21).
   `wal_start` is computed by `Store::checkpoint` as
@@ -441,7 +441,7 @@ stated; package `channel_server`, binary `channel-server`.
   `Schedule::pop(&mut self, tier_order: &[u8], n: usize, now: u32, live: &mut dyn FnMut(ChannelId, u8, u32, u32) -> bool, leased: &dyn Fn(ChannelId) -> bool) -> Vec<(ChannelId, u8)>`
   (earliest due first per tier; skips dead entries, leased IDs and
   duplicates within the batch; when the cursor hour ends, loads the next
-  hour file; stops loading past `NEAR_HEAP_CAP = 10_000_000`). Popped
+  hour file; stops loading while the heap holds `NEAR_HEAP_CAP = 10_000_000` or more, but a single hour file may take it past the cap so an oversized hour cannot stall the tier). Popped
   entries leave the heap but stay in the near segment until a
   checkpoint finds them dead;
   `Schedule::requeue(&mut self, tier: u8, id: ChannelId, due: u32, seq: u32)` (back on the heap; no file write);
