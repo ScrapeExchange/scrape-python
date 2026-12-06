@@ -50,6 +50,10 @@ pub enum Request {
     State(Vec<u64>),
     Info,
     Snapshot,
+    /// Test hook (`test-hooks`): ask the owner to start a compaction
+    /// now, without waiting for the periodic tick.
+    #[cfg(feature = "test-hooks")]
+    ForceCompact,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

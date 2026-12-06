@@ -20,6 +20,12 @@ tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 
+[features]
+# Test-only hooks used by `tests/golden_compat.rs`: `Running::force_compact`
+# and the `Request::ForceCompact` owner command. Nothing here changes
+# behaviour unless the feature is enabled and the hook is called.
+test-hooks = []
+
 [[bin]]
 name = "backlog-server"
 path = "src/main.rs"

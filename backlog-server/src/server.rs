@@ -90,6 +90,11 @@ pub struct Running {
     loaded: watch::Receiver<Result<usize, String>>,
     queue_count: usize,
     join: JoinHandle<Result<()>>,
+    /// One handle per declared queue, kept so a test can reach a
+    /// specific queue's owner (feature `test-hooks`). The same `Arc`s
+    /// are in `Ctx`.
+    #[cfg(feature = "test-hooks")]
+    handles: HashMap<String, Arc<QueueHandle>>,
 }
 
 impl Running {
@@ -118,6 +123,31 @@ impl Running {
         match self.loaded.wait_for(|l| l.is_err()).await {
             Ok(v) => v.as_ref().err().cloned().unwrap_or_default(),
             Err(_) => std::future::pending().await,
+        }
+    }
+
+    /// Test hook (feature `test-hooks`): ask *queue*'s owner to start
+    /// a compaction now instead of waiting for the periodic tick.
+    ///
+    /// Returns once the owner has accepted the request; the
+    /// compaction itself runs on the blocking pool and is installed
+    /// by the owner when it finishes. Poll `BACKLOG.INFO` (or wait for
+    /// the metric) for the new generation.
+    #[cfg(feature = "test-hooks")]
+    pub async fn force_compact(&self, queue: &str) -> Result<()> {
+        let h: &Arc<QueueHandle> = self
+            .handles
+            .get(queue)
+            .with_context(|| format!("unknown queue {queue}"))?;
+        match h.call(Request::ForceCompact).await {
+            Reply::Ok => Ok(()),
+            Reply::Err(e) => anyhow::bail!("force compact {queue}: {e}"),
+            Reply::Loading(q) => {
+                anyhow::bail!("queue {q} is still loading")
+            }
+            other => {
+                anyhow::bail!("unexpected reply to force compact: {other:?}")
+            }
         }
     }
 }
@@ -200,6 +230,8 @@ pub async fn start_loading(
     check_data_dir(&cfg.data_dir)?;
     let (stop, stop_rx) = watch::channel(false);
     let mut queues: HashMap<String, QueueEntry> = HashMap::new();
+    #[cfg(feature = "test-hooks")]
+    let mut handles: HashMap<String, Arc<QueueHandle>> = HashMap::new();
     let mut all_metrics: Vec<Arc<QueueMetrics>> = Vec::new();
     let mut pending: Vec<(String, Arc<QueueHandle>, Arc<QueueMetrics>)> =
         Vec::new();
@@ -207,6 +239,8 @@ pub async fn start_loading(
         let m: Arc<QueueMetrics> = Arc::new(QueueMetrics::new(&name));
         m.set_loading(true);
         let h: Arc<QueueHandle> = Arc::new(QueueHandle::loading(&name));
+        #[cfg(feature = "test-hooks")]
+        handles.insert(name.clone(), h.clone());
         let mut entry: QueueEntry = QueueEntry::new(codec, h.clone());
         entry.invalid_ids = m.invalid_ids.clone();
         queues.insert(name.clone(), entry);
@@ -338,6 +372,8 @@ pub async fn start_loading(
         loaded: loaded_rx,
         queue_count,
         join,
+        #[cfg(feature = "test-hooks")]
+        handles,
     })
 }
 
@@ -370,6 +406,8 @@ fn op_name(r: &Request) -> &'static str {
         Request::State(_) => "STATE",
         Request::Info => "INFO",
         Request::Snapshot => "SNAPSHOT",
+        #[cfg(feature = "test-hooks")]
+        Request::ForceCompact => "FORCECOMPACT",
     }
 }
 
@@ -435,6 +473,12 @@ fn handle(
         Request::Snapshot => {
             Reply::Path(q.snapshot(snapshot_root)?.display().to_string())
         }
+        // The owner intercepts this before calling `handle`, because
+        // starting a compaction needs the owner's compaction slot.
+        #[cfg(feature = "test-hooks")]
+        Request::ForceCompact => {
+            Reply::Err("ForceCompact must be handled by the owner".into())
+        }
     })
 }
 
@@ -467,6 +511,29 @@ async fn owner(
         tokio::select! {
             msg = rx.recv() => {
                 let Some((req, reply_tx)) = msg else { break };
+                #[cfg(feature = "test-hooks")]
+                if matches!(req, Request::ForceCompact) {
+                    // Start the compaction here rather than in
+                    // `handle`: the job needs the owner's slot and the
+                    // same `finish` path as a scheduled compaction.
+                    let started: Instant = Instant::now();
+                    let reply: Reply = if compaction.is_some() {
+                        Reply::Err("compaction already running".into())
+                    } else if let Some(job) = q.start_compaction() {
+                        info!(queue = %name, generation = job.generation,
+                              "forced compaction started");
+                        compaction = Some(tokio::task::spawn_blocking(
+                            move || (compaction::run(job), started),
+                        ));
+                        Reply::Ok
+                    } else {
+                        Reply::Err("nothing to compact".into())
+                    };
+                    let ok: bool = !matches!(reply, Reply::Err(_));
+                    m.op("FORCECOMPACT", ok, started.elapsed().as_secs_f64());
+                    let _ = reply_tx.send(reply);
+                    continue;
+                }
                 let op: &'static str = op_name(&req);
                 let started: Instant = Instant::now();
                 let reply: Reply =

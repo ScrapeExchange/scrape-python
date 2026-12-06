@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "generation": 1,
+  "replay_from_lsn": 14,
+  "lanes_as_of_lsn": 14,
+  "main": {
+    "tail": 6,
+    "resume": 0
+  },
+  "priority": {
+    "tail": 2,
+    "resume": 0
+  }
+}
