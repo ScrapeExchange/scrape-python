@@ -28,6 +28,11 @@ enum Cmd {
     MarkUploaded(MarkUploadedArgs),
     /// Time how long a stopped queue directory takes to open.
     BenchOpen(BenchOpenArgs),
+    /// Panic on purpose. Used by `tests/panic_abort.rs` to check that
+    /// `panic = "abort"` in the release profile takes the process down.
+    #[cfg(feature = "test-panic")]
+    #[command(hide = true)]
+    DebugPanic,
 }
 
 #[derive(clap::Args)]
@@ -146,6 +151,10 @@ async fn main() -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(&r)?);
                 Ok(())
             }))
+        }
+        #[cfg(feature = "test-panic")]
+        Cmd::DebugPanic => {
+            panic!("debug-panic: deliberate panic");
         }
     }
 }

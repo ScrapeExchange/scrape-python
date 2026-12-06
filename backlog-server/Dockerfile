@@ -4,10 +4,11 @@
 FROM rust:1.97-slim-trixie AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY src ./src
+COPY backlog-server/Cargo.toml ./backlog-server/Cargo.toml
+COPY backlog-server/src ./backlog-server/src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked \
+    cargo build --release --locked -p backlog_server \
     && cp target/release/backlog-server /usr/local/bin/backlog-server
 
 # ── Runtime ──────────────────────────────────────────────────────

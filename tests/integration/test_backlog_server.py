@@ -1,7 +1,7 @@
 '''Integration tests: the Python client against a real backlog-server.
 
 Needs the release binary. Build it with
-``cd backlog-server && cargo build --release``, or point
+``cd backlog-server && cargo build --release -p backlog_server``, or point
 ``BACKLOG_SERVER_BIN`` at another build. The tests skip when it is
 missing.
 '''

@@ -134,7 +134,7 @@ byte for byte and the `CHECKPOINT`, both after the same
 
 ```
 cd backlog-server
-cargo test --test golden_compat --features test-hooks \
+cargo test -p backlog_server --test golden_compat --features test-hooks \
     -- --ignored regenerate_golden
 ```
 
