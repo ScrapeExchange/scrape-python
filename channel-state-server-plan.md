@@ -340,7 +340,8 @@ stated; package `channel_server`, binary `channel-server`.
 
 **Interfaces:**
 - Consumes: `backlog_core::walseg`, `fileformat::{Header, FileKind::ChannelWal}`.
-- Produces: `pub enum Entry { Put { id: ChannelId, rec: Record }, Blob { id: ChannelId, field: BlobField, value: Option<String> }, Sched { tier: u8, id: ChannelId, due: u32, seq: u32 }, LeaseGrant { id: ChannelId, tier: u8, deadline: u32 }, LeaseEnd { id: ChannelId } }`;
+- Produces: `pub enum Entry { Put { id: ChannelId, rec: Record }, Blob { id: ChannelId, field: BlobField, value: Option<String> }, Sched { tier: u8, id: ChannelId, due: u32, seq: u32 }, LeaseGrant { id: ChannelId, tier: u8, deadline: u32, token: u64 }, LeaseEnd { id: ChannelId } }`
+  (`token` is the `LeaseToken` of Task 11; a touch is a new `LeaseGrant` with the same token and the new deadline);
   `pub struct Wal`; `Wal::open(dir: &Path) -> Result<Wal, WalError>`;
   `Wal::append(&mut self, entries: &[Entry]) -> Result<u64, WalError>`
   (one command's entries form one group; returns the group's LSN);
