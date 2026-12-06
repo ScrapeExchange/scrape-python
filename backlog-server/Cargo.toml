@@ -1,5 +1,5 @@
 [workspace]
-members = ["backlog-core", "backlog-server"]
+members = ["backlog-core", "backlog-server", "channel-server"]
 # The members use edition 2024, whose feature resolver is v3.
 resolver = "3"
 

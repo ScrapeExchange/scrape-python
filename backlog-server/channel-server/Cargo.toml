@@ -1,0 +1,16 @@
+[package]
+name = "channel_server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+backlog_core = { path = "../backlog-core" }
+clap = { version = "4.6.7", features = ["derive", "env"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+fastrand = "2.5.0"
+
+[[bin]]
+name = "channel-server"
+path = "src/main.rs"
