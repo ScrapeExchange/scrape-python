@@ -1,0 +1,569 @@
+//! Per-channel blob fields, the variable part of a channel's state.
+//!
+//! Only channels with [`Flags::HAS_BLOBS`][crate::record::Flags] have a
+//! blob entry. Every field has a byte cap from the design's blob table:
+//!
+//! - [`BlobField::ListingResume`]: 4096 B, over the cap is rejected
+//!   with [`BlobError::TooLarge`] (the client drops the resume point
+//!   and logs; the enumeration restarts, as it would without it);
+//! - [`BlobField::ChannelTitle`], [`BlobField::Name`]: 256 B,
+//!   truncated;
+//! - [`BlobField::Handle`], [`BlobField::ChannelHandle`]: 128 B,
+//!   truncated;
+//! - [`BlobField::RedirectedTo`], [`BlobField::MovedTo`]: must parse as
+//!   a [`ChannelId`], else [`BlobError::NotChannelId`];
+//! - [`BlobField::Note`], [`BlobField::LastError`],
+//!   [`BlobField::LastPartialError`]: 512 B, truncated;
+//! - [`BlobField::SourceLabel`]: 256 B, truncated.
+//!
+//! Truncation is in bytes and always lands on a UTF-8 character
+//! boundary, so a multi-byte character is never split.
+//!
+//! [`SourceLabel`][BlobField::SourceLabel] holds the original source
+//! label when the record's source is `Source::Other` (open-ended labels
+//! such as `3rdparty:kaggle:<slug>` or a custom `DISCOVER_SOURCE`); the
+//! read view returns this label for `source` instead of `other`, and it
+//! is cleared when the source is set to a fixed label.
+//!
+//! ## Encoding
+//!
+//! The encoding is compact and versioned: a leading format byte, then
+//! for every present field its id (`u8`), its length (`u16` little
+//! endian) and its UTF-8 bytes. Fields are written in [`BlobField`]
+//! order, so the encoding is deterministic.
+
+use std::collections::BTreeMap;
+
+use crate::id::ChannelId;
+
+/// Format version of the blob encoding, the first byte of [`Blobs::encode`].
+pub const FORMAT_VERSION: u8 = 1;
+
+/// Cap of [`BlobField::ListingResume`] in bytes; larger values are rejected.
+const LISTING_RESUME_CAP: usize = 4096;
+/// Cap of [`BlobField::ChannelTitle`] and [`BlobField::Name`] in bytes.
+const TITLE_CAP: usize = 256;
+/// Cap of [`BlobField::Handle`] and [`BlobField::ChannelHandle`] in bytes.
+const HANDLE_CAP: usize = 128;
+/// Cap of the free-text fields in bytes.
+const TEXT_CAP: usize = 512;
+/// Cap of [`BlobField::SourceLabel`] in bytes.
+const SOURCE_LABEL_CAP: usize = 256;
+
+/// One field of a channel's blob entry. The variant order is the
+/// encoding order; do not reorder it without bumping [`FORMAT_VERSION`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BlobField {
+    ListingResume = 0,
+    ChannelTitle = 1,
+    Name = 2,
+    Handle = 3,
+    ChannelHandle = 4,
+    RedirectedTo = 5,
+    MovedTo = 6,
+    Note = 7,
+    LastError = 8,
+    LastPartialError = 9,
+    SourceLabel = 10,
+}
+
+impl BlobField {
+    /// Every field, in encoding order.
+    pub const ALL: [BlobField; 11] = [
+        BlobField::ListingResume,
+        BlobField::ChannelTitle,
+        BlobField::Name,
+        BlobField::Handle,
+        BlobField::ChannelHandle,
+        BlobField::RedirectedTo,
+        BlobField::MovedTo,
+        BlobField::Note,
+        BlobField::LastError,
+        BlobField::LastPartialError,
+        BlobField::SourceLabel,
+    ];
+
+    /// The field for its Python wire name. [`BlobField::SourceLabel`]
+    /// is the wire name `source`.
+    pub fn from_name(name: &str) -> Option<BlobField> {
+        Some(match name {
+            "listing_resume" => BlobField::ListingResume,
+            "channel_title" => BlobField::ChannelTitle,
+            "name" => BlobField::Name,
+            "handle" => BlobField::Handle,
+            "channel_handle" => BlobField::ChannelHandle,
+            "redirected_to" => BlobField::RedirectedTo,
+            "moved_to" => BlobField::MovedTo,
+            "note" => BlobField::Note,
+            "last_error" => BlobField::LastError,
+            "last_partial_error" => BlobField::LastPartialError,
+            "source" => BlobField::SourceLabel,
+            _ => return None,
+        })
+    }
+
+    /// The Python wire name.
+    pub fn name(self) -> &'static str {
+        match self {
+            BlobField::ListingResume => "listing_resume",
+            BlobField::ChannelTitle => "channel_title",
+            BlobField::Name => "name",
+            BlobField::Handle => "handle",
+            BlobField::ChannelHandle => "channel_handle",
+            BlobField::RedirectedTo => "redirected_to",
+            BlobField::MovedTo => "moved_to",
+            BlobField::Note => "note",
+            BlobField::LastError => "last_error",
+            BlobField::LastPartialError => "last_partial_error",
+            BlobField::SourceLabel => "source",
+        }
+    }
+
+    /// The field's byte cap.
+    fn cap(self) -> usize {
+        match self {
+            BlobField::ListingResume => LISTING_RESUME_CAP,
+            BlobField::ChannelTitle | BlobField::Name => TITLE_CAP,
+            BlobField::Handle | BlobField::ChannelHandle => HANDLE_CAP,
+            BlobField::RedirectedTo | BlobField::MovedTo => 24,
+            BlobField::Note
+            | BlobField::LastError
+            | BlobField::LastPartialError => TEXT_CAP,
+            BlobField::SourceLabel => SOURCE_LABEL_CAP,
+        }
+    }
+
+    /// Whether the field holds a channel ID instead of free text.
+    fn is_channel_id(self) -> bool {
+        matches!(self, BlobField::RedirectedTo | BlobField::MovedTo)
+    }
+
+    /// The field for its encoded id.
+    fn from_id(id: u8) -> Option<BlobField> {
+        BlobField::ALL
+            .iter()
+            .copied()
+            .find(|field| *field as u8 == id)
+    }
+}
+
+/// Why a blob value was rejected or an encoded blob could not be read.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum BlobError {
+    /// The value is over the field's cap and the field rejects
+    /// oversized values instead of truncating them.
+    #[error("blob too large: {field:?} is {len} bytes")]
+    TooLarge { field: BlobField, len: usize },
+    /// The value must be a channel ID but is not one.
+    #[error("not a channel ID: {0:?}")]
+    NotChannelId(String),
+    /// The encoded blob is malformed: unknown field, truncation or
+    /// invalid UTF-8.
+    #[error("corrupt blob: {0}")]
+    Corrupt(String),
+}
+
+/// The variable fields of one channel, ordered by [`BlobField`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Blobs(BTreeMap<BlobField, String>);
+
+impl Blobs {
+    /// An empty blob entry.
+    pub fn new() -> Blobs {
+        Blobs(BTreeMap::new())
+    }
+
+    /// Set one field, applying its cap. An empty value removes the
+    /// field. Fields that truncate do so on a UTF-8 character
+    /// boundary; [`BlobField::ListingResume`] rejects oversized values
+    /// and the channel-ID fields reject values that do not parse.
+    pub fn set(
+        &mut self,
+        field: BlobField,
+        value: &str,
+    ) -> Result<(), BlobError> {
+        if value.is_empty() {
+            self.0.remove(&field);
+            return Ok(());
+        }
+        if field.is_channel_id() {
+            let id: ChannelId = ChannelId::parse(value)
+                .map_err(|_| BlobError::NotChannelId(value.to_string()))?;
+            self.0.insert(field, id.to_string());
+            return Ok(());
+        }
+        let cap: usize = field.cap();
+        if value.len() <= cap {
+            self.0.insert(field, value.to_string());
+            return Ok(());
+        }
+        if field == BlobField::ListingResume {
+            return Err(BlobError::TooLarge {
+                field,
+                len: value.len(),
+            });
+        }
+        self.0.insert(field, truncate_utf8(value, cap).to_string());
+        Ok(())
+    }
+
+    /// One field's value, or `None` when it is absent.
+    pub fn get(&self, field: BlobField) -> Option<&str> {
+        self.0.get(&field).map(String::as_str)
+    }
+
+    /// Remove one field, if present.
+    pub fn remove(&mut self, field: BlobField) {
+        self.0.remove(&field);
+    }
+
+    /// Whether the entry holds no fields.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Encode into the versioned byte format described in the module
+    /// docs. Fields are written in [`BlobField`] order.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(FORMAT_VERSION);
+        for (&field, value) in &self.0 {
+            out.push(field as u8);
+            let len: u16 = u16::try_from(value.len())
+                .expect("blob values are capped far below u16::MAX");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        }
+        out
+    }
+
+    /// Decode the versioned byte format. Rejects an unknown format
+    /// byte, unknown field ids, truncated input and invalid UTF-8;
+    /// never panics.
+    pub fn decode(bytes: &[u8]) -> Result<Blobs, BlobError> {
+        let mut rest: &[u8] = bytes;
+        let Some(&version) = rest.first() else {
+            return Err(BlobError::Corrupt("empty input".to_string()));
+        };
+        if version != FORMAT_VERSION {
+            return Err(BlobError::Corrupt(format!(
+                "unknown format version {version}"
+            )));
+        }
+        rest = &rest[1..];
+        let mut blobs: Blobs = Blobs::new();
+        while !rest.is_empty() {
+            if rest.len() < 3 {
+                return Err(BlobError::Corrupt(
+                    "truncated field header".to_string(),
+                ));
+            }
+            let id: u8 = rest[0];
+            let len: usize =
+                usize::from(u16::from_le_bytes([rest[1], rest[2]]));
+            rest = &rest[3..];
+            if rest.len() < len {
+                return Err(BlobError::Corrupt(format!(
+                    "field {id} needs {len} bytes, {} left",
+                    rest.len()
+                )));
+            }
+            let Some(field) = BlobField::from_id(id) else {
+                return Err(BlobError::Corrupt(format!(
+                    "unknown field id {id}"
+                )));
+            };
+            if blobs.0.contains_key(&field) {
+                return Err(BlobError::Corrupt(format!(
+                    "duplicate field id {id}"
+                )));
+            }
+            let value: &str =
+                std::str::from_utf8(&rest[..len]).map_err(|err| {
+                    BlobError::Corrupt(format!("invalid UTF-8: {err}"))
+                })?;
+            blobs.0.insert(field, value.to_string());
+            rest = &rest[len..];
+        }
+        Ok(blobs)
+    }
+}
+
+/// The longest prefix of `value` that is at most `cap` bytes and ends
+/// on a UTF-8 character boundary.
+fn truncate_utf8(value: &str, cap: usize) -> &str {
+    if value.len() <= cap {
+        return value;
+    }
+    let mut end: usize = cap;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record;
+
+    const CHANNEL_A: &str = "UCIDDTKpFprPwQ36bbhYbSvw";
+    const CHANNEL_B: &str = "UC6SOIzIoYSUqawUdE2MPMzA";
+
+    #[test]
+    fn listing_resume_over_cap_rejected() {
+        let mut blobs: Blobs = Blobs::new();
+        let value: String = "x".repeat(4097);
+        let err: BlobError = blobs
+            .set(BlobField::ListingResume, &value)
+            .expect_err("4097 B accepted");
+        assert_eq!(
+            err,
+            BlobError::TooLarge {
+                field: BlobField::ListingResume,
+                len: 4097,
+            }
+        );
+        assert_eq!(blobs.get(BlobField::ListingResume), None);
+        assert!(blobs.is_empty());
+    }
+
+    #[test]
+    fn listing_resume_at_cap_accepted() {
+        let mut blobs: Blobs = Blobs::new();
+        let value: String = "x".repeat(4096);
+        blobs.set(BlobField::ListingResume, &value).unwrap();
+        assert_eq!(blobs.get(BlobField::ListingResume), Some(&*value));
+    }
+
+    #[test]
+    fn title_truncated_on_char_boundary() {
+        let mut blobs: Blobs = Blobs::new();
+        let value: String = "নমস্কার🙂".repeat(300 / "নমস্কার🙂".len() + 1);
+        assert!(value.len() > 256);
+        blobs.set(BlobField::ChannelTitle, &value).unwrap();
+        let stored: &str = blobs.get(BlobField::ChannelTitle).unwrap();
+        assert!(stored.len() <= 256, "{} bytes", stored.len());
+        // Valid UTF-8 by construction of `&str`; it must also be a
+        // prefix of the input, cut only at a character boundary.
+        assert!(value.starts_with(stored));
+        assert!(!stored.is_empty());
+    }
+
+    #[test]
+    fn handle_truncated_at_128() {
+        let mut blobs: Blobs = Blobs::new();
+        let value: String = "a".repeat(200);
+        blobs.set(BlobField::Handle, &value).unwrap();
+        assert_eq!(
+            blobs.get(BlobField::Handle).unwrap().len(),
+            128,
+            "handle not truncated to 128 bytes"
+        );
+    }
+
+    #[test]
+    fn note_truncated_at_512_on_char_boundary() {
+        let mut blobs: Blobs = Blobs::new();
+        // 4-byte characters, so 512 is a boundary but 511 would not be.
+        let value: String = "🙂".repeat(200);
+        blobs.set(BlobField::Note, &value).unwrap();
+        let stored: &str = blobs.get(BlobField::Note).unwrap();
+        assert_eq!(stored.len(), 512);
+        assert_eq!(stored.chars().count(), 128);
+
+        // 3-byte characters: 512 is not a boundary, so the cap lands
+        // on the previous character (510 bytes).
+        let mut blobs: Blobs = Blobs::new();
+        let value: String = "ন".repeat(200);
+        blobs.set(BlobField::LastError, &value).unwrap();
+        let stored: &str = blobs.get(BlobField::LastError).unwrap();
+        assert_eq!(stored.len(), 510);
+        assert!(value.starts_with(stored));
+    }
+
+    #[test]
+    fn source_label_truncated_at_256() {
+        let mut blobs: Blobs = Blobs::new();
+        let value: String = format!("3rdparty:kaggle:{}", "স".repeat(100));
+        assert!(value.len() > 256);
+        blobs.set(BlobField::SourceLabel, &value).unwrap();
+        let stored: &str = blobs.get(BlobField::SourceLabel).unwrap();
+        assert!(stored.len() <= 256, "{} bytes", stored.len());
+        assert!(value.starts_with(stored));
+    }
+
+    #[test]
+    fn moved_to_must_be_channel_id() {
+        let mut blobs: Blobs = Blobs::new();
+        let err: BlobError = blobs
+            .set(BlobField::MovedTo, "not-a-channel-id")
+            .expect_err("bad id accepted");
+        assert_eq!(
+            err,
+            BlobError::NotChannelId("not-a-channel-id".to_string())
+        );
+        assert_eq!(blobs.get(BlobField::MovedTo), None);
+        blobs.set(BlobField::MovedTo, CHANNEL_A).unwrap();
+        assert_eq!(blobs.get(BlobField::MovedTo), Some(CHANNEL_A));
+    }
+
+    #[test]
+    fn redirected_to_must_be_channel_id() {
+        let mut blobs: Blobs = Blobs::new();
+        let err: BlobError = blobs
+            .set(BlobField::RedirectedTo, "UCshort")
+            .expect_err("bad id accepted");
+        assert!(matches!(err, BlobError::NotChannelId(_)), "{err:?}");
+        blobs.set(BlobField::RedirectedTo, CHANNEL_B).unwrap();
+        assert_eq!(blobs.get(BlobField::RedirectedTo), Some(CHANNEL_B));
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let mut blobs: Blobs = Blobs::new();
+        blobs
+            .set(BlobField::ListingResume, "{\"videos\":\"x\"}")
+            .unwrap();
+        blobs.set(BlobField::ChannelTitle, "A channel").unwrap();
+        blobs.set(BlobField::Name, "a-channel").unwrap();
+        blobs.set(BlobField::Handle, "@a_channel").unwrap();
+        blobs.set(BlobField::ChannelHandle, "@other").unwrap();
+        blobs.set(BlobField::RedirectedTo, CHANNEL_A).unwrap();
+        blobs.set(BlobField::MovedTo, CHANNEL_B).unwrap();
+        blobs.set(BlobField::Note, "a note").unwrap();
+        blobs.set(BlobField::LastError, "boom").unwrap();
+        blobs.set(BlobField::LastPartialError, "partial").unwrap();
+        blobs
+            .set(BlobField::SourceLabel, "3rdparty:kaggle:slug")
+            .unwrap();
+
+        let encoded: Vec<u8> = blobs.encode();
+        assert_eq!(encoded[0], FORMAT_VERSION);
+        let decoded: Blobs = Blobs::decode(&encoded).unwrap();
+        assert_eq!(decoded, blobs);
+
+        // Deterministic: encoding again gives the same bytes.
+        assert_eq!(decoded.encode(), encoded);
+
+        // Empty entries round-trip too.
+        let empty: Blobs = Blobs::new();
+        assert_eq!(Blobs::decode(&empty.encode()).unwrap(), empty);
+    }
+
+    #[test]
+    fn encoding_is_in_field_order() {
+        let mut blobs: Blobs = Blobs::new();
+        blobs.set(BlobField::SourceLabel, "src").unwrap();
+        blobs.set(BlobField::ListingResume, "resume").unwrap();
+        blobs.set(BlobField::Note, "note").unwrap();
+        let encoded: Vec<u8> = blobs.encode();
+        let ids: Vec<u8> = {
+            let mut rest: &[u8] = &encoded[1..];
+            let mut ids: Vec<u8> = Vec::new();
+            while !rest.is_empty() {
+                ids.push(rest[0]);
+                let len: usize =
+                    usize::from(u16::from_le_bytes([rest[1], rest[2]]));
+                rest = &rest[3 + len..];
+            }
+            ids
+        };
+        assert_eq!(
+            ids,
+            vec![
+                BlobField::ListingResume as u8,
+                BlobField::Note as u8,
+                BlobField::SourceLabel as u8,
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_value_removes_field() {
+        let mut blobs: Blobs = Blobs::new();
+        assert!(blobs.is_empty());
+        blobs.set(BlobField::Note, "hello").unwrap();
+        assert!(!blobs.is_empty());
+        assert_eq!(blobs.get(BlobField::Note), Some("hello"));
+        blobs.set(BlobField::Note, "").unwrap();
+        assert_eq!(blobs.get(BlobField::Note), None);
+        assert!(blobs.is_empty());
+
+        blobs.set(BlobField::Handle, "@h").unwrap();
+        blobs.remove(BlobField::Handle);
+        assert!(blobs.is_empty());
+
+        // Removing an absent field is not an error.
+        blobs.remove(BlobField::Name);
+        assert!(blobs.is_empty());
+    }
+
+    #[test]
+    fn decode_rejects_garbage() {
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0],
+            vec![2],
+            vec![FORMAT_VERSION, 0],
+            vec![FORMAT_VERSION, 0, 1],
+            // Unknown field id 200.
+            vec![FORMAT_VERSION, 200, 1, b'x'],
+            // Length says 5, only one byte follows.
+            vec![FORMAT_VERSION, 0, 5, b'x'],
+            // Invalid UTF-8.
+            vec![FORMAT_VERSION, 0, 1, 0xFF],
+            // Duplicate field id.
+            vec![FORMAT_VERSION, 0, 1, b'a', 0, 1, b'b'],
+        ];
+        for case in cases {
+            let err: BlobError =
+                Blobs::decode(&case).expect_err("garbage decoded");
+            assert!(matches!(err, BlobError::Corrupt(_)), "{err:?}");
+        }
+
+        // Every truncation of a one-field encoding after the format
+        // byte is corrupt.
+        let mut blobs: Blobs = Blobs::new();
+        blobs.set(BlobField::Note, "hello").unwrap();
+        let encoded: Vec<u8> = blobs.encode();
+        for len in 2..encoded.len() {
+            assert!(
+                Blobs::decode(&encoded[..len]).is_err(),
+                "prefix of {len} bytes decoded"
+            );
+        }
+
+        // Random bytes with an unknown format byte never panic.
+        let mut rng: fastrand::Rng = fastrand::Rng::with_seed(7);
+        for _ in 0..1_000 {
+            let mut bytes: Vec<u8> = vec![0xFF];
+            bytes.extend((0..rng.usize(0..64)).map(|_| rng.u8(..)));
+            assert!(Blobs::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn names_match_record_blob_fields() {
+        let names: Vec<&str> =
+            BlobField::ALL.iter().map(|field| field.name()).collect();
+        let mut expected: Vec<&str> = record::BLOB_FIELDS.to_vec();
+        expected.push("source");
+        assert_eq!(names, expected);
+        for field in BlobField::ALL {
+            assert_eq!(BlobField::from_name(field.name()), Some(field));
+        }
+        assert_eq!(BlobField::from_name("no_such_field"), None);
+    }
+
+    #[test]
+    fn unknown_field_names_have_no_blob_field() {
+        for name in record::RESERVED_FIELDS {
+            assert_eq!(BlobField::from_name(name), None, "{name}");
+        }
+        for name in record::DERIVED_FIELDS {
+            assert_eq!(BlobField::from_name(name), None, "{name}");
+        }
+    }
+}
