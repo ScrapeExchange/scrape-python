@@ -441,6 +441,17 @@ impl Store {
         next_lease_token: u64,
     ) -> StoreResult<()> {
         let last_lsn: u64 = self.wal.next_lsn().saturating_sub(1);
+        // A partition with no live or frozen changes has every one of
+        // its entries in its base, so its cut moves up to the last LSN.
+        // Without this a partition that never changes (and so is never
+        // merged) would hold `wal_start` at its old cut for ever and
+        // the WAL could never be truncated.
+        for (slot, partition) in self.manifest.partitions.iter_mut().enumerate()
+        {
+            if self.live[slot].is_empty() && self.frozen[slot].is_none() {
+                partition.wal_cut = partition.wal_cut.max(last_lsn);
+            }
+        }
         let min_cut: u64 = self
             .manifest
             .partitions
@@ -522,6 +533,11 @@ fn remove_unpublished(dir: &Path, manifest: &Manifest) -> io::Result<()> {
             let file: fs::DirEntry = file?;
             let file_name: String =
                 file.file_name().to_string_lossy().into_owned();
+            // A half-written generation from an interrupted merge.
+            if file_name.ends_with(".tmp") {
+                fs::remove_file(file.path())?;
+                continue;
+            }
             let Some((stem, generation)) = file_name.split_once('.') else {
                 continue;
             };
@@ -531,7 +547,10 @@ fn remove_unpublished(dir: &Path, manifest: &Manifest) -> io::Result<()> {
             let Ok(generation) = generation.parse::<u64>() else {
                 continue;
             };
-            if generation > published {
+            // Newer: never published. Older: a crash between the
+            // manifest rewrite and the unlink in `publish`. Snapshots
+            // hold their own hard links, so neither is needed.
+            if generation != published {
                 fs::remove_file(file.path())?;
             }
         }
@@ -877,6 +896,64 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_advances_clean_partitions() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let wal_dir: PathBuf = d.path().join("wal");
+        let small: StoreConfig = StoreConfig {
+            wal_segment_bytes: HEADER_LEN as u64 + 1,
+            ..cfg()
+        };
+        let (a, b, p) = same_partition_pair();
+        let mut store: Store = Store::open(d.path(), &small).unwrap();
+        for _ in 0..3 {
+            store.commit(vec![put(a, 1, 10), put(b, 1, 10)]).unwrap();
+        }
+        // Only partition `p` ever changed; merge it, then checkpoint.
+        // Every other partition is clean and must not pin wal_start.
+        let job: MergeJob = store.freeze(p).unwrap();
+        let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+        store.publish(done).unwrap();
+        store.checkpoint(vec![], vec![], 0).unwrap();
+        assert_eq!(store.wal_start(), 4);
+        assert_eq!(segment_firsts(&wal_dir).unwrap(), vec![3]);
+        // A dirty partition still holds wal_start at its own cut.
+        store.commit(vec![put(a, 2, 20)]).unwrap();
+        store.checkpoint(vec![], vec![], 0).unwrap();
+        assert_eq!(store.wal_start(), 4);
+        drop(store);
+        let store: Store = Store::open(d.path(), &small).unwrap();
+        assert_eq!(store.get(a).unwrap().rec.tier, 2);
+        assert_eq!(store.get(b).unwrap().rec.tier, 1);
+    }
+
+    #[test]
+    fn open_removes_stale_generations_and_tmp_files() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let (a, _, p) = same_partition_pair();
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            for tier in 1..=2u8 {
+                store.commit(vec![put(a, tier, 10)]).unwrap();
+                let job: MergeJob = store.freeze(p).unwrap();
+                let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+                store.publish(done).unwrap();
+            }
+        }
+        let part: PathBuf = d.path().join(format!("p{p:02x}"));
+        // A crash between the manifest rewrite and the unlink leaves the
+        // old generation; an interrupted merge leaves a temp file.
+        let stale: PathBuf = part.join("ids.00000001");
+        std::fs::write(&stale, b"stale").unwrap();
+        let tmp: PathBuf = part.join("recs.00000003.tmp");
+        std::fs::write(&tmp, b"partial").unwrap();
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert!(!stale.exists(), "an old generation survived open");
+        assert!(!tmp.exists(), "a temp file survived open");
+        assert!(part.join("ids.00000002").exists());
+        assert_eq!(store.get(a).unwrap().rec.tier, 2);
+    }
+
+    #[test]
     fn replayed_schedule_entries_are_exposed() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let id: ChannelId = ChannelId(77);
@@ -919,6 +996,9 @@ mod tests {
         let id: ChannelId = ChannelId(88);
         {
             let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            store.checkpoint(vec![], vec![], 3).unwrap();
+            // A grant after the last checkpoint: the manifest lags the
+            // WAL, so the highest replayed token wins.
             store
                 .commit(vec![Entry::LeaseGrant {
                     id,
@@ -927,8 +1007,6 @@ mod tests {
                     token: 7,
                 }])
                 .unwrap();
-            // The manifest lags the WAL: the highest replayed token wins.
-            store.checkpoint(vec![], vec![], 3).unwrap();
         }
         let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
         assert_eq!(store.next_lease_token(), 8);
