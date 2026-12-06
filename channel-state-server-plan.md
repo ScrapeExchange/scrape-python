@@ -313,7 +313,13 @@ stated; package `channel_server`, binary `channel-server`.
 **Files:** Create `blobs.rs`
 
 **Interfaces:**
-- Produces: `#[repr(u8)] pub enum BlobField { ListingResume, ChannelTitle, Name, Handle, ChannelHandle, RedirectedTo, MovedTo, Note, LastError, LastPartialError }` with Python names;
+- Produces: `#[repr(u8)] pub enum BlobField { ListingResume, ChannelTitle, Name, Handle, ChannelHandle, RedirectedTo, MovedTo, Note, LastError, LastPartialError, SourceLabel }` with Python names
+  (`SourceLabel`, wire name `source`, cap 256 B truncated on a char
+  boundary: holds the original label when the record's source is
+  `Source::Other` (open-ended labels such as `3rdparty:kaggle:<slug>`
+  or a custom `DISCOVER_SOURCE`); the read view returns this label for
+  `source` instead of `other`; it is cleared when the source is set to
+  a fixed label. Added after the Task 5 review);
   `pub struct Blobs(BTreeMap<BlobField, String>)`;
   `Blobs::set(&mut self, f: BlobField, v: &str) -> Result<(), BlobError>` (cap table);
   `Blobs::encode(&self) -> Vec<u8>`, `Blobs::decode(&[u8]) -> Result<Blobs, BlobError>`;
