@@ -366,11 +366,12 @@ stated; package `channel_server`, binary `channel-server`.
   where `due_by_tier` counts records with state `scheduled` and
   `HAS_NEXT_DUE` per tier, and `listing` counts `listing_bucket(rec)`;
   `Counts::add(&mut self, rec: &Record)`, `sub(&mut self, rec: &Record)`, `merge(&mut self, other: &Counts)`;
-  `pub struct PartitionBase`; `PartitionBase::open(dir: &Path, p: u8, gen: u64) -> io::Result<PartitionBase>` (gen 0 = empty);
+  `pub struct PartitionBase`; `PartitionBase::open(dir: &Path, p: u8, generation: u64) -> io::Result<PartitionBase>` (generation 0 = empty);
   `get(&self, id: ChannelId) -> Option<(Record, Option<Blobs>)>`;
   `iter(&self) -> impl Iterator<Item = (ChannelId, Record)> + '_`;
   `header_counts(&self) -> &Counts`; `wal_cut(&self) -> u64`;
-  `pub fn write_generation(dir: &Path, p: u8, gen: u64, wal_cut: u64, items: impl Iterator<Item = (ChannelId, Record, Option<Blobs>)>, pacer: &Pacer) -> io::Result<Counts>`
+  `pub fn write_generation(dir: &Path, p: u8, gen: u64, wal_cut: u64, items: impl Iterator<Item = (ChannelId, Record, Option<Blobs>)>, pacer: &Arc<Pacer>) -> io::Result<Counts>`
+  (parameter named `generation`, `gen` is reserved in edition 2024; the shared pacer gives all merges one write budget)
   (writes `p<pp>/ids.<gen>`, `recs.<gen>`, `blobs.<gen>` as `.tmp`,
   fsyncs, renames; header carries `RECORD_LAYOUT_VERSION`, counts,
   `wal_cut`; counts computed from the records written);
@@ -388,8 +389,8 @@ stated; package `channel_server`, binary `channel-server`.
 
 **Interfaces:**
 - Consumes: Tasks 5–8.
-- Produces: `pub struct Manifest { pub partitions: Vec<PartitionRef>, pub tiers: Vec<TierCursor>, pub leases: Vec<(ChannelId, u8, u32)>, pub wal_start: u64, pub imported_at: Option<u32> }` (P7, P17),
-  `PartitionRef { gen: u64, wal_cut: u64 }`, `TierCursor { hour: u32, near_file: String }`;
+- Produces: `pub struct Manifest { pub partitions: Vec<PartitionRef>, pub tiers: Vec<TierCursor>, pub leases: Vec<(ChannelId, u8, u32, u64)>, pub next_lease_token: u64, pub wal_start: u64, pub imported_at: Option<u32> }` (P7, P17; each lease is `(id, tier, deadline, token)`, and `next_lease_token` persists Task 11's never-reused token counter: on open it is `max(manifest value, highest token replayed from the WAL + 1)`),
+  `PartitionRef { generation: u64, wal_cut: u64 }`, `TierCursor { hour: u32, near_file: String }`;
   `manifest::write(dir: &Path, m: &Manifest) -> io::Result<()>` (temp, fsync, rename, fsync dir), `manifest::read(dir: &Path) -> io::Result<Option<Manifest>>`;
   `pub struct Channel { pub rec: Record, pub blobs: Blobs }`;
   `pub struct Store`; `Store::open(dir: &Path, cfg: &StoreConfig) -> Result<Store>`
@@ -409,9 +410,9 @@ stated; package `channel_server`, binary `channel-server`.
   `sub(old)` / `add(new)` for every `Put`, which also moves the listing
   bucket (P3));
   `Store::counts(&self) -> &Counts`; `Store::dirty_partitions(&self) -> Vec<u8>`;
-  `Store::freeze(&mut self, p: u8) -> MergeJob`; `merge::run(job: MergeJob, pacer: &Pacer) -> io::Result<MergeDone>` (background thread);
+  `Store::freeze(&mut self, p: u8) -> MergeJob`; `merge::run(job: MergeJob, pacer: &Arc<Pacer>) -> io::Result<MergeDone>` (background thread);
   `Store::publish(&mut self, done: MergeDone) -> Result<()>` (manifest rewrite with new gen and `wal_cut`, drop frozen delta, unlink old gen unless pinned by a snapshot);
-  `Store::checkpoint(&mut self, tiers: Vec<TierCursor>, leases: Vec<(ChannelId, u8, u32)>) -> Result<()>` (writes the manifest);
+  `Store::checkpoint(&mut self, tiers: Vec<TierCursor>, leases: Vec<(ChannelId, u8, u32, u64)>, next_lease_token: u64) -> Result<()>` (writes the manifest);
   `Store::delta_bytes(&self) -> u64`.
 
 - [ ] **Step 1: Failing tests**: `commit_get_after_restart`;
