@@ -402,6 +402,9 @@ stated; package `channel_server`, binary `channel-server`.
   latest deadline); rebuilds counts = sum of headers + replay) (Q21).
   `wal_start` is computed by `Store::checkpoint` as
   `min(min over partitions of wal_cut, LSN of this checkpoint) + 1`,
+  where a partition with no live or frozen changes counts as cut at
+  the last LSN (fixed after the Task 9 review: otherwise a partition
+  that never changes pins `wal_start` for ever),
   and WAL segments below it are deleted; snapshots link segments from
   the same `wal_start`;
   `Store::get(&self, id: ChannelId) -> Option<Channel>`;
@@ -410,7 +413,7 @@ stated; package `channel_server`, binary `channel-server`.
   `sub(old)` / `add(new)` for every `Put`, which also moves the listing
   bucket (P3));
   `Store::counts(&self) -> &Counts`; `Store::dirty_partitions(&self) -> Vec<u8>`;
-  `Store::freeze(&mut self, p: u8) -> MergeJob`; `merge::run(job: MergeJob, pacer: &Arc<Pacer>) -> io::Result<MergeDone>` (background thread);
+  `Store::freeze(&mut self, p: u8) -> Result<MergeJob>` (error when the partition is already frozen); `merge::run(job: MergeJob, pacer: &Arc<Pacer>) -> io::Result<MergeDone>` (background thread);
   `Store::publish(&mut self, done: MergeDone) -> Result<()>` (manifest rewrite with new gen and `wal_cut`, drop frozen delta, unlink old gen unless pinned by a snapshot);
   `Store::checkpoint(&mut self, tiers: Vec<TierCursor>, leases: Vec<(ChannelId, u8, u32, u64)>, next_lease_token: u64) -> Result<()>` (writes the manifest);
   `Store::delta_bytes(&self) -> u64`.
