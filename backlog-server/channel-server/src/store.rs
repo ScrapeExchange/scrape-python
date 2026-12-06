@@ -1,0 +1,969 @@
+//! The channel store: partitions, base generations, the in-RAM delta,
+//! the WAL and the manifest, as one owner-task object.
+//!
+//! ## State
+//!
+//! For each of the [`PARTITIONS`] partitions the store keeps:
+//!
+//! - a [`PartitionBase`], the mmap'd published generation;
+//! - a live delta, `Arc<BTreeMap<ChannelId, Channel>>`, holding the
+//!   channels changed since that generation;
+//! - optionally a frozen delta, the live delta of a merge in flight.
+//!
+//! A lookup checks the live delta, then the frozen delta, then the
+//! base. A delta entry is a whole [`Channel`]: when a channel is first
+//! touched its record and blobs start from whatever the lookup would
+//! have returned (live, frozen or base), so a `Blob` entry changes one
+//! field and a `Put` replaces the record but keeps the blobs.
+//!
+//! The delta is per partition and held through an `Arc` so a background
+//! scan (Task 16) can clone one partition's map cheaply; writes go
+//! through [`Arc::make_mut`], which clones the map only while a scan
+//! still holds it, and only that one partition.
+//!
+//! ## WAL and merge
+//!
+//! [`Store::commit`] appends one command's entries as one WAL group,
+//! fsyncs, and only then applies them. A merge of partition `p` starts
+//! with [`Store::freeze`], which moves the live delta to the frozen
+//! slot and records the current last LSN `L`. [`merge::run`] writes
+//! generation `current + 1` from the base plus the frozen delta on
+//! another thread, with `wal_cut = L`. [`Store::publish`] rewrites the
+//! manifest, swaps in the new base and drops the frozen delta. A merge
+//! that never publishes leaves unpublished generation files that
+//! [`Store::open`] deletes, so the old generation and the WAL still
+//! describe the store exactly.
+//!
+//! ## Startup
+//!
+//! [`Store::open`] reads the manifest (absent: a new store, all
+//! partitions at generation 0), deletes generation files newer than
+//! the published ones and every `.tmp` file, opens each partition,
+//! sums the header counts and replays the WAL from `wal_start`:
+//! `Put`/`Blob` entries at or below their partition's `wal_cut` are
+//! skipped because the base already has them, while `Sched`,
+//! `LeaseGrant` and `LeaseEnd` are always kept for the schedule
+//! (Task 10) and lease (Task 11) layers, which consume them through
+//! [`Store::take_replayed_schedule`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use backlog_core::fsutil::remove_tmp_files;
+
+use crate::base::PartitionBase;
+use crate::blobs::{BlobError, BlobField, Blobs};
+use crate::counts::Counts;
+use crate::id::{ChannelId, PARTITIONS};
+use crate::manifest::{self, Manifest, PartitionRef, TierCursor};
+use crate::record::{Flags, RECORD_LEN, Record};
+use crate::wal::{self, Entry, Wal, WalError};
+
+/// Bytes of a channel ID key in a delta map.
+const KEY_LEN: u64 = 16;
+/// Rough per-entry cost of the map node and the `Channel` header, on
+/// top of the record, key and blob bytes.
+const ENTRY_OVERHEAD: u64 = 32;
+/// The three generation files of a partition.
+const GENERATION_FILES: [&str; 3] = ["ids", "recs", "blobs"];
+
+/// Store configuration. Later tasks add fields.
+#[derive(Debug, Clone, Copy)]
+pub struct StoreConfig {
+    /// Rollover threshold of one WAL segment file.
+    pub wal_segment_bytes: u64,
+    /// Number of schedule tiers; sizes the initial manifest cursors.
+    pub tiers: usize,
+}
+
+impl Default for StoreConfig {
+    fn default() -> StoreConfig {
+        StoreConfig {
+            wal_segment_bytes: wal::DEFAULT_SEGMENT_BYTES,
+            tiers: 0,
+        }
+    }
+}
+
+/// One channel as the store sees it: its fixed record and blobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Channel {
+    pub rec: Record,
+    pub blobs: Blobs,
+}
+
+/// Why a store operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Wal(#[from] WalError),
+    #[error("blob entry rejected: {0}")]
+    Blob(#[from] BlobError),
+    #[error("partition {0} is already being merged")]
+    AlreadyFrozen(u8),
+    #[error("no merge of partition {0} is in flight")]
+    NotFrozen(u8),
+    #[error(
+        "merge of partition {0} produced generation {1}, which does not \
+         follow the published generation"
+    )]
+    StaleMerge(u8, u64),
+}
+
+type StoreResult<T> = std::result::Result<T, StoreError>;
+
+/// What [`Store::freeze`] hands to a merge thread.
+///
+/// It owns everything [`merge::run`] needs, so the merge runs without
+/// the store: the data directory, the partition and its current
+/// generation (the base files are reopened from there), the frozen
+/// delta and the LSN `L` that becomes the new generation's `wal_cut`.
+#[derive(Debug)]
+pub struct MergeJob {
+    pub(crate) dir: PathBuf,
+    pub(crate) partition: u8,
+    pub(crate) generation: u64,
+    pub(crate) wal_cut: u64,
+    pub(crate) delta: Arc<BTreeMap<ChannelId, Channel>>,
+}
+
+/// What [`merge::run`] hands back to [`Store::publish`].
+pub struct MergeDone {
+    pub(crate) partition: u8,
+    pub(crate) generation: u64,
+    pub(crate) wal_cut: u64,
+    pub(crate) base: PartitionBase,
+}
+
+/// The frozen delta of one partition while its merge is in flight.
+struct FrozenDelta {
+    delta: Arc<BTreeMap<ChannelId, Channel>>,
+}
+
+/// The channel store. One owner task owns it; nothing else writes.
+pub struct Store {
+    dir: PathBuf,
+    wal: Wal,
+    manifest: Manifest,
+    bases: Vec<PartitionBase>,
+    live: Vec<Arc<BTreeMap<ChannelId, Channel>>>,
+    frozen: Vec<Option<FrozenDelta>>,
+    counts: Counts,
+    replayed: Vec<(u64, Entry)>,
+    next_lease_token: u64,
+    /// Partitions and generations a snapshot still links. Snapshot
+    /// pinning arrives in Task 18; it is empty until then, and
+    /// [`Store::publish`] already honours it.
+    pinned_generations: BTreeSet<(u8, u64)>,
+}
+
+impl Store {
+    /// Open the store in `dir`, creating it when it is new.
+    pub fn open(dir: &Path, cfg: &StoreConfig) -> StoreResult<Store> {
+        fs::create_dir_all(dir)?;
+        let manifest: Manifest = match manifest::read(dir)? {
+            Some(manifest) => manifest,
+            None => Manifest::empty(cfg.tiers),
+        };
+        remove_unpublished(dir, &manifest)?;
+
+        let mut bases: Vec<PartitionBase> = Vec::with_capacity(PARTITIONS);
+        for p in 0..PARTITIONS {
+            let partition: u8 =
+                u8::try_from(p).expect("a partition number fits in u8");
+            let generation: u64 = manifest.partitions[p].generation;
+            bases.push(PartitionBase::open(dir, partition, generation)?);
+        }
+        let mut counts: Counts = Counts::default();
+        for base in &bases {
+            counts.merge(base.header_counts());
+        }
+
+        let wal: Wal = Wal::open_with(&dir.join("wal"), cfg.wal_segment_bytes)?;
+        let mut store: Store = Store {
+            dir: dir.to_path_buf(),
+            wal,
+            manifest,
+            bases,
+            live: (0..PARTITIONS).map(|_| Arc::new(BTreeMap::new())).collect(),
+            frozen: (0..PARTITIONS).map(|_| None).collect(),
+            counts,
+            replayed: Vec::new(),
+            next_lease_token: 0,
+            pinned_generations: BTreeSet::new(),
+        };
+        store.replay()?;
+        Ok(store)
+    }
+
+    /// Replay the WAL from the manifest's `wal_start` into the delta
+    /// and the replayed-schedule list.
+    fn replay(&mut self) -> StoreResult<()> {
+        let cuts: Vec<u64> = self
+            .manifest
+            .partitions
+            .iter()
+            .map(|partition| partition.wal_cut)
+            .collect();
+        let from: u64 = self.manifest.wal_start;
+        let wal_dir: PathBuf = self.dir.join("wal");
+        let mut replayed: Vec<(u64, Entry)> = Vec::new();
+        let mut highest_token: Option<u64> = None;
+        wal::replay(&wal_dir, from, |lsn, entry| match entry {
+            Entry::Sched { .. }
+            | Entry::LeaseGrant { .. }
+            | Entry::LeaseEnd { .. } => {
+                if let Entry::LeaseGrant { token, .. } = &entry {
+                    let seen: u64 = highest_token.unwrap_or(0);
+                    highest_token = Some(seen.max(*token));
+                }
+                replayed.push((lsn, entry));
+            }
+            Entry::Put { id, .. } | Entry::Blob { id, .. } => {
+                if lsn > cuts[usize::from(id.partition())] {
+                    self.apply(entry);
+                }
+            }
+        })?;
+        self.replayed = replayed;
+        self.next_lease_token = match highest_token {
+            Some(token) => self.manifest.next_lease_token.max(token + 1),
+            None => self.manifest.next_lease_token,
+        };
+        Ok(())
+    }
+
+    /// One channel, from the live delta, the frozen delta or the base.
+    pub fn get(&self, id: ChannelId) -> Option<Channel> {
+        self.current(id)
+    }
+
+    /// The same lookup as [`Store::get`], used internally to start a
+    /// newly touched channel from its current state.
+    fn current(&self, id: ChannelId) -> Option<Channel> {
+        let p: usize = usize::from(id.partition());
+        if let Some(channel) = self.live[p].get(&id) {
+            return Some(channel.clone());
+        }
+        if let Some(frozen) = &self.frozen[p]
+            && let Some(channel) = frozen.delta.get(&id)
+        {
+            return Some(channel.clone());
+        }
+        let (rec, blobs) = self.bases[p].get(id)?;
+        Some(Channel {
+            rec,
+            blobs: blobs.unwrap_or_default(),
+        })
+    }
+
+    /// Append `entries` as one WAL group, fsync it, then apply it and
+    /// return the group's LSN. On a WAL error nothing is applied.
+    pub fn commit(&mut self, entries: Vec<Entry>) -> StoreResult<u64> {
+        for entry in &entries {
+            if let Entry::Blob {
+                field,
+                value: Some(value),
+                ..
+            } = entry
+            {
+                // Reject a bad blob before it reaches the WAL, so the
+                // apply below cannot fail half-way through the group.
+                Blobs::new().set(*field, value)?;
+            }
+        }
+        let lsn: u64 = self.wal.append(&entries)?;
+        self.wal.sync()?;
+        for entry in entries {
+            self.apply(entry);
+        }
+        Ok(lsn)
+    }
+
+    /// Apply one committed entry to the delta and the counts.
+    fn apply(&mut self, entry: Entry) {
+        match entry {
+            Entry::Put { id, rec } => self.apply_put(id, rec),
+            Entry::Blob { id, field, value } => {
+                self.apply_blob(id, field, value);
+            }
+            Entry::Sched { .. }
+            | Entry::LeaseGrant { .. }
+            | Entry::LeaseEnd { .. } => {}
+        }
+    }
+
+    /// Replace a channel's record, keeping its blobs.
+    fn apply_put(&mut self, id: ChannelId, mut rec: Record) {
+        let p: usize = usize::from(id.partition());
+        let current: Option<Channel> = self.current(id);
+        if let Some(old) = &current {
+            self.counts.sub(&old.rec);
+        }
+        let blobs: Blobs =
+            current.map(|channel| channel.blobs).unwrap_or_default();
+        if blobs.is_empty() {
+            rec.flags.remove(Flags::HAS_BLOBS);
+        } else {
+            rec.flags.insert(Flags::HAS_BLOBS);
+        }
+        self.counts.add(&rec);
+        let delta: &mut BTreeMap<ChannelId, Channel> =
+            Arc::make_mut(&mut self.live[p]);
+        match delta.get_mut(&id) {
+            Some(channel) => channel.rec = rec,
+            None => {
+                delta.insert(id, Channel { rec, blobs });
+            }
+        }
+    }
+
+    /// Change one blob field of a channel, creating its record from the
+    /// defaults when the channel is wholly unknown.
+    fn apply_blob(
+        &mut self,
+        id: ChannelId,
+        field: BlobField,
+        value: Option<String>,
+    ) {
+        let p: usize = usize::from(id.partition());
+        let mut channel: Channel = match self.current(id) {
+            Some(channel) => channel,
+            None => {
+                let channel: Channel = Channel {
+                    rec: Record::default(),
+                    blobs: Blobs::new(),
+                };
+                self.counts.add(&channel.rec);
+                channel
+            }
+        };
+        match value {
+            // Pre-validated by `commit`; a replay of an already
+            // validated entry cannot fail either.
+            Some(text) => {
+                channel.blobs.set(field, &text).ok();
+            }
+            None => channel.blobs.remove(field),
+        }
+        if channel.blobs.is_empty() {
+            channel.rec.flags.remove(Flags::HAS_BLOBS);
+        } else {
+            channel.rec.flags.insert(Flags::HAS_BLOBS);
+        }
+        Arc::make_mut(&mut self.live[p]).insert(id, channel);
+    }
+
+    /// The store-wide counts: base headers plus every applied change.
+    pub fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
+    /// Partitions whose live delta holds at least one change.
+    pub fn dirty_partitions(&self) -> Vec<u8> {
+        let mut dirty: Vec<u8> = Vec::new();
+        for (p, delta) in self.live.iter().enumerate() {
+            if !delta.is_empty() {
+                dirty.push(u8::try_from(p).expect("a partition number fits"));
+            }
+        }
+        dirty
+    }
+
+    /// Freeze partition `p` for a merge and return the job to run.
+    /// Freezing a partition whose previous merge has not been published
+    /// is an error.
+    pub fn freeze(&mut self, p: u8) -> StoreResult<MergeJob> {
+        let slot: usize = usize::from(p);
+        if self.frozen[slot].is_some() {
+            return Err(StoreError::AlreadyFrozen(p));
+        }
+        let wal_cut: u64 = self.wal.next_lsn().saturating_sub(1);
+        let delta: Arc<BTreeMap<ChannelId, Channel>> =
+            std::mem::replace(&mut self.live[slot], Arc::new(BTreeMap::new()));
+        self.frozen[slot] = Some(FrozenDelta {
+            delta: delta.clone(),
+        });
+        Ok(MergeJob {
+            dir: self.dir.clone(),
+            partition: p,
+            generation: self.manifest.partitions[slot].generation,
+            wal_cut,
+            delta,
+        })
+    }
+
+    /// Publish a finished merge: rewrite the manifest, swap in the new
+    /// base, drop the frozen delta and unlink the old generation unless
+    /// a snapshot pins it.
+    pub fn publish(&mut self, done: MergeDone) -> StoreResult<()> {
+        let slot: usize = usize::from(done.partition);
+        let old: u64 = self.manifest.partitions[slot].generation;
+        if done.generation != old + 1 {
+            return Err(StoreError::StaleMerge(
+                done.partition,
+                done.generation,
+            ));
+        }
+        if self.frozen[slot].is_none() {
+            return Err(StoreError::NotFrozen(done.partition));
+        }
+        self.manifest.partitions[slot] = PartitionRef {
+            generation: done.generation,
+            wal_cut: done.wal_cut,
+        };
+        manifest::write(&self.dir, &self.manifest)?;
+        self.bases[slot] = done.base;
+        self.frozen[slot] = None;
+        if old != 0 && !self.pinned_generations.contains(&(done.partition, old))
+        {
+            remove_generation(&self.dir, done.partition, old)?;
+        }
+        Ok(())
+    }
+
+    /// Persist the manifest: schedule cursors, leases and the lease
+    /// token counter, then compute and truncate the WAL tail.
+    ///
+    /// `wal_start` is one past the smaller of the lowest partition
+    /// `wal_cut` and the last LSN: every entry below it is either
+    /// merged into some base or older than the last group, so no
+    /// partition needs it.
+    pub fn checkpoint(
+        &mut self,
+        tiers: Vec<TierCursor>,
+        leases: Vec<(ChannelId, u8, u32, u64)>,
+        next_lease_token: u64,
+    ) -> StoreResult<()> {
+        let last_lsn: u64 = self.wal.next_lsn().saturating_sub(1);
+        let min_cut: u64 = self
+            .manifest
+            .partitions
+            .iter()
+            .map(|partition| partition.wal_cut)
+            .min()
+            .unwrap_or(0);
+        let wal_start: u64 = min_cut.min(last_lsn) + 1;
+        self.manifest.tiers = tiers;
+        self.manifest.leases = leases;
+        self.manifest.next_lease_token = next_lease_token;
+        self.manifest.wal_start = wal_start;
+        self.next_lease_token = next_lease_token;
+        manifest::write(&self.dir, &self.manifest)?;
+        self.wal.truncate_before(wal_start)?;
+        Ok(())
+    }
+
+    /// The first LSN the WAL must still hold, as last checkpointed.
+    pub fn wal_start(&self) -> u64 {
+        self.manifest.wal_start
+    }
+
+    /// The next lease token, after `max(manifest, highest replayed + 1)`.
+    pub fn next_lease_token(&self) -> u64 {
+        self.next_lease_token
+    }
+
+    /// Take the replayed schedule and lease entries, for the schedule
+    /// (Task 10) and lease (Task 11) layers. Empties the list.
+    pub fn take_replayed_schedule(&mut self) -> Vec<(u64, Entry)> {
+        std::mem::take(&mut self.replayed)
+    }
+
+    /// An estimate of the delta's memory use: for every delta entry, a
+    /// key, a record, its encoded blobs and a fixed overhead.
+    pub fn delta_bytes(&self) -> u64 {
+        let mut total: u64 = 0;
+        for delta in &self.live {
+            total += delta_map_bytes(delta);
+        }
+        for frozen in self.frozen.iter().flatten() {
+            total += delta_map_bytes(&frozen.delta);
+        }
+        total
+    }
+}
+
+/// The estimated bytes of one delta map.
+fn delta_map_bytes(delta: &BTreeMap<ChannelId, Channel>) -> u64 {
+    let mut total: u64 = 0;
+    for channel in delta.values() {
+        let blobs: u64 = channel.blobs.encode().len() as u64;
+        total += KEY_LEN + RECORD_LEN as u64 + blobs + ENTRY_OVERHEAD;
+    }
+    total
+}
+
+/// Delete every generation file newer than the manifest's published
+/// one and every `.tmp` file, so a merge interrupted before its
+/// `publish` is rolled back to the old generation.
+fn remove_unpublished(dir: &Path, manifest: &Manifest) -> io::Result<()> {
+    remove_tmp_files(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry: fs::DirEntry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name: String = entry.file_name().to_string_lossy().into_owned();
+        let Some(hex) = name.strip_prefix('p') else {
+            continue;
+        };
+        let Ok(partition) = u8::from_str_radix(hex, 16) else {
+            continue;
+        };
+        let published: u64 =
+            manifest.partitions[usize::from(partition)].generation;
+        for file in fs::read_dir(entry.path())? {
+            let file: fs::DirEntry = file?;
+            let file_name: String =
+                file.file_name().to_string_lossy().into_owned();
+            let Some((stem, generation)) = file_name.split_once('.') else {
+                continue;
+            };
+            if !GENERATION_FILES.contains(&stem) {
+                continue;
+            }
+            let Ok(generation) = generation.parse::<u64>() else {
+                continue;
+            };
+            if generation > published {
+                fs::remove_file(file.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unlink the three generation files of partition `p`. A missing file
+/// is not an error.
+fn remove_generation(dir: &Path, p: u8, generation: u64) -> io::Result<()> {
+    let part: PathBuf = dir.join(format!("p{p:02x}"));
+    for name in GENERATION_FILES {
+        let path: PathBuf = part.join(format!("{name}.{generation:08}"));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::write_generation;
+    use crate::manifest;
+    use crate::record::State;
+    use backlog_core::fileformat::HEADER_LEN;
+    use backlog_core::pacing::{Pacer, WritePacing};
+    use backlog_core::walseg::segment_firsts;
+
+    fn pacer() -> Arc<Pacer> {
+        Pacer::new(WritePacing::default())
+    }
+
+    fn cfg() -> StoreConfig {
+        StoreConfig::default()
+    }
+
+    fn record(tier: u8, due: u32) -> Record {
+        let mut flags: Flags = Flags::default();
+        flags.insert(Flags::HAS_NEXT_DUE);
+        Record {
+            state: State::Scheduled,
+            tier,
+            next_due: due,
+            flags,
+            ..Record::default()
+        }
+    }
+
+    fn put(id: ChannelId, tier: u8, due: u32) -> Entry {
+        Entry::Put {
+            id,
+            rec: record(tier, due),
+        }
+    }
+
+    fn recount(store: &Store, ids: &[ChannelId]) -> Counts {
+        let mut counts: Counts = Counts::default();
+        for id in ids {
+            let channel: Channel = store.get(*id).expect("channel is present");
+            counts.add(&channel.rec);
+        }
+        counts
+    }
+
+    #[test]
+    fn commit_get_after_restart() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let ids: Vec<ChannelId> = (1u128..=200).map(ChannelId).collect();
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            assert_eq!(*store.counts(), Counts::default());
+            let entries: Vec<Entry> =
+                ids.iter().map(|id| put(*id, 1, 1_000)).collect();
+            store.commit(entries).unwrap();
+            assert_eq!(store.commit(vec![put(ids[0], 2, 2_000)]).unwrap(), 2);
+            assert_eq!(store.get(ids[0]).unwrap().rec.tier, 2);
+            assert_eq!(store.get(ids[1]).unwrap().rec.tier, 1);
+            store.checkpoint(vec![], vec![], 0).unwrap();
+        }
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert_eq!(store.get(ids[0]).unwrap().rec.tier, 2);
+        assert_eq!(store.get(ids[0]).unwrap().rec.next_due, 2_000);
+        assert_eq!(store.get(ids[1]).unwrap().rec.tier, 1);
+        assert!(store.get(ChannelId(999_999)).is_none());
+        assert_eq!(*store.counts(), recount(&store, &ids));
+    }
+
+    #[test]
+    fn merge_then_restart_counts_exact() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let ids: Vec<ChannelId> = (1u128..=50_000).map(ChannelId).collect();
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            for (index, chunk) in ids.chunks(100).enumerate() {
+                let entries: Vec<Entry> = chunk
+                    .iter()
+                    .map(|id| put(*id, (index % 5) as u8, 1_000))
+                    .collect();
+                store.commit(entries).unwrap();
+            }
+            let dirty: Vec<u8> = store.dirty_partitions();
+            assert!(!dirty.is_empty());
+            for &p in &dirty[..dirty.len() / 2] {
+                let job: MergeJob = store.freeze(p).unwrap();
+                let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+                store.publish(done).unwrap();
+            }
+            assert_eq!(*store.counts(), recount(&store, &ids));
+            store.checkpoint(vec![], vec![], 0).unwrap();
+        }
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        for id in &ids {
+            assert!(store.get(*id).is_some(), "{id} was lost");
+        }
+        assert_eq!(*store.counts(), recount(&store, &ids));
+    }
+
+    #[test]
+    fn kill_during_merge_recovers() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let ids: Vec<ChannelId> = (1u128..=300).map(ChannelId).collect();
+        let p: u8 = ids[0].partition();
+        let in_partition: Vec<ChannelId> = ids
+            .iter()
+            .copied()
+            .filter(|id| id.partition() == p)
+            .collect();
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            let entries: Vec<Entry> =
+                in_partition.iter().map(|id| put(*id, 3, 5_000)).collect();
+            assert!(!entries.is_empty());
+            store.commit(entries).unwrap();
+            let job: MergeJob = store.freeze(p).unwrap();
+            // Write the new generation, but "crash" before publish.
+            let _done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+        }
+        let unpublished: PathBuf =
+            d.path().join(format!("p{p:02x}")).join("ids.00000001");
+        assert!(unpublished.exists(), "the merge wrote no generation");
+
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert!(
+            !unpublished.exists(),
+            "an unpublished generation survived a restart"
+        );
+        for id in &in_partition {
+            let channel: Channel = store.get(*id).expect("channel is present");
+            assert_eq!(channel.rec.tier, 3);
+        }
+        assert_eq!(*store.counts(), recount(&store, &in_partition));
+    }
+
+    /// Two distinct IDs in the same partition, and that partition.
+    fn same_partition_pair() -> (ChannelId, ChannelId, u8) {
+        let first: ChannelId = ChannelId(1);
+        let p: u8 = first.partition();
+        let second: ChannelId = (2u128..)
+            .map(ChannelId)
+            .find(|id| id.partition() == p)
+            .expect("one id of 256 shares the partition");
+        (first, second, p)
+    }
+
+    #[test]
+    fn get_reads_frozen_delta_during_merge() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let (frozen_id, touched_id, p) = same_partition_pair();
+        store.commit(vec![put(frozen_id, 1, 10)]).unwrap();
+        store.commit(vec![put(touched_id, 2, 20)]).unwrap();
+
+        let job: MergeJob = store.freeze(p).unwrap();
+        assert_eq!(store.get(frozen_id).unwrap().rec.tier, 1);
+        assert_eq!(store.get(touched_id).unwrap().rec.tier, 2);
+
+        // New commits go to a fresh live delta and win over the frozen
+        // one, while untouched channels keep reading from the frozen
+        // delta.
+        store.commit(vec![put(touched_id, 4, 40)]).unwrap();
+        assert_eq!(store.get(touched_id).unwrap().rec.tier, 4);
+        assert_eq!(store.get(frozen_id).unwrap().rec.tier, 1);
+
+        let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+        store.publish(done).unwrap();
+        assert_eq!(store.get(touched_id).unwrap().rec.tier, 4);
+        assert_eq!(store.get(frozen_id).unwrap().rec.tier, 1);
+        assert_eq!(store.dirty_partitions(), vec![p]);
+    }
+
+    #[test]
+    fn blob_entry_updates_one_field() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let id: ChannelId = ChannelId(7);
+        store.commit(vec![put(id, 1, 10)]).unwrap();
+        store
+            .commit(vec![
+                Entry::Blob {
+                    id,
+                    field: BlobField::Note,
+                    value: Some("hello".to_string()),
+                },
+                Entry::Blob {
+                    id,
+                    field: BlobField::Handle,
+                    value: Some("someone".to_string()),
+                },
+            ])
+            .unwrap();
+        let channel: Channel = store.get(id).unwrap();
+        assert_eq!(channel.blobs.get(BlobField::Note), Some("hello"));
+        assert_eq!(channel.blobs.get(BlobField::Handle), Some("someone"));
+        assert!(channel.rec.flags.contains(Flags::HAS_BLOBS));
+
+        // Clearing one field keeps the other and the flag.
+        store
+            .commit(vec![Entry::Blob {
+                id,
+                field: BlobField::Note,
+                value: None,
+            }])
+            .unwrap();
+        let channel: Channel = store.get(id).unwrap();
+        assert_eq!(channel.blobs.get(BlobField::Note), None);
+        assert_eq!(channel.blobs.get(BlobField::Handle), Some("someone"));
+        assert!(channel.rec.flags.contains(Flags::HAS_BLOBS));
+
+        // A Put replaces the record but keeps the blobs.
+        store.commit(vec![put(id, 3, 30)]).unwrap();
+        let channel: Channel = store.get(id).unwrap();
+        assert_eq!(channel.rec.tier, 3);
+        assert_eq!(channel.blobs.get(BlobField::Handle), Some("someone"));
+        assert!(channel.rec.flags.contains(Flags::HAS_BLOBS));
+
+        // Clearing the last field clears the flag.
+        store
+            .commit(vec![Entry::Blob {
+                id,
+                field: BlobField::Handle,
+                value: None,
+            }])
+            .unwrap();
+        let channel: Channel = store.get(id).unwrap();
+        assert!(channel.blobs.is_empty());
+        assert!(!channel.rec.flags.contains(Flags::HAS_BLOBS));
+    }
+
+    #[test]
+    fn freeze_twice_is_error() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let id: ChannelId = ChannelId(5);
+        let p: u8 = id.partition();
+        store.commit(vec![put(id, 1, 10)]).unwrap();
+
+        let job: MergeJob = store.freeze(p).unwrap();
+        let err: StoreError = store
+            .freeze(p)
+            .expect_err("a frozen partition was frozen again");
+        assert!(matches!(err, StoreError::AlreadyFrozen(_)), "{err:?}");
+
+        let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+        store.publish(done).unwrap();
+        assert!(store.freeze(p).is_ok(), "freeze after publish failed");
+    }
+
+    #[test]
+    fn replay_skips_merged_entries() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let id: ChannelId = ChannelId(31);
+        let p: u8 = id.partition();
+
+        // A published generation holding tier 2, with wal_cut 5.
+        write_generation(
+            d.path(),
+            p,
+            1,
+            5,
+            std::iter::once((id, record(2, 20), None)),
+            &pacer(),
+        )
+        .unwrap();
+        // A WAL group at LSN 1 that would set tier 9. It is at or below
+        // the partition's wal_cut, so opening must skip it.
+        {
+            let mut wal: Wal =
+                Wal::open_with(&d.path().join("wal"), u64::MAX).unwrap();
+            wal.append(&[put(id, 9, 90)]).unwrap();
+            wal.sync().unwrap();
+        }
+        let mut manifest: Manifest = Manifest::empty(0);
+        manifest.partitions[usize::from(p)] = PartitionRef {
+            generation: 1,
+            wal_cut: 5,
+        };
+        manifest.wal_start = 0;
+        manifest::write(d.path(), &manifest).unwrap();
+
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let channel: Channel = store.get(id).unwrap();
+        assert_eq!(
+            channel.rec.tier, 2,
+            "a merged WAL entry was replayed on top of the base"
+        );
+        assert_eq!(store.counts().by_state[State::Scheduled as usize], 1);
+    }
+
+    #[test]
+    fn checkpoint_truncates_wal() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let wal_dir: PathBuf = d.path().join("wal");
+        {
+            // One segment per group, so truncation is observable.
+            let mut wal: Wal =
+                Wal::open_with(&wal_dir, HEADER_LEN as u64 + 1).unwrap();
+            for index in 0..5u128 {
+                wal.append(&[put(ChannelId(index + 1), 1, 10)]).unwrap();
+            }
+            wal.sync().unwrap();
+        }
+        // Pretend every partition was merged at LSN 5.
+        let mut manifest: Manifest = Manifest::empty(0);
+        for partition in &mut manifest.partitions {
+            partition.wal_cut = 5;
+        }
+        manifest.wal_start = 0;
+        manifest::write(d.path(), &manifest).unwrap();
+
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert_eq!(segment_firsts(&wal_dir).unwrap(), vec![1, 2, 3, 4, 5]);
+        store.checkpoint(vec![], vec![], 0).unwrap();
+        assert_eq!(store.wal_start(), 6);
+        assert_eq!(
+            segment_firsts(&wal_dir).unwrap(),
+            vec![5],
+            "segments below wal_start survived the checkpoint"
+        );
+    }
+
+    #[test]
+    fn replayed_schedule_entries_are_exposed() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let id: ChannelId = ChannelId(77);
+        let entries: Vec<Entry> = vec![
+            Entry::Sched {
+                tier: 1,
+                id,
+                due: 100,
+                seq: 3,
+            },
+            Entry::LeaseGrant {
+                id,
+                tier: 1,
+                deadline: 200,
+                token: 9,
+            },
+            Entry::LeaseEnd { id },
+        ];
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            store.commit(entries.clone()).unwrap();
+        }
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let replayed: Vec<(u64, Entry)> = store.take_replayed_schedule();
+        assert_eq!(replayed.len(), entries.len());
+        assert_eq!(
+            replayed.iter().map(|(_, entry)| entry).collect::<Vec<_>>(),
+            entries.iter().collect::<Vec<_>>()
+        );
+        assert!(replayed.iter().all(|(lsn, _)| *lsn == 1));
+        assert!(
+            store.take_replayed_schedule().is_empty(),
+            "the replay list was not emptied"
+        );
+    }
+
+    #[test]
+    fn next_lease_token_survives_restart() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let id: ChannelId = ChannelId(88);
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            store
+                .commit(vec![Entry::LeaseGrant {
+                    id,
+                    tier: 0,
+                    deadline: 300,
+                    token: 7,
+                }])
+                .unwrap();
+            // The manifest lags the WAL: the highest replayed token wins.
+            store.checkpoint(vec![], vec![], 3).unwrap();
+        }
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert_eq!(store.next_lease_token(), 8);
+
+        store
+            .commit(vec![Entry::LeaseGrant {
+                id,
+                tier: 0,
+                deadline: 400,
+                token: 12,
+            }])
+            .unwrap();
+        store
+            .checkpoint(vec![], vec![(id, 0, 400, 12)], 13)
+            .unwrap();
+        drop(store);
+
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert_eq!(store.next_lease_token(), 13);
+    }
+
+    #[test]
+    fn delta_bytes_grows_and_clears_on_merge() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert_eq!(store.delta_bytes(), 0);
+        let id: ChannelId = ChannelId(3);
+        store.commit(vec![put(id, 1, 10)]).unwrap();
+        let before: u64 = store.delta_bytes();
+        assert!(before >= RECORD_LEN as u64 + KEY_LEN);
+        let job: MergeJob = store.freeze(id.partition()).unwrap();
+        // The frozen delta still counts while the merge is in flight.
+        assert_eq!(store.delta_bytes(), before);
+        let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+        store.publish(done).unwrap();
+        assert_eq!(store.delta_bytes(), 0);
+    }
+}
