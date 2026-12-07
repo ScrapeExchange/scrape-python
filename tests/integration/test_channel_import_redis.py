@@ -4,18 +4,30 @@ Requires a live Redis at redis://localhost:6379/1. Clears the
 ``youtube:channel:*`` namespace before and after each test.
 '''
 
+import asyncio
 import time
 import unittest
+from typing import Any
 
 import redis.asyncio as aioredis
+from redis.exceptions import ResponseError
 
 from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeProgress,
     ChannelScrapeQueueSettings,
+    ChannelState,
     RedisChannelScrapeQueue,
 )
 
 REDIS_DSN: str = 'redis://localhost:6379/1'
+
+
+def _cid(n: int) -> str:
+    return f'UC{n:022d}'
+
+
+def _handle(n: int) -> str:
+    return f'chan{n}'
 
 
 class TestChannelImportRedisIntegration(
@@ -120,3 +132,113 @@ class TestChannelImportRedisIntegration(
         ]
         self.assertEqual(scores, [None] * 5)
         self.assertEqual(await self.redis.exists(handle_meta), 0)
+
+    async def test_concurrent_admission_schedules_once(self) -> None:
+        ids: list[str] = [_cid(n) for n in range(500)]
+        other_redis: aioredis.Redis = aioredis.from_url(
+            REDIS_DSN, decode_responses=True,
+        )
+        other_queue: RedisChannelScrapeQueue = (
+            RedisChannelScrapeQueue(other_redis, self.settings)
+        )
+        try:
+            results: tuple[dict[str, str], dict[str, str]] = (
+                await asyncio.gather(
+                    self.queue.enqueue_new_many(
+                        ids, source='cli', priority=False,
+                    ),
+                    other_queue.enqueue_new_many(
+                        ids, source='cli', priority=False,
+                    ),
+                )
+            )
+        finally:
+            await other_redis.aclose()
+        new_count: int = sum(
+            1
+            for outcomes in results
+            for outcome in outcomes.values()
+            if outcome == 'new'
+        )
+        self.assertEqual(new_count, 500)
+        for channel_id in ids:
+            member: str = f'i:{channel_id}'
+            memberships: int = 0
+            for tier in range(5):
+                score: float | None = await self.redis.zscore(
+                    f'youtube:channel:queue:scheduled:{tier}',
+                    member,
+                )
+                if score is not None:
+                    memberships += 1
+            self.assertEqual(memberships, 1)
+
+    async def test_admission_interleaved_with_mark_and_promote(
+        self,
+    ) -> None:
+        coros: list[Any] = []
+        for n in range(50):
+            channel_id: str = _cid(n)
+            handle: str = _handle(n)
+            await self.queue.enqueue_unresolved(
+                handle, source='cli',
+            )
+            coros.append(
+                self.queue.enqueue_new_many(
+                    [channel_id], source='cli', priority=False,
+                ),
+            )
+            coros.append(
+                self.queue.mark(
+                    f'i:{channel_id}', state=ChannelState.REMOVED,
+                ),
+            )
+            coros.append(
+                self.queue.promote_to_scheduled(handle, channel_id),
+            )
+        await asyncio.gather(*coros)
+        for n in range(50):
+            channel_id = _cid(n)
+            member = f'i:{channel_id}'
+            tier_count: int = 0
+            for tier in range(5):
+                score: float | None = await self.redis.zscore(
+                    f'youtube:channel:queue:scheduled:{tier}',
+                    member,
+                )
+                if score is not None:
+                    tier_count += 1
+            self.assertLessEqual(tier_count, 1)
+            meta: dict[str, str] = await self.redis.hgetall(
+                f'youtube:channel:meta:i:{channel_id}',
+            )
+            if meta.get('state') == 'removed':
+                self.assertEqual(tier_count, 0)
+
+    async def test_cold_script_cache_at_call(self) -> None:
+        await self.redis.execute_command('SCRIPT', 'FLUSH')
+        channel_id: str = _cid(0)
+        outcomes: dict[str, str] = await self.queue.enqueue_new_many(
+            [channel_id], source='cli', priority=False,
+        )
+        self.assertEqual(outcomes, {channel_id: 'new'})
+        score: float | None = await self.redis.zscore(
+            'youtube:channel:queue:scheduled:0',
+            f'i:{channel_id}',
+        )
+        self.assertIsNotNone(score)
+
+    async def test_wrong_type_meta_live(self) -> None:
+        channel_id: str = _cid(1)
+        await self.redis.set(
+            f'youtube:channel:meta:i:{channel_id}', 'oops',
+        )
+        with self.assertRaises(ResponseError):
+            await self.queue.enqueue_new_many(
+                [channel_id], source='cli', priority=False,
+            )
+        score: float | None = await self.redis.zscore(
+            'youtube:channel:queue:scheduled:0',
+            f'i:{channel_id}',
+        )
+        self.assertIsNone(score)

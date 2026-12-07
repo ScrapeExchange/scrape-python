@@ -7,13 +7,14 @@ FileChannelScrapeQueue is planned for v2.
 '''
 
 import enum
+import hashlib
 import json
 import logging
 import math
 import random
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Self
 
@@ -52,6 +53,32 @@ CHANNEL_META_STATE_HEALED: Counter = Counter(
     'channel_meta_state_healed_total',
     'Scheduled channel members healed with missing state metadata.',
 )
+
+# Inventory keys are defined here rather than imported from another
+# module: channel_queue_reconcile imports this module (a cycle), and
+# youtube/derived_metadata pulls in HTTP and exchange-client code the
+# CLI and the worker must not depend on.
+KnownScope = Literal['queue', 'inventories']
+
+INVENTORY_KEYS: tuple[tuple[str, Literal['hash', 'set']], ...] = (
+    ('youtube:creator_map', 'hash'),
+    ('rss:youtube:creators', 'hash'),
+    ('rss:youtube:suppressed', 'hash'),
+    ('rss:youtube:tiers', 'hash'),
+    ('youtube:channel_country', 'hash'),
+    ('youtube:channel_no_country', 'hash'),
+    ('youtube:channels_with_category_counts', 'set'),
+)
+
+
+def _encoded_command_len(*parts: str) -> int:
+    '''RESP byte length of one command with *parts* arguments.'''
+    total: int = len(f'*{len(parts)}\r\n')
+    part: str
+    for part in parts:
+        total += len(f'${len(part)}\r\n')
+        total += len(part) + 2
+    return total
 
 # Channel meta field set (to a unix timestamp) once a scrape has paged
 # every video, short and live broadcast of the channel to the end.
@@ -768,6 +795,65 @@ return 1
 '''
 
 
+_ADMIT_NEW_LUA: str = '''
+-- KEYS[1] = meta hash
+-- KEYS[2] = tier map hash
+-- KEYS[3] = target scheduled queue (tier 0)
+-- KEYS[4..3+S] = every scheduled queue, tier 0 first
+-- KEYS[4+S..#KEYS] = every terminal-state hash
+-- ARGV[1] = member, ARGV[2] = channel_id
+-- ARGV[3] = score, ARGV[4] = source, ARGV[5] = created_at
+-- ARGV[6] = initial state, ARGV[7] = S
+local function type_of(key)
+    local reply = redis.call('TYPE', key)
+    if type(reply) == 'table' then
+        return reply['ok']
+    end
+    return reply
+end
+
+local meta = KEYS[1]
+local target = KEYS[3]
+local member = ARGV[1]
+local channel_id = ARGV[2]
+local scheduled = ARGV[6]
+local tiers = tonumber(ARGV[7])
+
+local meta_type = type_of(meta)
+if meta_type ~= 'none' and meta_type ~= 'hash' then
+    return redis.error_reply('WRONGTYPE meta key is not a hash')
+end
+local target_type = type_of(target)
+if target_type ~= 'none' and target_type ~= 'zset' then
+    return redis.error_reply('WRONGTYPE tier queue is not a sorted set')
+end
+local state = redis.call('HGET', meta, 'state')
+if state then
+    return state
+end
+if redis.call('EXISTS', meta) == 1 then
+    return 'no_state'
+end
+for i = 4, 3 + tiers do
+    if redis.call('ZSCORE', KEYS[i], member) then
+        return 'orphan'
+    end
+end
+for i = 4 + tiers, #KEYS do
+    if redis.call('HEXISTS', KEYS[i], member) == 1 then
+        return 'orphan'
+    end
+end
+if redis.call('HEXISTS', KEYS[2], channel_id) == 1 then
+    return 'orphan'
+end
+redis.call('ZADD', target, 'NX', ARGV[3], member)
+redis.call('HSET', meta,
+    'channel_id', channel_id, 'source', ARGV[4],
+    'created_at', ARGV[5], 'state', scheduled)
+return 'new'
+'''
+
 _ENQUEUE_NEW_LUA: str = '''
 -- KEYS[1] = meta hash
 -- KEYS[2] = target scheduled queue
@@ -1292,6 +1378,9 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         self._promote_script: Any = redis.register_script(
             _PROMOTE_LUA,
         )
+        self._admit_script: Any = redis.register_script(
+            _ADMIT_NEW_LUA,
+        )
 
     @property
     def num_tiers(self) -> int:
@@ -1753,6 +1842,128 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         if outcome == 'enqueued':
             await self.recount_listing(member)
         return outcome
+
+    def admission_request_bytes(self, channel_id: str) -> int:
+        '''RESP bytes one channel ID costs in a precheck or admission.
+
+        The larger of the seven precheck commands and the admission
+        script call, which sends 20 keys (19 unique) and the ARGV
+        list. The score, source and created_at arguments are sized
+        with one-character placeholders, so the batch record cap,
+        not this estimate, bounds the batches in practice.
+        '''
+        precheck: int = 0
+        key: str
+        kind: str
+        for key, kind in INVENTORY_KEYS:
+            command: str = 'HEXISTS' if kind == 'hash' else 'SISMEMBER'
+            precheck += _encoded_command_len(
+                command, key, channel_id,
+            )
+        member: str = f'i:{channel_id}'
+        tiers: list[str] = self._k_all_scheduled()
+        admit_keys: list[str] = self._admit_keys(member, tiers)
+        admission: int = _encoded_command_len(
+            'EVALSHA',
+            hashlib.sha1(_ADMIT_NEW_LUA.encode()).hexdigest(),
+            str(len(admit_keys)),
+            *admit_keys,
+            member, channel_id, '0', '', '0',
+            ChannelState.SCHEDULED.value,
+            str(len(tiers)),
+        )
+        return max(precheck, admission)
+
+    def _admit_keys(self, member: str, tiers: list[str]) -> list[str]:
+        '''The KEYS list of the admission script, in order.'''
+        return [
+            self._k_meta(member),
+            self._k_tiers(),
+            self._k_scheduled(0),
+            *tiers,
+            *self._k_terminal_states(),
+        ]
+
+    async def precheck_inventories(
+        self,
+        channel_ids: Sequence[str],
+    ) -> set[str]:
+        '''Return the channel IDs already present in any inventory.'''
+        hits: set[str] = set()
+        if not channel_ids:
+            return hits
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        key: str
+        kind: str
+        channel_id: str
+        for key, kind in INVENTORY_KEYS:
+            for channel_id in channel_ids:
+                if kind == 'hash':
+                    pipe.hexists(key, channel_id)
+                else:
+                    pipe.sismember(key, channel_id)
+        replies: list[Any] = await pipe.execute(
+            raise_on_error=True,
+        )
+        index: int = 0
+        for _key, _kind in INVENTORY_KEYS:
+            for channel_id in channel_ids:
+                if replies[index]:
+                    hits.add(channel_id)
+                index += 1
+        return hits
+
+    async def enqueue_new_many(
+        self,
+        channel_ids: Sequence[str],
+        *,
+        source: str,
+        priority: bool,
+    ) -> dict[str, str]:
+        '''Admit every channel ID the queue has never seen.
+
+        One Lua script call per unique ID, all in one pipeline, so a
+        batch is one round trip. The result maps each unique ID to
+        ``'new'``, a terminal or non-terminal state value, ``'no_state'``
+        or ``'orphan'``; only ``'new'`` writes anything.
+        '''
+        unique: list[str] = list(dict.fromkeys(channel_ids))
+        now: float = time.time()
+        score: str = '0' if priority else str(now)
+        created_at: str = str(int(now))
+        tiers: list[str] = self._k_all_scheduled()
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        channel_id: str
+        for channel_id in unique:
+            member: str = f'i:{channel_id}'
+            await self._admit_script(
+                keys=self._admit_keys(member, tiers),
+                args=[
+                    member,
+                    channel_id,
+                    score,
+                    source,
+                    created_at,
+                    ChannelState.SCHEDULED.value,
+                    str(len(tiers)),
+                ],
+                client=pipe,
+            )
+        results: list[Any] = await pipe.execute(
+            raise_on_error=True,
+        )
+        outcomes: dict[str, str] = {}
+        raw: Any
+        for index, channel_id in enumerate(unique):
+            raw = results[index]
+            outcomes[channel_id] = (
+                raw.decode() if isinstance(raw, bytes) else str(raw)
+            )
+        return outcomes
 
     async def pop_unresolved(
         self, batch: int,
