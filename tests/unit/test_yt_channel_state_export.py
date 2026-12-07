@@ -230,7 +230,9 @@ class CollectStateTest(unittest.IsolatedAsyncioTestCase):
     async def test_collects_meta_parked_tiers_and_zsets(self) -> None:
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addCleanup(redis.aclose)
-        settings = ChannelScrapeQueueSettings(channel_tiers='7:100000,0:0')
+        settings = ChannelScrapeQueueSettings(
+            channel_priority_queues='7:100000,0:0',
+        )
         await redis.hset(
             f'youtube:channel:meta:{MEMBER_A}', mapping={'state': 'scheduled'},
         )
@@ -256,7 +258,7 @@ class CollectStateTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(redis.aclose)
         server = MagicMock()
         server.execute_command = AsyncMock()
-        settings = ChannelScrapeQueueSettings(channel_tiers='7:0,0:0')
+        settings = ChannelScrapeQueueSettings(channel_priority_queues='7:0,0:0')
         await redis.hset(
             f'youtube:channel:meta:{MEMBER_A}',
             mapping={'state': 'scheduled', 'subscriber_count': '0'},
@@ -271,6 +273,14 @@ class CollectStateTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report['rows'], 1)
         self.assertEqual(report['counts'].get('total'), 1)
         self.assertIn('partitions', report)
+        self.assertEqual(report['expected']['rows'], 1)
+        self.assertEqual(report['expected']['tier:1'], 1)
+        self.assertEqual(
+            report['tier_breakdown']['1'],
+            {'in_zset': 1, 'no_zset': 0, 'zset_only': 0},
+        )
+        self.assertEqual(len(report['field_sample']), 1)
+        self.assertEqual(report['privacy_sample'], [])
 
 
 if __name__ == '__main__':

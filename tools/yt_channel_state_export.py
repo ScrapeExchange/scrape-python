@@ -432,9 +432,12 @@ async def export(
         set(snapshot.meta) | set(snapshot.parked) | set(snapshot.zsets),
     )
     counts: Counter[str] = Counter()
+    expected: Counter[str] = Counter()
+    breakdown: dict[int, dict[str, int]] = {}
     quarantine: list[str] = []
     partitions: Counter[int] = Counter()
     rows: list[dict[str, Any]] = []
+    privacy: list[dict[str, Any]] = []
     for member in members:
         channel_id: str = member[2:] if member.startswith('i:') else member
         row, conflicts = build_row(
@@ -457,14 +460,63 @@ async def export(
         rows.append(row)
         counts['total'] += 1
         counts[f'state:{row["state"]}'] += 1
+        expected[f'state:{row["state"]}'] += 1
+        if row['state'] == ChannelState.SCHEDULED.value and (
+            row['due'] is not None
+        ):
+            tier: int = int(row['tier'])
+            expected[f'tier:{tier}'] += 1
+            bucket = breakdown.setdefault(tier, {
+                'in_zset': 0, 'no_zset': 0, 'zset_only': 0,
+            })
+            if 'zset_only' in conflicts:
+                bucket['zset_only'] += 1
+            elif 'scheduled_without_zset' in conflicts:
+                bucket['no_zset'] += 1
+            else:
+                bucket['in_zset'] += 1
+        if row['state'] not in (
+            ChannelState.SCHEDULED.value,
+            ChannelState.PENDING_RESOLUTION.value,
+        ):
+            parked_counts: dict[str, int] = {
+                name: int(value)
+                for name, value in row['fields'].items()
+                if name.startswith('parked_')
+            }
+            if parked_counts:
+                privacy.append({
+                    'id': row['id'],
+                    'meta_subscriber_count': row['fields'].get(
+                        'subscriber_count',
+                    ),
+                    'meta_view_count': row['fields'].get('view_count'),
+                    'parked_subscriber_count': parked_counts.get(
+                        'parked_subscriber_count',
+                    ),
+                    'parked_view_count': parked_counts.get(
+                        'parked_view_count',
+                    ),
+                    'topic': row['fields'].get('topic'),
+                })
         partitions[partition_for(str(row['id']))] += 1
     report: dict[str, Any] = {
         'rows': len(rows),
         'counts': dict(sorted(counts.items())),
+        'expected': {
+            'rows': len(rows),
+            **dict(sorted(expected.items())),
+        },
+        'tier_breakdown': {
+            str(tier): bucket
+            for tier, bucket in sorted(breakdown.items())
+        },
         'quarantine': quarantine,
         'partitions': {
             str(part): count for part, count in sorted(partitions.items())
         },
+        'field_sample': rows[:: max(1, len(rows) // 10_000)][:10_000],
+        'privacy_sample': privacy[:10_000],
         'dry_run': dry_run,
     }
     if not dry_run and rows:
