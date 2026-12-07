@@ -39,7 +39,8 @@ Read it before any task; this plan only records decisions on top.
   (max 4 MiB); 64 KiB max input line; 30 s per attempt; retry window
   default `redis_slowdown_settings().max_wait_seconds` (600 s); backoff
   jittered exponential from 1 s capped at 30 s; progress every 5 s.
-- Exit statuses: 0 success; 1 backend failure or retries exhausted;
+- Exit statuses: 0 success; 1 backend failure, retries exhausted or
+  checkpoint write failure (`CheckpointSaveError`);
   2 option/input validation error; 3 finished but invalid records were
   skipped (`--ids-only` only); 130 interrupted.
 - Never change remove, mark, unmark, rescrape or import semantics.
@@ -285,6 +286,13 @@ def iter_batches(
   `max_line_bytes=65536` yields one `invalid`/`too_long` record, the
   next valid line follows, and peak `bytes` held < 2 × 65536 (assert via
   a stream wrapper that records the largest `read`/`readline` size).
+- `test_non_seekable_stream_from_zero`: wrap the read end of
+  `os.pipe()` with `open(fd, 'rb')`, write two IDs and close the write
+  end; both records are yielded (no `OSError: Illegal seek`).
+- `test_invalid_lines_bounded_by_record_cap`: 20,000 invalid lines with
+  `max_records=1000` give 20 batches of 1,000 records each, none with
+  `channel_ids`. `max_records` counts every `InputRecord` kind, not
+  only IDs.
 - `test_start_offset_and_line`: start at the second line's offset with
   `start_line=2`; first record has `line_no == 2`.
 - `test_batches_respect_record_cap`, `test_batches_respect_byte_cap`
@@ -297,15 +305,16 @@ def iter_batches(
 
 - [ ] **Step 2: Run; expect ImportError.**
 
-- [ ] **Step 3: Implement.** `iter_id_records` first calls
-`stream.seek(start_offset)`. Use `stream.readline(max_line_bytes + 1)`;
-if the chunk lacks `\n` and is longer than the cap, keep reading
+- [ ] **Step 3: Implement.** `iter_id_records` calls
+`stream.seek(start_offset)` only when `start_offset > 0`; stdin pipes
+are not seekable and always start at 0. Use
+`stream.readline(max_line_bytes + 1)`; if the chunk lacks `\n` and is longer than the cap, keep reading
 `readline(max_line_bytes)` chunks until newline/EOF and emit one
 `too_long` record. Validate with
 `YouTubeChannel.CHANNEL_ID_REGEX_MATCH.fullmatch(text.strip())` — no
-`@` stripping, no case folding. A record that would push
-`sum(request_bytes)` over `max_bytes` closes the current batch first;
-a single ID always fits.
+`@` stripping, no case folding. A batch closes when it holds
+`max_records` records of any kind, or when the next ID would push
+`sum(request_bytes)` over `max_bytes`; a single ID always fits.
 
 - [ ] **Step 4: Run; expect PASS.**
 
@@ -380,8 +389,9 @@ exception propagates.
 - `test_wrong_type_meta_or_tier0_raises_without_write` (meta key is a
   string → error, tier 0 unchanged; tier 0 is a hash → error, meta
   absent).
-- `test_request_bytes_covers_precheck`: equals the encoded precheck
-  size for a 24-char ID (compute expected from the seven commands).
+- `test_request_bytes_covers_both_stages`: for a 24-char ID,
+  `admission_request_bytes` equals the encoded admission call size and
+  is at least the encoded precheck size (seven commands).
 
 - [ ] **Step 2: Run; expect AttributeError.**
 
@@ -393,9 +403,12 @@ target), `[4..3+S]` all scheduled tiers 0..S-1 (tier 0 again),
 member, `[2]` channel_id, `[3]` score, `[4]` source, `[5]`
 created_at, `[6]` scheduled state value, `[7]` S. Write to `KEYS[3]`.
 `admission_request_bytes` is the max of the precheck and admission
-encodings; the admission (19 keys) is the larger, so do not reduce it
+encodings; the admission (20 keys sent, 19 unique, at the default
+5 tiers and 12 terminal states) is the larger, so do not reduce it
 to the precheck size. Order: `TYPE` meta ∈ {none, hash} and `TYPE`
-tier 0 ∈ {none, zset}, else `return redis.error_reply('WRONGTYPE ...')`;
+tier 0 ∈ {none, zset} (compare `redis.call('TYPE', k)['ok']`; verify
+on Dragonfly in the integration test), else `return
+redis.error_reply('WRONGTYPE ...')`;
 then `HGET state` → return it; `EXISTS meta` → `'no_state'`; any
 `ZSCORE` in tiers, `HEXISTS` in terminal hashes, `HEXISTS tier map
 channel_id` → `'orphan'`; else `ZADD NX`, `HSET`, return `'new'`.
@@ -492,8 +505,9 @@ Focus 3: attempts raise `BusyLoadingError` for 90 fake seconds with
 - [ ] **Step 2: Run; expect ImportError.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Integration** `test_flush_between_load_and_execute_
-replays`: the attempt builds the admission pipeline, awaits
-`pipe.load_scripts()`, runs `SCRIPT FLUSH` on a second connection,
+replays`: on the first attempt only, patch `Pipeline.load_scripts` to
+a no-op (redis-py's `execute()` otherwise reloads scripts itself),
+queue the admission calls, run `SCRIPT FLUSH` on a second connection,
 then `execute()`; the first attempt raises `NoScriptError`, the replay
 succeeds and IDs are admitted once. And `test_timeout_then_next_stage_reads_
 correct_replies`: start a local TCP proxy (asyncio server forwarding
@@ -537,7 +551,8 @@ class CheckpointState:
                                      # 'retries'
     completed: bool
 
-class CheckpointError(Exception): ...
+class CheckpointError(Exception): ...      # option/input problem
+class CheckpointSaveError(Exception): ...  # local write failed
 
 def file_identity(fd: int, path: str) -> FileIdentity
     # uses os.pread, so the stream position is not moved
@@ -566,7 +581,8 @@ def validate_resume(
     # reads the byte before next_offset with os.pread
 ```
 
-`save`: write `path + '.tmp'` with mode 0o600, `flush`, `os.fsync`,
+`save` wraps any `OSError` in `CheckpointSaveError` (the old file is
+left in place). It writes `path + '.tmp'` with mode 0o600, `flush`, `os.fsync`,
 `os.replace`, then open the directory and `os.fsync` it.
 `validate_resume` rejects: version ≠ 1, any identity field change,
 option or backend mismatch, `next_offset` > size, and an offset that is
@@ -581,8 +597,9 @@ not 0 where the byte at `next_offset - 1` is not `b'\n'` (unless
 `test_reject_option_and_backend_mismatch`;
 `test_reject_offset_mid_line`; `test_accept_eof_without_newline`;
 `test_kill_during_save_leaves_old_or_new` (patch `os.replace` to raise
-after tmp write; old file still parses; then patch `os.fsync` on the
-tmp to raise before replace; old file still parses);
+after tmp write; `CheckpointSaveError` raised and old file still
+parses; then patch `os.fsync` on the tmp to raise before replace; same
+result);
 `test_backend_digest_has_no_password` (DSN with password; digest equal
 to one built without it).
 - [ ] **Step 2: Run; expect ImportError.**
@@ -642,19 +659,29 @@ read from `iter_id_records(stream, start_offset=state.next_offset,
 start_line=state.next_line)` (0 and 1 without a state). Cumulative
 counters start from `state` and add this run's.
 
+Batches come from `iter_batches(records, max_records=...,
+max_bytes=..., request_bytes=queue.admission_request_bytes)`.
+
 Per batch: (1) if `inventories`, `run_stage('precheck', ...)` →
 hits reported `known_inventory`; (2) `run_stage('admit', ...)` on the
 rest; (3) `run_stage('recount', lambda: queue.recount_listing(*[f'i:
 {c}' for c in batch.channel_ids]))` — all batch IDs, precheck hits
-included; (4) update counters; (5) if checkpointing, re-stat the
+included; (4) update counters: each ID outcome under its
+label, `duplicate_in_batch += (number of 'id' records) -
+len(batch.channel_ids)`, `invalid` and `lines` from the records; (5) if
+checkpointing, re-stat the
 stream fd and compare to `state.input` (raise `CheckpointError` on
 change), set `next_offset = batch.end_offset`,
 `next_line = batch.end_line + 1`, add this batch's counts, `save`. After EOF set
-`completed=True` and save. When `stop.requested`, finish the current
-batch, save, and return `interrupted=True`. `StageExhausted`, or any other
-`Exception` a stage raises (fatal errors re-raised by `run_stage`):
-log it with the stage name and return status 1 without saving.
-`CancelledError` is not caught. Pass `should_stop=lambda: stop.requested` to
+`completed=True`, save, and return status 3 if the cumulative
+`stats['invalid'] > 0`, else 0. When `stop.requested`, finish the current
+batch, save, and return `interrupted=True`. Wrap only the `run_stage(...)`
+calls in `try/except`: `StageExhausted` or any other `Exception` they
+raise (fatal errors re-raised by `run_stage`) is logged with the stage
+name and returns status 1 without saving. `CheckpointError` from the
+re-stat and `CheckpointSaveError` from `save` are outside that
+`try` and propagate to `cmd_add`. `CancelledError` is not caught. Pass
+`should_stop=lambda: stop.requested` to
 every `run_stage`; `StageAbandoned` → return status 130 without saving
 the in-flight batch. Progress line to `progress` at most every
 `progress_interval`: lines, records, added, skipped by reason,
@@ -666,7 +693,8 @@ invalid, retries, records/s, committed line/offset. Never print IDs.
 - `test_only_skips_and_invalid_completes_with_status_3` (Review Focus
   4) and `..._status_0_when_no_invalid`.
 - `test_replay_after_crash_before_save` (Review Focus 2: patch
-  `CheckpointStore.save` to raise on batch 2; rerun with resume; batch
+  `CheckpointStore.save` to raise `CheckpointSaveError` on batch 2; rerun with
+  resume; batch
   2 IDs report `'scheduled'`, scores unchanged, counts consistent).
 - `test_recount_failure_replayed`: make `recount_listing` raise
   `redis.exceptions.ResponseError('ERR boom')` once; status 1, checkpoint at
@@ -682,6 +710,9 @@ invalid, retries, records/s, committed line/offset. Never print IDs.
 - `test_resume_of_completed_checkpoint_status_3_when_invalid_recorded`
   and `..._status_0_when_clean`: no Redis calls made.
 - `test_fatal_stage_error_returns_1_without_save`.
+- `test_duplicates_counted_once_per_extra_record`: a batch with
+  `A, A, B` gives `processed == 3`, `duplicate_in_batch == 1`, and
+  `sum(classifications.values()) == 3`.
 - `test_bounded_memory_shape`: 50,000 IDs with `max_records=1000`;
   assert the runner never holds more than one `Batch` (patch
   `iter_batches` to count live batches with a weakref set).
@@ -725,20 +756,22 @@ class ChannelImportSettings(BaseSettings):
             redis_slowdown_settings().max_wait_seconds, gt=0)
     progress_interval_seconds: float = Field(5.0, gt=0)
     # model_validator(mode='after') enforces:
-    #  inventories -> ids_only; checkpoint/resume -> file and ids_only;
-    #  resume -> checkpoint
+    #  inventories -> ids_only; file -> ids_only;
+    #  checkpoint/resume -> file and ids_only; resume -> checkpoint
 ```
 
 argparse adds `--file`, `--ids-only`, `--known-scope
 {queue,inventories}`, `--checkpoint`, `--resume`. `cmd_add` reads every
 new field with `getattr(ns, name, None)` (existing tests build
 `argparse.Namespace(keys=..., priority=..., source=...)` without
-them), first rejects `--file` together with positional keys (exit 2),
+them), first rejects `--file` or `--ids-only` together with
+positional keys (exit 2; `--ids-only` reads `--file` or stdin),
 then builds `ChannelImportSettings(**{k: v for k, v in raw.items() if
 v is not None})` and maps `ValidationError` to stderr + exit 2.
 Around the store and runner calls, `cmd_add` maps `CheckpointError`
 (from `acquire`, `validate_resume` or `save`) to a stderr message +
-exit 2 and `asyncio.CancelledError` to exit 130. With `--checkpoint`
+exit 2, `CheckpointSaveError` to a stderr message + exit 1, and
+`asyncio.CancelledError` to exit 130. With `--checkpoint`
 it builds the starting state with `new_state(file_identity(fd, path),
 ..., backend_digest=backend_digest(queue._redis, KEY_PREFIX))`, or
 uses the state from `acquire(resume=True)` after `validate_resume`.
@@ -746,11 +779,13 @@ uses the state from `acquire(resume=True)` after `validate_resume`.
 - [ ] **Step 1: Failing tests** in `TestAddCommand` / new
 `TestAddIdsOnly`:
 - `test_inventories_requires_ids_only` → 2;
+  `test_file_requires_ids_only` → 2; `test_ids_only_with_keys` → 2;
+  `test_checkpoint_save_failure_exits_1`;
   `test_checkpoint_requires_file`, `test_resume_requires_checkpoint`,
   `test_file_and_keys_exclusive` → 2.
 - `test_compressed_file_rejected` for gzip/bzip2/xz/zstd magic bytes,
   message names the format → 2; `test_non_regular_file_rejected`
-  (`os.mkfifo` path) → 2.
+  (`os.mkfifo` path, must not hang) → 2.
 - `test_ids_only_file_admits` (fakeredis) and
   `test_ids_only_stdin_streams` (no checkpoint).
 - `test_summary_prints_processed_then_added`: stdout starts with
@@ -777,7 +812,12 @@ uses the state from `acquire(resume=True)` after `validate_resume`.
   `'processed 4 input(s):'`.
 - [ ] **Step 2: Run; expect failures.**
 - [ ] **Step 3: Implement.** In `cmd_add`, the `--ids-only` path opens
-`--file` (or `sys.stdin.buffer`) in binary, runs the validation, builds
+`--file` with `os.open(path, os.O_RDONLY | os.O_NONBLOCK)`, `fstat`s
+it and requires `S_ISREG` before `os.fdopen(fd, 'rb')` (a FIFO would
+block a plain `open`), checks the magic bytes with `os.pread`; or it
+uses `sys.stdin.buffer`. It creates a `StopFlag`, installs the SIGINT
+handler and removes it with `loop.remove_signal_handler` in a
+`finally`, builds
 `ImportOptions`/`CheckpointStore`, calls `run_id_import`, then prints
 `_write_classification_report(result.classifications, total=sum(
 result.classifications.values()), header='processed')`, then
@@ -786,8 +826,10 @@ report from `result.cumulative.classifications` under the header
 `cumulative processed` followed by `(added is a lower bound on
 insertions by this import)`. It returns `ImportResult.exit_status`.
 The legacy path keeps its loop but iterates
-a generator and passes `header='processed'`. Install the SIGINT
-handler with `loop.add_signal_handler` only for the `--ids-only` path.
+a generator and passes `header='processed'`. The SIGINT handler is
+installed only for the `--ids-only` path. Add `known_inventory`,
+`orphan` and `duplicate_in_batch` to `_ordered_classification_keys`'s
+fixed key list so they print in a stable place.
 - [ ] **Step 4: Run all CLI tests; expect PASS.** Also run
 `uv run python -m unittest discover -s tests/unit` (no regressions).
 - [ ] **Step 5: Commit** `feat: resumable --ids-only add for
