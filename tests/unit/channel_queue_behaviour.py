@@ -127,6 +127,36 @@ class ChannelQueueBehaviour(unittest.IsolatedAsyncioTestCase):
             await self.queue.pop_scheduled(10, now=time.time()), [],
         )
 
+    async def test_iter_scheduled_hides_popped_channels(self) -> None:
+        now: float = time.time()
+        await self.queue.enqueue_scheduled(
+            ID_A, source='test', priority=True,
+        )
+        listed: list[str] = [
+            member async for member, _due in self.queue.iter_scheduled(0)
+        ]
+        self.assertEqual(listed, [MEMBER_A])
+        self.assertEqual(
+            await self.queue.pop_scheduled(10, now=now), [ID_A],
+        )
+        # A popped channel is out with a worker: the Redis queue walks
+        # the zset, which the pop removed it from, and the server must
+        # skip it too.
+        self.assertEqual(
+            [member async for member, _due in self.queue.iter_scheduled(0)],
+            [],
+        )
+        progress: ChannelScrapeProgress = (
+            await self.queue.get_scrape_progress(ID_A, existing=False)
+        )
+        await self.queue.update_tier(
+            ID_A, sub_count=5_000, now=now, progress=progress,
+        )
+        self.assertEqual(
+            [member async for member, _due in self.queue.iter_scheduled(0)],
+            [MEMBER_A],
+        )
+
     async def test_partial_scrape_retried_then_capped(self) -> None:
         now: float = time.time()
         await self.queue.enqueue_scheduled(

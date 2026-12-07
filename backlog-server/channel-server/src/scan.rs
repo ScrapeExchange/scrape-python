@@ -13,7 +13,7 @@
 //! so the reply is a point-in-time count, not an atomic one.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
 
 use backlog_core::resp::Value;
@@ -145,6 +145,17 @@ impl MetaField {
     }
 }
 
+/// What `ITERSTATE` filters out on its way through a state.
+#[derive(Clone, Default)]
+pub struct IterFilter {
+    /// Only records whose tier is this one.
+    pub tier: Option<u8>,
+    /// Only records whose `checked_at` is older than this.
+    pub checked_before: Option<u32>,
+    /// Channels a worker holds a lease on; skipped for `Scheduled`.
+    pub leased: HashSet<ChannelId>,
+}
+
 /// One scan's task, detached from the owner.
 pub struct ScanJob {
     view: ScanView,
@@ -156,8 +167,7 @@ enum ScanTask {
         state: State,
         cursor: Cursor,
         count: usize,
-        tier: Option<u8>,
-        checked_before: Option<u32>,
+        filter: IterFilter,
         fields: Vec<String>,
     },
     TopState {
@@ -202,8 +212,7 @@ impl ScanJob {
         state: State,
         cursor: Cursor,
         count: usize,
-        tier: Option<u8>,
-        checked_before: Option<u32>,
+        filter: IterFilter,
         fields: Vec<String>,
     ) -> ScanJob {
         ScanJob {
@@ -212,8 +221,7 @@ impl ScanJob {
                 state,
                 cursor,
                 count,
-                tier,
-                checked_before,
+                filter,
                 fields,
             },
         }
@@ -303,17 +311,10 @@ impl ScanJob {
                 state,
                 cursor,
                 count,
-                tier,
-                checked_before,
+                filter,
                 fields,
             } => ScanOutcome::Reply(iter_state(
-                view,
-                state,
-                &cursor,
-                count,
-                tier,
-                checked_before,
-                &fields,
+                view, state, &cursor, count, &filter, &fields,
             )),
             ScanTask::TopState {
                 state,
@@ -347,8 +348,7 @@ fn iter_state(
     state: State,
     cursor: &Cursor,
     count: usize,
-    tier: Option<u8>,
-    checked_before: Option<u32>,
+    filter: &IterFilter,
     fields: &[String],
 ) -> Value {
     if count == 0 {
@@ -369,7 +369,12 @@ fn iter_state(
             if rec.state != state {
                 return true;
             }
-            if let Some(tier) = tier {
+            // A leased channel is out with a worker: the Redis-backed
+            // queue lists the zset, which a pop removes from.
+            if state == State::Scheduled && filter.leased.contains(&id) {
+                return true;
+            }
+            if let Some(tier) = filter.tier {
                 if rec.tier != tier {
                     return true;
                 }
@@ -382,7 +387,7 @@ fn iter_state(
                     return true;
                 }
             }
-            if let Some(ts) = checked_before
+            if let Some(ts) = filter.checked_before
                 && rec.checked_at != 0
                 && rec.checked_at >= ts
             {

@@ -994,8 +994,16 @@ impl Owner {
                 state,
                 cursor,
                 count,
-                tier,
-                checked_before,
+                crate::scan::IterFilter {
+                    tier,
+                    checked_before,
+                    leased: self
+                        .leases
+                        .snapshot()
+                        .into_iter()
+                        .map(|(id, _, _, _)| id)
+                        .collect(),
+                },
                 fields,
             )),
             Request::TopState {
