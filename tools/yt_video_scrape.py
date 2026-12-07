@@ -940,7 +940,7 @@ async def _scrape_one_queued(
       bot_detection / channel_state) retry up to
       ``video_transient_max_attempts`` with ``bump_attempts``
       between each; exhaustion marks FAILED, except channel_state,
-      which leaves the video to its lease because an outage of the
+      which returns the video to the queue because an outage of the
       channel state says nothing about the video.
     - An upcoming reason goes through
       :func:`~scrape_exchange.youtube.upcoming.defer_upcoming`:
@@ -1119,14 +1119,16 @@ async def _scrape_one_queued(
                     )
                 elif reason == 'channel_state':
                     # The video was not saved (nothing to classify or
-                    # upload) and the outage says nothing about it.
-                    # Leave it leased; the lease expires and the
-                    # queue hands it out again. Never mark FAILED.
+                    # upload) and the outage says nothing about it:
+                    # never mark it FAILED. Return it to the queue so
+                    # it is scraped again later (the Redis queue has
+                    # no leases, so leaving it would lose it).
                     logging.warning(
-                        'Channel state unavailable; leaving the '
-                        'video to its lease',
+                        'Channel state unavailable; returning the '
+                        'video to the queue',
                         extra={'video_id': video_id},
                     )
+                    await queue.return_to_queue(video_id)
                     return
                 continue
             if reason == 'upcoming':

@@ -376,6 +376,25 @@ class TestPop(_RedisQueueTestBase):
         self.assertFalse(entry.channel.channel_is_verified)
 
 
+class TestReturnToQueue(_RedisQueueTestBase):
+    '''The Redis queue has no leases: a popped video given up without
+    a verdict must be re-added, or it is lost.'''
+
+    async def test_popped_video_is_popped_again(self) -> None:
+        await self.queue.enqueue('dQw4w9WgXcQ', source='yt')
+        self.assertEqual(await self.queue.pop(1), ['dQw4w9WgXcQ'])
+        self.assertEqual(await self.queue.pop(1), [])
+        await self.queue.return_to_queue('dQw4w9WgXcQ')
+        self.assertEqual(await self.queue.pop(1), ['dQw4w9WgXcQ'])
+
+    async def test_completed_video_is_not_revived(self) -> None:
+        await self.queue.enqueue('dQw4w9WgXcQ', source='yt')
+        await self.queue.pop(1)
+        await self.queue.complete('dQw4w9WgXcQ')
+        await self.queue.return_to_queue('dQw4w9WgXcQ')
+        self.assertEqual(await self.queue.pop(1), [])
+
+
 class TestComplete(_RedisQueueTestBase):
 
     async def test_complete_removes_queue_and_meta(

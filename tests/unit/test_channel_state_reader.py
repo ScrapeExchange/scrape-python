@@ -393,6 +393,7 @@ class TestVideoFailsClosed(unittest.IsolatedAsyncioTestCase):
             )
         queue.bump_attempts.assert_awaited_once()
         queue.mark.assert_not_called()
+        queue.return_to_queue.assert_awaited_once_with(VIDEO_ID)
 
 
 class TestRssReader(unittest.IsolatedAsyncioTestCase):
