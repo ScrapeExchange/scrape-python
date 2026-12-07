@@ -24,6 +24,9 @@ from typing import Any
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from scrape_exchange.channel_scrape_queue import (
+    parse_channel_priority_queues,
+)
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.youtube.privacy import (
     ChannelSize,
@@ -95,6 +98,14 @@ class VerifySettings(BaseSettings):
         default=DEFAULT_CHANNEL_VIEWS_PER_SUBSCRIBER,
         description='CHANNEL_VIEWS_PER_SUBSCRIBER.',
     )
+    channel_priority_queues: str = Field(
+        default='7:1000000,30:100000,90:10000,180:1000,365:0',
+        description=(
+            'CHANNEL_PRIORITY_QUEUES as the server was started with; '
+            'its tier count is what every tier is checked against, '
+            'including an empty one in the middle.'
+        ),
+    )
 
 
 def _pairs(reply: Any) -> dict[str, Any]:
@@ -123,6 +134,11 @@ def _text(value: Any) -> str | None:
     return value.decode() if isinstance(value, bytes) else str(value)
 
 
+def configured_tiers(settings: VerifySettings) -> int:
+    '''The tier count the server was started with.'''
+    return len(parse_channel_priority_queues(settings.channel_priority_queues))
+
+
 def _size(
     subscriber_count: Any, view_count: Any, settings: VerifySettings,
 ) -> ChannelSize:
@@ -137,14 +153,13 @@ def _size(
 
 
 def tier_queued_equation(
-    report: dict[str, Any], counts: dict[str, Any],
+    report: dict[str, Any], counts: dict[str, Any], *, tiers: int,
 ) -> Check:
     '''Server queued count per tier equals the export's expected count,
     and equals the breakdown's zset + spread + zset-only terms.'''
     expected: dict[str, Any] = report.get('expected', {})
     breakdown: dict[str, Any] = report.get('tier_breakdown', {})
     problems: list[str] = []
-    tiers: int = len(breakdown)
     for tier in range(tiers):
         want: int = _int(expected.get(f'tier:{tier}', 0))
         got: int = _int(counts.get(f'tier:{tier}', 0))
@@ -195,13 +210,13 @@ def terminal_counts_per_state(
 
 def schedule_entries_equal_queued(
     report: dict[str, Any], stats: dict[str, Any], *,
-    leased: bool = False,
+    tiers: int, leased: bool = False,
 ) -> Check:
     '''SCHEDSTATS live = queued count + leased, per tier. Right after an
     import nothing is leased, so *leased* must be zero.'''
     expected: dict[str, Any] = report.get('expected', {})
     problems: list[str] = []
-    for tier in range(len(report.get('tier_breakdown', {}))):
+    for tier in range(tiers):
         want: int = _int(expected.get(f'tier:{tier}', 0))
         live: int = _int(stats.get(f'tier:{tier}:live', 0))
         held: int = _int(stats.get(f'tier:{tier}:leased', 0))
@@ -222,7 +237,7 @@ def schedule_entries_equal_queued(
         )
     return Check(
         'schedule_entries_equal_queued', True,
-        f'{len(report.get("tier_breakdown", {}))} tiers at zero leases',
+        f'{tiers} tiers at zero leases',
     )
 
 
@@ -428,11 +443,11 @@ async def verify(
     stats: dict[str, Any] = _pairs(
         await server.execute_command('CHANNEL.SCHEDSTATS'),
     )
-    tiers: int = len(report.get('tier_breakdown', {}))
+    tiers: int = configured_tiers(settings)
     checks: list[Check] = [
-        tier_queued_equation(report, counts),
+        tier_queued_equation(report, counts, tiers=tiers),
         terminal_counts_per_state(report, counts),
-        schedule_entries_equal_queued(report, stats),
+        schedule_entries_equal_queued(report, stats, tiers=tiers),
     ]
     pop: Check = await pop_release_sample_per_tier(
         server, tiers=tiers, batch=settings.pop_sample,
@@ -442,7 +457,7 @@ async def verify(
         checks.append(schedule_entries_equal_queued(
             report, _pairs(await server.execute_command(
                 'CHANNEL.SCHEDSTATS',
-            )), leased=True,
+            )), tiers=tiers, leased=True,
         ))
     checks.append(
         await field_sample_compares_listing_resume_and_title(

@@ -126,13 +126,31 @@ def _settings(**overrides: Any) -> verify.VerifySettings:
 class EquationTest(unittest.TestCase):
 
     def test_tier_queued_equation(self) -> None:
-        check = verify.tier_queued_equation(_report(), _counts())
+        check = verify.tier_queued_equation(
+            _report(), _counts(), tiers=2,
+        )
         self.assertTrue(check.ok, check.detail)
         broken = _counts()
         broken['tier:1'] = 0
-        check = verify.tier_queued_equation(_report(), broken)
+        check = verify.tier_queued_equation(_report(), broken, tiers=2)
         self.assertFalse(check.ok)
         self.assertIn('tier 1', check.detail)
+
+    def test_empty_middle_tier_is_still_checked(self) -> None:
+        report: dict[str, Any] = {
+            'expected': {'tier:0': 1, 'tier:2': 1},
+            'tier_breakdown': {
+                '0': {'in_zset': 1, 'no_zset': 0, 'zset_only': 0},
+                '2': {'in_zset': 1, 'no_zset': 0, 'zset_only': 0},
+            },
+        }
+        counts: dict[str, Any] = {'tier:0': 1, 'tier:2': 0}
+        self.assertFalse(
+            verify.tier_queued_equation(report, counts, tiers=3).ok,
+        )
+        self.assertTrue(
+            verify.tier_queued_equation(report, counts, tiers=2).ok,
+        )
 
     def test_terminal_counts_per_state(self) -> None:
         check = verify.terminal_counts_per_state(_report(), _counts())
@@ -144,15 +162,17 @@ class EquationTest(unittest.TestCase):
         self.assertIn('state:low_subs', check.detail)
 
     def test_schedule_entries_equal_queued(self) -> None:
-        check = verify.schedule_entries_equal_queued(_report(), _stats())
+        check = verify.schedule_entries_equal_queued(
+            _report(), _stats(), tiers=2,
+        )
         self.assertTrue(check.ok, check.detail)
         leased = verify.schedule_entries_equal_queued(
-            _report(), _stats(live=2, leased=1),
+            _report(), _stats(live=2, leased=1), tiers=2,
         )
         self.assertFalse(leased.ok)
         self.assertIn('leased 1', leased.detail)
         running = verify.schedule_entries_equal_queued(
-            _report(), _stats(live=2, leased=1), leased=True,
+            _report(), _stats(live=2, leased=1), tiers=2, leased=True,
         )
         self.assertTrue(running.ok, running.detail)
 
