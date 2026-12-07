@@ -11,17 +11,21 @@
 
 pub mod base;
 pub mod blobs;
+pub mod commands;
 pub mod counts;
 pub mod id;
 pub mod leases;
 pub mod manifest;
 pub mod merge;
+pub mod owner;
 pub mod record;
 pub mod schedule;
 pub mod store;
 pub mod wal;
 
+pub use commands::{EnqueueMode, Request, SourceSpec};
 pub use leases::{LeaseToken, Leases, requeue_expired};
+pub use owner::{DEFAULT_LEASE_SECONDS, Owner, OwnerConfig};
 pub use schedule::{NEAR_HEAP_CAP, Schedule, ScheduleConfig};
 
 pub use store::{Channel, MergeDone, MergeJob, Store, StoreConfig, StoreError};

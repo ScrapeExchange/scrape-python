@@ -124,6 +124,11 @@ impl Leases {
         self.leases.get(&id).map(|lease| lease.token)
     }
 
+    /// The tier of *id*'s lease, if it holds one.
+    pub fn tier(&self, id: ChannelId) -> Option<u8> {
+        self.leases.get(&id).map(|lease| lease.tier)
+    }
+
     /// Whether *id* holds a lease.
     pub fn is_leased(&self, id: ChannelId) -> bool {
         self.leases.contains_key(&id)

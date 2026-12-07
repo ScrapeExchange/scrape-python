@@ -193,9 +193,11 @@ impl Schedule {
         Ok(Schedule { config, tiers })
     }
 
-    /// Append an entry: `due` is clamped to *now* with the server's
-    /// clock. An entry inside the cursor hour goes to the near segment
-    /// and the heap; a later one goes to its hour file.
+    /// Append an entry: a non-zero `due` is clamped to *now* with the
+    /// server's clock; `due == 0` is kept, so a priority entry sorts
+    /// before every past-due one. An entry inside the cursor hour goes
+    /// to the near segment and the heap; a later one goes to its hour
+    /// file.
     pub fn add(
         &mut self,
         tier: u8,
@@ -211,7 +213,7 @@ impl Schedule {
                     format!("tier {tier} is out of range"),
                 )
             })?;
-        let due: u32 = due.max(now);
+        let due: u32 = if due == 0 { 0 } else { due.max(now) };
         if state.waiting.get(&id) == Some(&(due, seq)) {
             return Ok(());
         }
@@ -612,6 +614,24 @@ mod tests {
     }
 
     #[test]
+    fn zero_due_sorts_before_past_due() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let now: u32 = 5_000;
+        let mut sched: Schedule = open(d.path(), now);
+        // A priority entry (due 0) and an ordinary one due now.
+        sched.add(0, id(1), now, 1, now).unwrap();
+        sched.add(0, id(2), 0, 1, now).unwrap();
+
+        let popped: Vec<(ChannelId, u8)> =
+            sched.pop(&[0], 10, now, &mut always_live, &never_leased);
+        assert_eq!(
+            popped,
+            vec![(id(2), 0), (id(1), 0)],
+            "a due-zero entry did not sort first"
+        );
+    }
+
+    #[test]
     fn future_entries_wait() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let now: u32 = 0;
@@ -653,7 +673,8 @@ mod tests {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let now: u32 = 5_000;
         let mut sched: Schedule = open(d.path(), now);
-        sched.add(0, id(1), 0, 1, now).unwrap();
+        // A non-zero past due is clamped to the server clock.
+        sched.add(0, id(1), 1, 1, now).unwrap();
 
         let too_early: Vec<(ChannelId, u8)> =
             sched.pop(&[0], 10, now - 1, &mut always_live, &never_leased);
