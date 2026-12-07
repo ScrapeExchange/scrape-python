@@ -500,6 +500,24 @@ stated; package `channel_server`, binary `channel-server`.
 
 ### Task 12: Core commands
 
+> **Split for execution (owner OK, after Task 11):** 12a = `owner.rs`,
+> `Request` parsing, `ENQUEUE`, `PROMOTE`, `POP`, `RELEASE`, `TOUCH`;
+> 12b = `GETMETA`/`SETMETA`/`DELMETA`, `GETSTATE`, `MGETMETA`,
+> `COUNTS`, `INFO`, `SCHEDSTATS` and the `AppHandler` impl. Decisions
+> made when porting the enqueue scripts: priority enqueue keeps
+> `due = 0` (the schedule clamps only non-zero dues, so it still sorts
+> before every past-due entry, as today's score 0); `PROMOTE` drops
+> `channel_id`, `listing_bucket`, `resolve_attempts` (an `h:`-only
+> field) and `state` instead of failing on them; `ENQUEUE scheduled`
+> sets a non-terminal, non-`scheduled` record (in practice
+> `pending_resolution`) to `scheduled`, since an entry for it could not
+> be popped otherwise. Review of 12a: schedule files are fsynced only
+> at a checkpoint, so every command that adds a schedule entry must
+> write its `Sched` WAL entry in the same group as the record (else a
+> power loss orphans the channel); tier arguments are validated
+> before anything is written, and a stored out-of-range tier is
+> scheduled in tier 0.
+
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
 **Interfaces:**
