@@ -525,7 +525,15 @@ stated; package `channel_server`, binary `channel-server`.
 > expected-count mismatch `UPDATETIER` writes nothing and leaves the
 > lease (the superseding command already ended it, or expiry
 > requeues); without progress a negative tier is the client's "no
-> subscriber count" signal and runs `RETRYMISSING`.
+> subscriber count" signal and runs `RETRYMISSING`. 14:
+> `MARKPARTIAL` `0` (retries used up) only counts the attempt, as the
+> Lua does, and keeps due, `sched_seq` and the lease: the caller then
+> finishes with `UPDATETIER` (this replaces the Task 14 text below
+> that says the `0` branch clears `HAS_NEXT_DUE`). `MARK` replaces only
+> end-state fields; meta counters (`unavailable_attempts`,
+> `last_not_found`) survive it, and `UNMARK`/`FORCE` clear
+> `unavailable_attempts` as their Lua does. `REAPSOFT` = read-only
+> `soft_due` scan (inline until Task 16) + commits of ≤ 1,000 channels.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
