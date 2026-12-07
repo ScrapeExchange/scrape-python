@@ -2,7 +2,7 @@
 
 Date: 2026-12-06
 Status: proposed; owner decisions recorded 2026-12-07; revised after
-Hermes design review round 1 (2026-12-07)
+Hermes design review rounds 1 and 2 (2026-12-07)
 
 ## Purpose
 
@@ -66,12 +66,21 @@ knowledge from incomplete state.
   in an explicitly channel-ID-only import.
 - No per-channel HTTP requests or filesystem walks in the fast path.
 - No changes to remove, mark, unmark or rescrape semantics.
+- Two small fleet-side fixes ship with this change (see "Queue and
+  worker fixes"): a worker heals a popped member whose metadata has no
+  state, and `promote_to_scheduled` no longer revives a terminal
+  channel.
 
 ## Known-channel policy
 
 Expose `--known-scope queue|inventories`. Preserve `queue` as the
 default for compatibility. Recommend `inventories` for the large-file
 workflow discussed here; the owner approved these semantics.
+
+These scopes apply to the new `--ids-only` path. The retained handle
+and JSON path keeps its existing checks: `_classify_pre_existing`
+reads only the metadata hash, and `enqueue_scheduled` checks only the
+metadata state.
 
 `queue` skips an ID if any of these exact records exists:
 
@@ -107,8 +116,10 @@ Do not silently expand the policy when another inventory is added.
 Neither scope checks `youtube:channel:queue:unresolved` or `h:` handle
 metadata. An ID imported here can therefore also be pending resolution
 under a handle. That converges without a duplicate schedule, because
-`promote_to_scheduled` uses `ZADD NX` on the `i:` member and does not
-overwrite existing metadata. The `queue` scope is exact for `i:`
+`promote_to_scheduled` uses `ZADD NX` on the `i:` member. Today it
+also forces `state='scheduled'` and `handle` onto existing `i:`
+metadata, which can revive a terminal channel; this change fixes that
+(see "Queue and worker fixes"). The `queue` scope is exact for `i:`
 records, not for every alias of a channel.
 
 The exchange Bloom filter must not decide whether a channel is skipped:
@@ -168,14 +179,21 @@ Suggested defaults and enforced bounds:
 | Setting | Default | Bound |
 |---|---:|---:|
 | Records per batch | 1,000 | 1 to 5,000 |
-| Encoded batch bytes | 1 MiB | maximum 4 MiB |
+| Encoded bytes per stage request | 1 MiB | maximum 4 MiB |
 | Input line bytes | 64 KiB | fixed limit |
-| Attempts per backend operation | 4 | initial plus 3 retries |
-| Backend operation timeout | 10 seconds | configurable positive value |
+| Backend timeout per attempt | 30 seconds | configurable positive value |
+| Retry window per stage | 600 seconds | configurable positive value |
 | Progress interval | 5 seconds | configurable positive value |
 
+The retry window defaults to `REDIS_SLOWDOWN_MAX_WAIT_SECONDS`, so the
+importer waits out a Dragonfly reload as long as the rest of the fleet.
+
 Byte limits include serialized request keys and arguments, not just
-input text. Cap read length before allocating an arbitrary input line.
+input text. The cap applies to each stage's request. The inventory
+precheck issues about seven commands per ID, so it is the largest
+stage; the batch builder closes a batch when either the record limit
+or the precheck's encoded size would exceed the cap.
+Cap read length before allocating an arbitrary input line.
 Drain an oversized line in bounded chunks and report it as invalid.
 
 ## Streaming and batching
@@ -213,11 +231,12 @@ Each batch runs in two pipelined stages.
 
 1. **Inventory precheck** (`inventories` scope only). One pipeline of
    `HEXISTS`/`SISMEMBER` calls per ID against the seven inventory keys.
-   IDs found are reported as `known_inventory` and leave the batch.
+   IDs found are reported as `known_inventory` and are not admitted.
    This precheck is not atomic with admission. A channel that an RSS
    or metadata path records between the precheck and admission may be
-   admitted. That is acceptable: the queue checks below stay atomic, so
-   it cannot cause a duplicate schedule. Precheck replies that are
+   admitted. The cost is duplicate crawl work for that channel, not a
+   duplicate queue member or a moved due time: the queue checks below
+   stay atomic. Precheck replies that are
    errors or have the wrong type fail the batch; they never count as
    absence.
 2. **Atomic admission.** A nontransactional pipeline with one short
@@ -229,18 +248,27 @@ Each batch runs in two pipelined stages.
 Register the admission script once with `redis.register_script` and
 call it with `client=pipe`, as `recount_listing` already does.
 `Pipeline.load_scripts` then sends `SCRIPT LOAD` before executing the
-pipeline. Do not queue raw `EVALSHA`: neither redis-py nor
-`BusyRetryPipeline` recovers a `NOSCRIPT` reply in the middle of a
-pipeline.
+pipeline, and `BusyRetryPipeline` restores the script list on replay.
+Do not queue raw `EVALSHA`. A `SCRIPT FLUSH` landing between
+`load_scripts` and the queued calls still yields `NOSCRIPT`; the
+importer treats that as a retryable stage error, and the replay
+reloads the script.
 
 Each script checks only the queue keys: the meta hash, every scheduled
-tier, every terminal-state hash and the tier map. It runs all `TYPE`
-checks before its first write. Then, if no record exists, it writes the
-scheduled member (`ZADD NX`) followed by the initial metadata, the same
-order `_ENQUEUE_NEW_LUA` uses. Check and admission run without another
-Redis command interleaving. Redis script isolation is not rollback, so
-inspect every pipeline reply. Treat any error as unresolved work and
-never advance the checkpoint on it.
+tier, every terminal-state hash and the tier map. Those reads already
+fail on a wrong-typed key before anything is written, so `TYPE` checks
+are needed only for the two keys the script writes: the meta hash and
+the target tier. Both run before the first write. Then, if no record
+exists, it writes the scheduled member (`ZADD NX`) followed by the
+initial metadata, the same order `_ENQUEUE_NEW_LUA` uses. Check and
+admission run without another Redis command interleaving.
+
+Each stage executes its pipeline with `raise_on_error=True`. Any raised
+error makes the whole stage unresolved: the batch is replayed or the
+import stops, and the checkpoint never advances on it. Per-ID results
+are read only from a stage that completed without error. Replaying a
+whole stage is safe because the precheck is read-only and admission is
+idempotent.
 
 Use the existing initial state and scheduling rules: a genuinely new
 channel enters tier zero, due now, or score zero with `--priority`.
@@ -254,22 +282,49 @@ single Redis/Dragonfly database, not Redis Cluster cross-slot scripts.
 
 A partial admission is a scheduled member without metadata. It can
 only happen if the metadata write fails after the `ZADD`, for example
-on OOM, because all type checks run first. That state is benign and
-needs no import-specific recovery. When a worker pops the member,
-`_scrape_one_queued` reads the metadata as empty, and
-`get_scrape_progress` initializes the progress fields with `HSETNX`
-before scraping. On replay the admission script finds the member in its
-tier and reports it as `orphan`, not `new`; it does not rewrite it.
+on OOM, because the type checks run first. `_ENQUEUE_NEW_LUA` has the
+same exposure today. Such a member is not harmless on its own: the
+worker scrapes it, but every commit script requires
+`state='scheduled'`, so the channel then drops out of the queue. The
+worker fix in "Queue and worker fixes" closes this for every enqueue
+path. On replay the admission script finds the member in its tier and
+reports it as `orphan`, not `new`; the importer does not rewrite it.
 Writing metadata first would be worse: metadata without membership is
-skipped as known and never scheduled. Do not auto-repair pre-existing
-orphan records.
+skipped as known and never scheduled.
 
-After admissions, call the existing batched `recount_listing` for all
-candidate members, including IDs reported known on replay. Recounting
-only newly added IDs would miss an insertion accepted just before a
-previous connection failure. The recount script reads current state,
+After admissions, call `recount_listing` for every ID in the batch,
+including `known_inventory` precheck hits and IDs reported known on
+replay. Recounting only newly added IDs would miss an insertion
+accepted just before a lost reply; the ID may meanwhile have become a
+precheck hit. Recounting an ID with no queue record is a no-op.
+The recount script reads current state,
 so it must remain safe if a worker has already processed the channel.
 Do not acknowledge the batch locally until both stages succeed.
+
+## Queue and worker fixes
+
+Both ship with this change and get their own tests.
+
+**Worker heals a stateless popped member.** In `get_scrape_progress`,
+in the same transaction as its existing `HSETNX` calls, also
+`HSETNX` `state='scheduled'`, `channel_id` and `created_at` (now).
+`get_scrape_progress` runs only for a member just popped from a
+scheduled tier, so `scheduled` is the correct state. On a normal
+record every field already exists and nothing changes. When the state
+was missing, log a warning with the channel ID and count it, so drift
+stays visible. After this, the scrape's commit (`update_tier`,
+`mark_partial`, `requeue_interrupted`) succeeds and the channel is
+rescheduled normally.
+
+**`promote_to_scheduled` leaves an existing `i:` record alone.** Move
+the destination write into one Lua script. If the `i:` metadata has a
+state, the channel is in any scheduled tier, or it is in a terminal
+hash, the script removes the `h:` unresolved member and its metadata,
+sets `handle` only with `HSETNX`, and does not `ZADD` or change
+`state`. Otherwise it keeps today's behavior: `ZADD NX`, force
+`channel_id`, `handle` and `state='scheduled'`, and `HSETNX` the
+carried fields. The channel-state server's `PROMOTE` port must follow
+the same rule; record that in its plan.
 
 The interface should later admit a channel-server implementation, but
 this design neither changes its protocol nor assumes that cross-store
@@ -335,37 +390,46 @@ backups and persistence remain the queue backend's responsibility.
 
 ## Failure handling and operator output
 
-Each retry class has one owner:
+The importer owns the overall wait; the shared client's retries run
+inside each attempt.
 
-- **BUSY/LOADING** (a Dragonfly reload): the shared client's
-  `BusyRetryPipeline`, unchanged. Replaying a pipeline is safe because
-  admission and recount are idempotent.
-- **Operation timeout**: the importer. It wraps each stage's pipeline
-  `execute()` in `asyncio.wait_for` with the configured backend
-  operation timeout. That bounds the shared client's internal waits
-  without changing `socket_timeout` for other callers. A timed-out
-  stage has an unknown outcome and is replayed.
-- **Connection errors and operation timeouts**: the importer retries
-  the whole stage up to the attempt limit, with jittered backoff of
-  about 1, 2 and 4 seconds.
+- **Per attempt**: the importer wraps each stage in `asyncio.wait_for`
+  with the per-attempt timeout. For admission and precheck that is the
+  pipeline `execute()`; for the recount it is the whole
+  `recount_listing(...)` coroutine, which builds its own pipeline.
+  Inside an attempt, `BusyRetryPipeline` and the pool keep their
+  BUSY/LOADING and checkout waits until the timeout cancels them.
+  `socket_timeout` is not changed for other callers.
+- **After a failed attempt**: on a timeout, cancellation or connection
+  error, call `await redis.connection_pool.disconnect()` before the
+  next attempt. The client has a single connection, and a cancelled
+  pipeline may leave unread replies on it; disconnecting guarantees the
+  next stage never reads a shifted reply.
+- **Retryable errors**: connection errors, attempt timeouts, BUSY and
+  LOADING replies that escape the client, and `NOSCRIPT`. The importer
+  replays the whole stage with jittered exponential backoff starting
+  near 1 second and capped at 30 seconds, until the retry window
+  (default 600 seconds) is used up.
 
 Do not retry invalid settings, authentication, permissions, wrong key
 types or malformed script replies as outages. On exhaustion, stop with
 the last acknowledged checkpoint untouched.
 
 On the first interrupt stop reading and attempt to finish and save
-the current bounded batch. If that cannot finish within the operation
-budget, leave the prior checkpoint. A second interrupt exits promptly;
+the current bounded batch. If that cannot finish within one attempt
+timeout, leave the prior checkpoint. A second interrupt exits promptly;
 replay is safe. Report an interrupted exit status.
 
 Print periodic progress to stderr: physical lines, acknowledged
 records, added, skipped by reason, invalid, retries, records/second,
 and the last committed line/byte position. Do not log each known ID.
-Keep the existing stdout summary headings and define them as per-run
-counts. `added` means admissions acknowledged by a reply in this run.
-`skipped ... already known` includes IDs this run found existing,
-including ones a lost reply had already admitted on an earlier attempt
-or run. For `--checkpoint` runs, the summary also prints the
+Keep the existing stdout summary layout as per-run counts, with one
+wording change: the first line becomes `processed N input(s)`, as in
+`cmd_import`, instead of `added N input(s)`. `added` means IDs this
+run's admission stage reported `new`. `skipped ... already known`
+includes IDs this run found existing, including ones a lost reply had
+already admitted on an earlier attempt or run.
+For `--checkpoint` runs, the summary also prints the
 cumulative counters from the checkpoint and states that `added` is a
 lower bound on insertions made by this import.
 
@@ -438,21 +502,35 @@ under `tests/integration`; exercise real Lua, not only mocked calls.
   `promote_to_scheduled` on the same channel (integration, real Lua).
 - The admission script is loaded through the pipeline after
   `SCRIPT FLUSH` (no `NOSCRIPT` failure).
-- A member without metadata reports `orphan` on replay and is
-  initialized and scraped by a worker pop.
+- A member without metadata reports `orphan` on replay; after a worker
+  pops and scrapes it, the channel is scheduled again (or terminal),
+  with a heal warning logged and counted.
+- `promote_to_scheduled` onto a terminal, stateful or tier-member `i:`
+  record leaves its state, tier and score unchanged and removes the
+  `h:` entry; onto a new `i:` it behaves as before.
+- After an attempt timeout on the single connection, the next stage
+  receives correct replies (integration, stalled backend).
+- A `SCRIPT FLUSH` between script load and execution replays the stage.
+- A stage with one failing reply is replayed as a whole and does not
+  advance the checkpoint.
+- The importer survives a simulated reload longer than one attempt
+  timeout but shorter than the retry window.
+- Recount covers precheck hits, so a lost-reply admission that became
+  an inventory hit before replay still gets its listing bucket.
+- The stdout summary prints `processed`, then `added` and `skipped`.
 - A checkpoint offset that is not on a line boundary is rejected.
 - `channel_no_country` and `channels_with_category_counts` presence
   skip under `inventories`; a wrong-type inventory key fails the batch.
 - `--known-scope inventories` without `--ids-only` exits 2; handle
   input without it is still enqueued as unresolved.
 - Compressed (by magic bytes) and non-regular inputs are rejected.
-- An operation timeout bounds a stalled backend and the stage replays.
+- An attempt timeout bounds a stalled backend and the stage replays.
 
 Run a local benchmark against the old sequential path with all-known,
 all-new and mixed inputs. Compare records/second, backend request count,
 Redis commands per ID (precheck and script), server command latency and
-incremental importer RSS. Use an isolated
-backend; no production write/load test without owner approval. Target
+incremental importer RSS. Use an isolated backend;
+no production write/load test without owner approval. Target
 at least a fivefold throughput improvement for all-known input, and
 less than 5 MiB RSS growth when increasing input from one million to
 ten million fixed-size IDs at the same batch settings. Treat these as
@@ -461,9 +539,11 @@ acceptance targets to validate, not measured results.
 ## Scope and rollout
 
 Modify the add input path and queue admission API, with small helpers
-for bounded input and checkpoint persistence. Do not rewrite the CLI
-module wholesale, migrate unrelated command settings, change queue
-states, or start a new service.
+for bounded input and checkpoint persistence, plus the two fixes in
+"Queue and worker fixes". Do not rewrite the CLI module wholesale,
+migrate unrelated command settings, change queue states, or start a
+new service. The worker fix changes the channel scraper, so it rolls
+out with a normal scraper deploy.
 
 `import` may reuse the streaming reader, but its destructive `--replace`
 mode is not resumable in this scope. Never re-run clearing operations
@@ -484,3 +564,7 @@ the existence of this document.
 - "Previously seen" means the retained inventories listed above. A
   durable lifetime seen ledger is out of scope and remains separate
   fleet work, for example in the channel-state server.
+- A popped scheduled member without a state is healed by the worker
+  (`get_scrape_progress`), for every enqueue path.
+- `promote_to_scheduled` stops reviving terminal or existing `i:`
+  records, fixed in this change.
