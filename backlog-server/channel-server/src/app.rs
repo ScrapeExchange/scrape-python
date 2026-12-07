@@ -41,12 +41,19 @@ pub fn spawn_owner(
     let handle: tokio::task::JoinHandle<()> = tokio::spawn(async move {
         let mut owner: Owner = owner;
         set_snapshot(&cached, &owner);
+        // The INFO section is rebuilt at most once per clock second:
+        // building it walks the lease table.
+        let mut snapshot_at: u32 = now_seconds();
         while let Some((args, reply)) = rx.recv().await {
+            let now: u32 = now_seconds();
             let value: Value = match Request::parse(&args) {
-                Ok(request) => owner.handle(request, now_seconds()),
+                Ok(request) => owner.handle(request, now),
                 Err(text) => error_reply(text),
             };
-            set_snapshot(&cached, &owner);
+            if now != snapshot_at {
+                set_snapshot(&cached, &owner);
+                snapshot_at = now;
+            }
             let _ = reply.send(value);
         }
     });
