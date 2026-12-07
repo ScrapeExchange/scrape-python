@@ -2773,12 +2773,13 @@ class TestParkedRecords(_RedisQueueTestBase):
             extra={'subscriber_count': '50'},
         )
         await self.queue.mark('i:UCb', state=ChannelState.LOW_SUBS)
-        entries: list[tuple[str, str | None]] = (
-            await self.queue.iter_parked(ChannelState.LOW_SUBS)
-        )
-        found: dict[str, dict] = {
-            member: json.loads(raw) for member, raw in entries
-        }
+        entries: list[tuple[str, dict[str, Any]]] = [
+            (member, record)
+            async for member, record in self.queue.iter_parked(
+                ChannelState.LOW_SUBS,
+            )
+        ]
+        found: dict[str, dict[str, Any]] = dict(entries)
         self.assertEqual(set(found), {'i:UCa', 'i:UCb'})
         self.assertEqual(found['i:UCa']['subscriber_count'], '50')
 

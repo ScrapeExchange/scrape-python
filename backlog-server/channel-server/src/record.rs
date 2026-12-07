@@ -1381,4 +1381,49 @@ mod tests {
         };
         assert_eq!(listing_bucket(&terminal), None);
     }
+
+    #[test]
+    fn every_python_field_is_mapped() {
+        let mapped: &'static str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fields_mapped.txt"
+        ));
+        let derived: &'static str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fields_derived.txt"
+        ));
+        let names = |text: &'static str| -> Vec<&'static str> {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        for name in names(mapped) {
+            let record_field: bool =
+                FIELD_MAP.iter().any(|(key, _)| *key == name);
+            assert!(
+                record_field || BLOB_FIELDS.contains(&name),
+                "unmapped Python field {name}"
+            );
+        }
+        for name in names(derived) {
+            assert!(
+                RESERVED_FIELDS.contains(&name)
+                    || DERIVED_FIELDS.contains(&name),
+                "derived Python field {name}"
+            );
+        }
+        let declared: Vec<&'static str> = RESERVED_FIELDS
+            .iter()
+            .chain(DERIVED_FIELDS.iter())
+            .copied()
+            .collect();
+        let listed: Vec<&'static str> = names(derived);
+        for name in declared {
+            assert!(
+                listed.contains(&name),
+                "declared field {name} missing from fields_derived.txt"
+            );
+        }
+    }
 }

@@ -59,8 +59,8 @@ class TestSelection(unittest.TestCase):
 
     def test_parse_skips_handle_members(self) -> None:
         entries: list[LowSubsEntry] = parse_low_subs_entries([
-            ('h:@x', '{}'),
-            ('i:UCa', '{"subscriber_count": "50"}'),
+            ('h:@x', {}),
+            ('i:UCa', {'subscriber_count': '50'}),
         ])
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].channel_id, 'UCa')
@@ -68,21 +68,21 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(entries[0].subscriber_count, 50)
 
     def test_parse_bad_records(self) -> None:
-        raw: str | None
-        for raw in (
-            'not json', None, '[]', '{"checked_at": "soon"}',
+        record: dict[str, object]
+        for record in (
+            {}, {'checked_at': 'soon'}, {'subscriber_count': 'n/a'},
         ):
             entries: list[LowSubsEntry] = parse_low_subs_entries(
-                [('i:UCb', raw)],
+                [('i:UCb', record)],
             )
-            self.assertEqual(len(entries), 1, raw)
-            self.assertIsNone(entries[0].subscriber_count, raw)
-            self.assertIsNone(entries[0].checked_at, raw)
+            self.assertEqual(len(entries), 1, record)
+            self.assertIsNone(entries[0].subscriber_count, record)
+            self.assertIsNone(entries[0].checked_at, record)
 
     def test_parse_reads_views_and_checked_at(self) -> None:
         entries: list[LowSubsEntry] = parse_low_subs_entries([(
             'i:UCc',
-            '{"view_count": "1200", "checked_at": 900000}',
+            {'view_count': '1200', 'checked_at': 900000},
         )])
         self.assertEqual(entries[0].view_count, 1200)
         self.assertEqual(entries[0].checked_at, 900000.0)

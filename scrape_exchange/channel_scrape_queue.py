@@ -13,6 +13,7 @@ import math
 import random
 import time
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Self
 
@@ -25,6 +26,12 @@ from pydantic_settings import (
 
 
 KEY_PREFIX: str = 'youtube:channel'
+
+# Redis set of channel IDs the channel re-check moved out of
+# ``low_subs``; the video re-check releases their ``.low_subs``
+# videos. It lives here so the queue can write it without importing
+# the re-check module (which imports this one).
+LOW_SUBS_RELEASED_KEY: str = f'{KEY_PREFIX}:low_subs_released'
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -56,6 +63,19 @@ _LISTING_FIELDS: frozenset[str] = frozenset({
     'state', 'successful_scrapes', VIDEO_IDS_ENUMERATED_FIELD,
     'last_attempt_at',
 })
+
+
+def _parked_record(raw: str | None) -> dict[str, Any]:
+    '''The JSON record of a parked member; ``{}`` when it is missing,
+    not JSON or not a JSON object.'''
+    if not raw:
+        return {}
+    try:
+        record: Any = json.loads(raw)
+    except ValueError:
+        return {}
+    return record if isinstance(record, dict) else {}
+
 
 _RECOUNT_LISTING_LUA: str = '''
 -- Move one channel to its current listing bucket in the counts hash.
@@ -788,6 +808,10 @@ class ChannelScrapeQueue(ABC):
     2026-05-18-channel-scrape-queue.md).
     '''
 
+    #: Backend name: ``'redis'`` today, ``'server'`` for the
+    #: channel-state server client.
+    backend: str
+
     @abstractmethod
     async def enqueue_unresolved(
         self,
@@ -827,6 +851,16 @@ class ChannelScrapeQueue(ABC):
     async def pop_scheduled(
         self, batch: int, *, now: float,
     ) -> list[str]: ...
+
+    @abstractmethod
+    async def get_scrape_progress(
+        self, channel_id: str, *, existing: bool,
+    ) -> ChannelScrapeProgress: ...
+
+    @abstractmethod
+    async def touch(self, channel_id: str) -> bool:
+        '''Renew the scrape lease when the backend has one. The Redis
+        backend has no leases, so it always returns ``True``.'''
 
     @abstractmethod
     async def promote_to_scheduled(
@@ -955,9 +989,43 @@ class ChannelScrapeQueue(ABC):
     def tier_for_sub_count(self, sub_count: int) -> int: ...
 
     @abstractmethod
-    async def iter_parked(
+    def topic_tier(self, sub_count: int | None = None) -> int: ...
+
+    @abstractmethod
+    async def count_listing(self) -> dict[tuple[int, str], int]: ...
+
+    @abstractmethod
+    async def mark_low_subs_released(self, channel_id: str) -> None: ...
+
+    @abstractmethod
+    def iter_parked(
         self, state: ChannelState,
-    ) -> list[tuple[str, str | None]]: ...
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        '''The ``(member, record)`` pairs parked in *state*.
+
+        Moving members while the backend walks its pages could skip or
+        repeat some of them, so every caller that moves members must
+        first collect the iterator into a list.
+        '''
+
+    @abstractmethod
+    async def top_parked(
+        self,
+        state: ChannelState,
+        n: int,
+        *,
+        checked_before: float,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        '''Up to *n* parked records due for a re-check, in the same
+        order as ``low_subs_recheck.select_due``: never-checked first,
+        then the largest subscriber count, unknown counts last.'''
+
+    @abstractmethod
+    def iter_scheduled(
+        self, tier: int,
+    ) -> AsyncIterator[tuple[str, float]]:
+        '''The ``(member, due)`` pairs in the scheduled queue of
+        *tier*.'''
 
     @abstractmethod
     async def update_parked_record(
@@ -997,6 +1065,8 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
     atomic semantics via Lua scripts where state transitions
     cross multiple keys.
     '''
+
+    backend: str = 'redis'
 
     def __init__(
         self,
@@ -1071,6 +1141,16 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         if sub_count is None:
             return topic_index
         return min(topic_index, self._tier_for_sub_count(sub_count))
+
+    async def touch(self, channel_id: str) -> bool:
+        '''The Redis queue holds no leases, so a touch is always a
+        successful no-op.'''
+        return True
+
+    async def mark_low_subs_released(self, channel_id: str) -> None:
+        '''Record that *channel_id* left ``low_subs`` so the video
+        re-check releases its ``.low_subs`` videos.'''
+        await self._redis.sadd(LOW_SUBS_RELEASED_KEY, channel_id)
 
     def _k_unresolved(self) -> str:
         return f'{KEY_PREFIX}:queue:unresolved'
@@ -2165,18 +2245,67 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
 
     async def iter_parked(
         self, state: ChannelState,
-    ) -> list[tuple[str, str | None]]:
-        '''The ``(member, record)`` pairs parked in *state*, collected
-        before returning: moving members while HSCAN walks the hash
-        could skip or repeat some of them.'''
-        entries: list[tuple[str, str | None]] = []
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        '''Yield the ``(member, record)`` pairs parked in *state*,
+        walking HSCAN pages lazily. A missing, non-JSON or non-object
+        value yields ``{}``.
+
+        Moving members while HSCAN walks the hash could skip or repeat
+        some of them, so every caller that moves members must first
+        collect the iterator into a list.
+        '''
         member: str
         raw: str | None
         async for member, raw in self._redis.hscan_iter(
             self._k_state(state),
         ):
-            entries.append((member, raw))
-        return entries
+            yield member, _parked_record(raw)
+
+    async def top_parked(
+        self,
+        state: ChannelState,
+        n: int,
+        *,
+        checked_before: float,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        '''Up to *n* parked records due for a re-check, in the order of
+        ``low_subs_recheck.select_due``: never-checked first, then the
+        largest subscriber count, unknown counts last.'''
+        # Deferred imports: low_subs_recheck imports this module.
+        from .youtube.low_subs_recheck import _as_timestamp
+        from .youtube.privacy import parse_count
+
+        pairs: list[tuple[str, dict[str, Any]]] = [
+            (member, record)
+            async for member, record in self.iter_parked(state)
+        ]
+        due: list[tuple[str, dict[str, Any]]] = []
+        member: str
+        record: dict[str, Any]
+        for member, record in pairs:
+            checked: float | None = _as_timestamp(
+                record.get('checked_at'),
+            )
+            if checked is None or checked <= checked_before:
+                due.append((member, record))
+        due.sort(key=lambda pair: (
+            _as_timestamp(pair[1].get('checked_at')) is not None,
+            parse_count(pair[1].get('subscriber_count')) is None,
+            -(parse_count(pair[1].get('subscriber_count')) or 0),
+        ))
+        return due[:n]
+
+    async def iter_scheduled(
+        self, tier: int,
+    ) -> AsyncIterator[tuple[str, float]]:
+        '''Yield the ``(member, due)`` pairs in *tier*'s scheduled
+        sorted set, walking ZSCAN pages lazily.'''
+        member: str
+        score: float
+        async for member, score in self._redis.zscan_iter(
+            self._k_scheduled(tier), score_cast_func=float,
+        ):
+            yield member, float(score)
 
     async def update_parked_record(
         self, member: str, state: ChannelState, fields: dict[str, Any],

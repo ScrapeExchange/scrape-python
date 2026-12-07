@@ -11,13 +11,12 @@ video scraper's re-check mode picks them up to release their videos.
 
 import asyncio
 import enum
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ..channel_scrape_queue import KEY_PREFIX as CHANNEL_KEY_PREFIX
+from ..channel_scrape_queue import LOW_SUBS_RELEASED_KEY
 from ..channel_scrape_queue import ChannelState, RedisChannelScrapeQueue
 from .privacy import ChannelSize, classify_for_settings, parse_count
 from .settings import YouTubeScraperSettings
@@ -25,9 +24,18 @@ from .youtube_channel import YouTubeChannel
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
-# Redis set of channel IDs the channel re-check moved out of
-# ``low_subs``; the video re-check releases their ``.low_subs`` videos.
-LOW_SUBS_RELEASED_KEY: str = f'{CHANNEL_KEY_PREFIX}:low_subs_released'
+__all__ = [
+    'LOW_SUBS_RELEASED_KEY',
+    'BrowseResult',
+    'LowSubsEntry',
+    'RecheckAction',
+    'RecheckSummary',
+    'decide',
+    'effective_count',
+    'parse_low_subs_entries',
+    'recheck_low_subs_channels',
+    'select_due',
+]
 
 SECONDS_PER_DAY: float = 86400.0
 
@@ -50,18 +58,6 @@ class RecheckAction(str, enum.Enum):
     STILL_TINY = 'still_tiny'
 
 
-def _load_record(raw: str | None) -> dict[str, Any]:
-    '''The JSON record of a parked member; ``{}`` when it is missing,
-    not JSON or not a JSON object.'''
-    if not raw:
-        return {}
-    try:
-        record: Any = json.loads(raw)
-    except ValueError:
-        return {}
-    return record if isinstance(record, dict) else {}
-
-
 def _as_timestamp(value: Any) -> float | None:
     if value is None or value == '':
         return None
@@ -72,18 +68,17 @@ def _as_timestamp(value: Any) -> float | None:
 
 
 def parse_low_subs_entries(
-    entries: list[tuple[str, str | None]],
+    entries: list[tuple[str, dict[str, Any]]],
 ) -> list[LowSubsEntry]:
     '''Turn the ``(member, record)`` pairs of the ``low_subs`` state
     hash into entries. Only channel-ID (``i:``) members are kept; a bad
     record counts as never checked with unknown counts.'''
     result: list[LowSubsEntry] = []
     member: str
-    raw: str | None
-    for member, raw in entries:
+    record: dict[str, Any]
+    for member, record in entries:
         if not member.startswith('i:'):
             continue
-        record: dict[str, Any] = _load_record(raw)
         result.append(LowSubsEntry(
             member=member,
             channel_id=member[2:],
@@ -269,7 +264,7 @@ async def _recheck_one(
     else:
         tier = queue.tier_for_sub_count(subs or 0)
     await queue.unmark(entry.member, score=now, tier=tier)
-    await queue._redis.sadd(LOW_SUBS_RELEASED_KEY, entry.channel_id)
+    await queue.mark_low_subs_released(entry.channel_id)
 
 
 async def recheck_low_subs_channels(
@@ -286,9 +281,12 @@ async def recheck_low_subs_channels(
     '''Re-check the channels parked in ``low_subs`` that are due, and
     in *apply* mode move those that are no longer tiny back into their
     tier. In dry-run nothing is written.'''
-    entries: list[LowSubsEntry] = parse_low_subs_entries(
-        await queue.iter_parked(ChannelState.LOW_SUBS),
-    )
+    entries: list[LowSubsEntry] = parse_low_subs_entries([
+        (member, record)
+        async for member, record in queue.iter_parked(
+            ChannelState.LOW_SUBS,
+        )
+    ])
     due: list[LowSubsEntry]
     summary: RecheckSummary = RecheckSummary()
     due, summary.skipped_recent = select_due(
