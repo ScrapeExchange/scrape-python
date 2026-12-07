@@ -361,6 +361,17 @@ struct Sample {
 /// Most error messages kept per worker; the rest are only counted.
 const ERRORS_KEPT: usize = 5;
 
+/// Timer overshoot tolerated before it counts as lateness: tokio wakes
+/// a sleeping task up to about a millisecond late, and charging that to
+/// the server would tighten the latency gate by that much.
+const LATENESS_GRACE: Duration = Duration::from_millis(1);
+
+/// How far behind schedule a worker may fall before it drops the
+/// backlog and starts again from now. At an unattainable rate, lateness
+/// would otherwise grow for the whole run, so p99 would measure how far
+/// behind the schedule had drifted rather than how slow an operation is.
+const BEHIND_RESYNC: Duration = Duration::from_secs(1);
+
 impl Sample {
     fn new() -> Self {
         Sample {
@@ -414,12 +425,24 @@ async fn run_worker(
     let mut counter: u64 = worker as u64;
     let stop: tokio::time::Instant = tokio::time::Instant::from_std(deadline);
     while tokio::time::Instant::now() < stop {
-        // Latency is measured from the instant the operation was due,
-        // so a worker that falls behind shows its lateness instead of
-        // hiding it behind the scheduled sleep.
+        // Latency is the service time plus any real lateness: the time
+        // between the instant the operation was due and the instant the
+        // send started, beyond the timer's own slop. A worker that falls
+        // behind shows it instead of hiding it behind the sleep.
         let scheduled: std::time::Instant = next.into_std();
         tokio::time::sleep_until(next).await;
         next += step;
+        let lateness: Duration = scheduled
+            .elapsed()
+            .saturating_sub(LATENESS_GRACE)
+            .min(BEHIND_RESYNC);
+        if scheduled.elapsed() > BEHIND_RESYNC {
+            // The rate is beyond what the server and this worker can
+            // hold: resynchronise so one slow phase does not make every
+            // later operation look late.
+            next = tokio::time::Instant::now();
+        }
+        let sent: std::time::Instant = std::time::Instant::now();
         match counter % 4 {
             0 => {
                 if leased && current.is_some() {
@@ -427,7 +450,10 @@ async fn run_worker(
                     let reply: Reply =
                         client.call(&["CHANNEL.GETMETA", &id]).await?;
                     sample.failed(&mut ops, "getmeta", &reply);
-                    sample.getmeta.push(scheduled.elapsed().as_micros() as u32);
+                    sample
+                        .getmeta
+                        .push((sent.elapsed() + lateness).as_micros() as u32);
+                    ops.getmeta += 1;
                 } else {
                     let tiers: String = (0..args.tiers)
                         .map(|tier| tier.to_string())
@@ -452,7 +478,9 @@ async fn run_worker(
                             leased = true;
                         }
                     }
-                    sample.pop.push(scheduled.elapsed().as_micros() as u32);
+                    sample
+                        .pop
+                        .push((sent.elapsed() + lateness).as_micros() as u32);
                     ops.pop += 1;
                 }
             }
@@ -461,7 +489,9 @@ async fn run_worker(
                     let reply: Reply =
                         client.call(&["CHANNEL.GETMETA", &id]).await?;
                     sample.failed(&mut ops, "getmeta", &reply);
-                    sample.getmeta.push(scheduled.elapsed().as_micros() as u32);
+                    sample
+                        .getmeta
+                        .push((sent.elapsed() + lateness).as_micros() as u32);
                     ops.getmeta += 1;
                 }
             }
@@ -478,7 +508,9 @@ async fn run_worker(
                         ])
                         .await?;
                     sample.failed(&mut ops, "setmeta", &reply);
-                    sample.setmeta.push(scheduled.elapsed().as_micros() as u32);
+                    sample
+                        .setmeta
+                        .push((sent.elapsed() + lateness).as_micros() as u32);
                     ops.setmeta += 1;
                 }
             }
@@ -505,7 +537,11 @@ async fn run_worker(
                     sample.failed(&mut ops, "updatetier", &reply);
                     sample
                         .updatetier
-                        .push(scheduled.elapsed().as_micros() as u32);
+                        .push((sent.elapsed() + lateness).as_micros() as u32);
+                    // Done: the worker no longer holds this channel, so
+                    // an empty pop must not leave it acting on a
+                    // completed one.
+                    current = None;
                     leased = false;
                     ops.updatetier += 1;
                 }
