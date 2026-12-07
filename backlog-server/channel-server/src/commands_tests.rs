@@ -638,3 +638,136 @@ fn touch_extends_and_survives_restart() {
         Value::Int(1)
     );
 }
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry: std::fs::DirEntry = entry.unwrap();
+        let target: std::path::PathBuf = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Every command that schedules a channel writes the schedule entry in
+/// its own WAL group. Schedule files are only fsynced at a checkpoint,
+/// so after a power loss they are back at the last checkpoint; the WAL
+/// replay must re-add the entry or the channel is orphaned (its record
+/// says queued, but no entry exists).
+#[test]
+fn scheduled_channel_survives_power_loss_before_checkpoint() {
+    type Step = fn(&mut Owner, ChannelId);
+    let nothing: Step = |_, _| {};
+    let cases: [(&str, Step, Step); 4] = [
+        ("enqueue scheduled", nothing, |owner, id| {
+            assert_eq!(
+                owner.handle(enqueue_scheduled(id, 1), NOW),
+                Value::Int(1)
+            );
+        }),
+        ("enqueue new", nothing, |owner, id| {
+            assert_eq!(
+                owner.handle(enqueue_new(id, 1, false), NOW),
+                bulk("enqueued")
+            );
+        }),
+        ("promote", nothing, |owner, id| {
+            assert_eq!(
+                owner.handle(promote(id, 1, &[("handle", "@x")]), NOW),
+                Value::Int(1)
+            );
+        }),
+        (
+            "release",
+            |owner, id| {
+                owner.handle(enqueue_scheduled(id, 1), NOW);
+            },
+            |owner, id| {
+                let popped: Vec<(ChannelId, u8, u64)> =
+                    pop(owner, 1, &[1], NOW);
+                assert_eq!(popped.len(), 1);
+                let token: u64 = popped[0].2;
+                assert_eq!(
+                    owner.handle(Request::Release { id, token }, NOW),
+                    Value::Int(1)
+                );
+            },
+        ),
+    ];
+    for (name, prepare, act) in cases {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let synced: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let sched: std::path::PathBuf = d.path().join("sched");
+        let id: ChannelId = ChannelId(900);
+        {
+            let mut owner: Owner = owner(d.path());
+            prepare(&mut owner, id);
+            owner.checkpoint().unwrap();
+            if sched.exists() {
+                copy_dir(&sched, synced.path());
+            }
+            act(&mut owner, id);
+            // Dropped without a checkpoint, then the schedule files
+            // lose every write since the checkpoint.
+        }
+        std::fs::remove_dir_all(&sched).unwrap();
+        copy_dir(synced.path(), &sched);
+        let mut owner: Owner = owner(d.path());
+        let popped: Vec<(ChannelId, u8, u64)> =
+            pop(&mut owner, 10, &[0, 1], NOW + 1);
+        assert_eq!(
+            popped.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(),
+            vec![(id, 1)],
+            "{name}: the scheduled channel was lost"
+        );
+    }
+}
+
+#[test]
+fn enqueue_and_promote_reject_out_of_range_tier() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(901);
+    let requests: [Request; 3] = [
+        enqueue_scheduled(id, 2),
+        enqueue_new(id, 2, false),
+        promote(id, 2, &[("handle", "@x")]),
+    ];
+    for req in requests {
+        let reply: Value = owner.handle(req, NOW);
+        let Value::Error(text) = &reply else {
+            panic!("expected an error, got {reply:?}");
+        };
+        assert!(text.contains("tier 2 out of range"), "{text}");
+        assert!(owner.store.get(id).is_none(), "a record was written");
+    }
+}
+
+/// A stored record whose tier the schedule has no queue for (the tier
+/// count was lowered) is scheduled in tier 0 and keeps its tier.
+#[test]
+fn stored_out_of_range_tier_schedules_in_tier_zero() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(902);
+    {
+        let mut owner: Owner = owner(d.path());
+        put(
+            &mut owner,
+            id,
+            Record {
+                tier: 7,
+                state: State::PendingResolution,
+                ..Record::default()
+            },
+        );
+        assert_eq!(owner.handle(enqueue_scheduled(id, 0), NOW), Value::Int(1));
+        assert_eq!(record(&owner, id).tier, 7);
+    }
+    // Also after a crash: the replayed entry is in tier 0.
+    let mut owner: Owner = owner(d.path());
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(popped.iter().map(|g| g.0).collect::<Vec<_>>(), vec![id]);
+}

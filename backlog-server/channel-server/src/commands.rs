@@ -321,6 +321,9 @@ impl Owner {
         tier: u8,
         now: u32,
     ) -> Value {
+        if let Err(err) = self.check_tier(tier) {
+            return err;
+        }
         let current: Option<crate::store::Channel> = self.store.get(id);
         if let Some(channel) = &current
             && channel.rec.state.is_terminal()
@@ -353,9 +356,10 @@ impl Owner {
         rec.sched_seq = rec.sched_seq.wrapping_add(1);
         let due: u32 = rec.next_due;
         let seq: u32 = rec.sched_seq;
-        let tier: u8 = rec.tier;
+        let tier: u8 = self.sched_tier(rec.tier);
 
-        let mut entries: Vec<Entry> = vec![Entry::Put { id, rec }];
+        let mut entries: Vec<Entry> =
+            vec![Entry::Put { id, rec }, Entry::Sched { tier, id, due, seq }];
         if !existed && let Some(blob) = source_blob(id, &source) {
             entries.push(blob);
         }
@@ -391,7 +395,15 @@ impl Owner {
         rec.sched_seq = 1;
         rec.next_due = now;
         let seq: u32 = rec.sched_seq;
-        let mut entries: Vec<Entry> = vec![Entry::Put { id, rec }];
+        let mut entries: Vec<Entry> = vec![
+            Entry::Put { id, rec },
+            Entry::Sched {
+                tier,
+                id,
+                due: now,
+                seq,
+            },
+        ];
         if let Some(blob) = source_blob(id, source) {
             entries.push(blob);
         }
@@ -413,6 +425,9 @@ impl Owner {
         fields: Vec<(String, String)>,
         now: u32,
     ) -> Value {
+        if let Err(err) = self.check_tier(tier) {
+            return err;
+        }
         let current: Option<crate::store::Channel> = self.store.get(id);
         if let Some(channel) = &current
             && channel.rec.state.is_terminal()
@@ -500,14 +515,17 @@ impl Owner {
         }
         let due: u32 = rec.next_due;
         let seq: u32 = rec.sched_seq;
-        let tier: u8 = rec.tier;
+        let tier: u8 = self.sched_tier(rec.tier);
 
         let mut entries: Vec<Entry> = vec![Entry::Put { id, rec }];
         for (field, value) in blob_sets {
             entries.push(Entry::Blob { id, field, value });
         }
-        if !was_queued && leased {
-            entries.push(Entry::LeaseEnd { id });
+        if !was_queued {
+            entries.push(Entry::Sched { tier, id, due, seq });
+            if leased {
+                entries.push(Entry::LeaseEnd { id });
+            }
         }
         match self.store.commit(entries) {
             Err(err) => commit_error(err),
@@ -615,14 +633,18 @@ impl Owner {
         rec.flags.insert(Flags::HAS_NEXT_DUE);
         rec.sched_seq = rec.sched_seq.wrapping_add(1);
         let seq: u32 = rec.sched_seq;
-        // The record is not changed: only the schedule tier used.
-        let tier: u8 = if rec.tier >= self.config().tiers {
-            0
-        } else {
-            rec.tier
-        };
-        let entries: Vec<Entry> =
-            vec![Entry::Put { id, rec }, Entry::LeaseEnd { id }];
+        // The record keeps its tier; only the schedule tier is mapped.
+        let tier: u8 = self.sched_tier(rec.tier);
+        let entries: Vec<Entry> = vec![
+            Entry::Put { id, rec },
+            Entry::Sched {
+                tier,
+                id,
+                due: now,
+                seq,
+            },
+            Entry::LeaseEnd { id },
+        ];
         match self.store.commit(entries) {
             Err(err) => commit_error(err),
             Ok(_) => {
@@ -633,6 +655,23 @@ impl Owner {
                 Value::Int(1)
             }
         }
+    }
+
+    /// Reject a tier argument the schedule has no queue for.
+    fn check_tier(&self, tier: u8) -> Result<(), Value> {
+        if tier >= self.config().tiers {
+            return Err(resp_error(format!(
+                "tier {tier} out of range: {} tiers",
+                self.config().tiers
+            )));
+        }
+        Ok(())
+    }
+
+    /// The schedule tier for a stored record: a tier the schedule has
+    /// no queue for (the tier count was lowered) maps to tier 0.
+    fn sched_tier(&self, tier: u8) -> u8 {
+        if tier >= self.config().tiers { 0 } else { tier }
     }
 
     fn touch(&mut self, id: ChannelId, token: u64, now: u32) -> Value {

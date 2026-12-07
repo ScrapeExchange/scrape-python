@@ -71,6 +71,9 @@ impl Owner {
         let leases: Leases = store.take_leases();
         for (_, entry) in store.take_replayed_schedule() {
             if let Entry::Sched { tier, id, due, seq } = entry {
+                // A tier the schedule has no queue for (the tier count
+                // was lowered) maps to tier 0, as the commands do.
+                let tier: u8 = if tier >= config.tiers { 0 } else { tier };
                 schedule
                     .add(tier, id, due, seq, now)
                     .map_err(StoreError::Io)?;
