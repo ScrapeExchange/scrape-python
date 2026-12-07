@@ -155,6 +155,12 @@ pub struct Store {
     bases: Vec<PartitionBase>,
     live: Vec<Arc<BTreeMap<ChannelId, Channel>>>,
     frozen: Vec<Option<FrozenDelta>>,
+    /// Estimated bytes of each partition's live delta, kept up to date
+    /// on every change so [`Store::delta_bytes`] (read before every
+    /// command for back-pressure) never walks the delta.
+    live_bytes: Vec<u64>,
+    /// Estimated bytes of each partition's frozen delta.
+    frozen_bytes: Vec<u64>,
     counts: Counts,
     replayed: Vec<(u64, Entry)>,
     /// The durable lease table rebuilt at open, until the owner takes
@@ -199,6 +205,8 @@ impl Store {
             bases,
             live: (0..PARTITIONS).map(|_| Arc::new(BTreeMap::new())).collect(),
             frozen: (0..PARTITIONS).map(|_| None).collect(),
+            live_bytes: vec![0; PARTITIONS],
+            frozen_bytes: vec![0; PARTITIONS],
             counts,
             replayed: Vec::new(),
             leases,
@@ -328,9 +336,12 @@ impl Store {
         let delta: &mut BTreeMap<ChannelId, Channel> =
             Arc::make_mut(&mut self.live[p]);
         match delta.get_mut(&id) {
+            // Same blobs, same-size record: the estimate is unchanged.
             Some(channel) => channel.rec = rec,
             None => {
-                delta.insert(id, Channel { rec, blobs });
+                let channel: Channel = Channel { rec, blobs };
+                self.live_bytes[p] += channel_bytes(&channel);
+                delta.insert(id, channel);
             }
         }
     }
@@ -368,7 +379,11 @@ impl Store {
         } else {
             channel.rec.flags.insert(Flags::HAS_BLOBS);
         }
-        Arc::make_mut(&mut self.live[p]).insert(id, channel);
+        let added: u64 = channel_bytes(&channel);
+        let replaced: Option<Channel> =
+            Arc::make_mut(&mut self.live[p]).insert(id, channel);
+        let removed: u64 = replaced.as_ref().map_or(0, channel_bytes);
+        self.live_bytes[p] = self.live_bytes[p] + added - removed;
     }
 
     /// Visit every channel as the reader sees it: base generation
@@ -449,6 +464,7 @@ impl Store {
         self.frozen[slot] = Some(FrozenDelta {
             delta: delta.clone(),
         });
+        self.frozen_bytes[slot] = std::mem::take(&mut self.live_bytes[slot]);
         Ok(MergeJob {
             dir: self.dir.clone(),
             partition: p,
@@ -480,6 +496,7 @@ impl Store {
         manifest::write(&self.dir, &self.manifest)?;
         self.bases[slot] = done.base;
         self.frozen[slot] = None;
+        self.frozen_bytes[slot] = 0;
         if old != 0 && !self.pinned_generations.contains(&(done.partition, old))
         {
             remove_generation(&self.dir, done.partition, old)?;
@@ -556,7 +573,16 @@ impl Store {
 
     /// An estimate of the delta's memory use: for every delta entry, a
     /// key, a record, its encoded blobs and a fixed overhead.
+    ///
+    /// Kept up to date on every change: O(partitions), not O(delta).
     pub fn delta_bytes(&self) -> u64 {
+        self.live_bytes.iter().sum::<u64>()
+            + self.frozen_bytes.iter().sum::<u64>()
+    }
+
+    /// [`Store::delta_bytes`] recomputed by walking every delta entry.
+    #[cfg(test)]
+    fn delta_bytes_recount(&self) -> u64 {
         let mut total: u64 = 0;
         for delta in &self.live {
             total += delta_map_bytes(delta);
@@ -574,14 +600,17 @@ impl Store {
     }
 }
 
+/// The estimated bytes of one delta entry: key, record, encoded blobs
+/// and a fixed overhead.
+fn channel_bytes(channel: &Channel) -> u64 {
+    let blobs: u64 = channel.blobs.encode().len() as u64;
+    KEY_LEN + RECORD_LEN as u64 + blobs + ENTRY_OVERHEAD
+}
+
 /// The estimated bytes of one delta map.
+#[cfg(test)]
 fn delta_map_bytes(delta: &BTreeMap<ChannelId, Channel>) -> u64 {
-    let mut total: u64 = 0;
-    for channel in delta.values() {
-        let blobs: u64 = channel.blobs.encode().len() as u64;
-        total += KEY_LEN + RECORD_LEN as u64 + blobs + ENTRY_OVERHEAD;
-    }
-    total
+    delta.values().map(channel_bytes).sum()
 }
 
 /// Delete every generation file newer than the manifest's published
@@ -1185,5 +1214,49 @@ mod tests {
         let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
         store.publish(done).unwrap();
         assert_eq!(store.delta_bytes(), 0);
+    }
+
+    /// The running per-partition estimate always equals a full recount,
+    /// through puts, blob sets and removals, a freeze, a publish and a
+    /// reopen (WAL replay).
+    #[test]
+    fn delta_bytes_matches_recount() {
+        use crate::blobs::BlobField;
+
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut rng: fastrand::Rng = fastrand::Rng::with_seed(7);
+        let note = |id: ChannelId, text: Option<String>| Entry::Blob {
+            id,
+            field: BlobField::Note,
+            value: text,
+        };
+        let mut frozen_job: Option<MergeJob> = None;
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            for step in 0..2_000u32 {
+                let id: ChannelId = ChannelId(u128::from(rng.u32(0..300)));
+                let entry: Entry = match rng.u8(0..3) {
+                    0 => put(id, 1, step),
+                    1 => note(id, Some("n".repeat(rng.usize(1..200)))),
+                    _ => note(id, None),
+                };
+                store.commit(vec![entry]).unwrap();
+                if step == 1_000 {
+                    frozen_job = Some(store.freeze(id.partition()).unwrap());
+                }
+                assert_eq!(
+                    store.delta_bytes(),
+                    store.delta_bytes_recount(),
+                    "step {step}"
+                );
+            }
+            let job: MergeJob = frozen_job.take().unwrap();
+            let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+            store.publish(done).unwrap();
+            assert_eq!(store.delta_bytes(), store.delta_bytes_recount());
+        }
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert!(store.delta_bytes() > 0);
+        assert_eq!(store.delta_bytes(), store.delta_bytes_recount());
     }
 }
