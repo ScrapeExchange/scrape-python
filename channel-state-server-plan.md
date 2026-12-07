@@ -563,6 +563,16 @@ stated; package `channel_server`, binary `channel-server`.
 > partition at a time, starts the schedule cursor at the earliest
 > due's hour, removes everything it wrote on failure and reopens
 > keeping the sync mode; a row with `due` must be `scheduled`.
+> 19: `dev_list_channel_fields.py` lists names written through
+> run-time-built dicts in `RUNTIME_FIELDS`. 20: the video scraper uses
+> `read_low_subs_released` / `forget_low_subs_released` (read at start,
+> forget per released channel; no up-front clear) instead of
+> `take_low_subs_released`; the recheck summary's `skipped_recent`
+> becomes `not_due`; channel-state operations with no interface
+> equivalent are Redis-only public methods on `RedisChannelScrapeQueue`
+> (backfill, clear, key walks, retier move); `yt_channel_queue`
+> handlers take `(ns, queue, redis)` and read non-channel keys
+> (`youtube:creator_map`, `rss:youtube:*`) through `redis`.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
