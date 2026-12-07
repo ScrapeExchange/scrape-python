@@ -365,6 +365,20 @@ class StreamingExportTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[ID_A]['due'], 700)
         self.assertEqual(rows[ID_B]['tier'], 0)
 
+    async def test_handle_members_in_a_parked_hash_are_skipped(self) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        await redis.hset(
+            'youtube:channel:low_subs', 'h:otherhandle',
+            json.dumps({'subscriber_count': 12}),
+        )
+        await redis.hset(
+            'youtube:channel:low_subs', MEMBER_A,
+            json.dumps({'subscriber_count': 5}),
+        )
+        rows = await self._export_rows(redis)
+        self.assertEqual(list(rows), [ID_A])
+
     async def test_memory_stays_bounded(self) -> None:
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addCleanup(redis.aclose)

@@ -534,14 +534,20 @@ async def _terminal_pass(
     now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> AsyncIterator[Batch]:
     '''Rows for end-state hash members with no meta hash and no
-    scheduled entry, emitted once at their lowest end state.'''
+    scheduled entry, emitted once at their lowest end state.
+
+    Handle members (`h:`) live in the same hashes in production; they
+    are not channel IDs and are skipped, like the zset pass skips them.
+    '''
     for state in TERMINAL_STATES:
         members: list[str] = []
         async for member, _raw in redis.hscan_iter(
             f'youtube:channel:{state}', count=SCAN_COUNT,
         ):
             text: str = _text_or(member)
-            members.append(text[2:] if text.startswith('i:') else text)
+            if not text.startswith('i:'):
+                continue
+            members.append(text[2:])
             if len(members) >= batch_size:
                 yield await _terminal_batch(
                     redis, state, members, tier_count,
