@@ -622,18 +622,21 @@ groups:
             after the 14-day rollback window.
 
       - alert: ChannelServerDiskFreeLow
-        expr: channel_fs_free_bytes < 20 * 1024 * 1024 * 1024
+        expr: channel_fs_free_bytes < 12 * 1024 * 1024 * 1024
         for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "channel-server free space below the reserve"
+          summary: "channel-server free space is near its reserve"
           description: >-
-            Free space on the channel data filesystem is under 20 GiB.
-            Below its reserve the server refuses merges and snapshots,
-            so the delta and WAL fill until it refuses new work. Check
-            the snapshot/backup retention and the partition merge
-            metrics (channel_merge_skipped_total, reason="reserve").
+            Free space on the channel data filesystem is under 12 GiB,
+            within 2 GiB of the 10 GiB reserve default
+            (CHANNEL_SERVER_DISK_RESERVE_BYTES). At the reserve the
+            server stops merging and snapshotting, so the delta and WAL
+            fill until it refuses new work. Raise the reserve with the
+            data directory's size in mind, and check the snapshot and
+            backup retention and channel_merge_skipped_total with
+            reason="reserve".
 
       - alert: ChannelServerBusyReplies
         expr: increase(channel_busy_replies_total[10m]) > 0
