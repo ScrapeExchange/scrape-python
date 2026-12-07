@@ -556,6 +556,59 @@ end
 return members
 '''
 
+_PROMOTE_LUA: str = '''
+-- KEYS[1] = meta of the channel ID member
+-- KEYS[2] = meta of the unresolved handle member
+-- KEYS[3] = unresolved ZSET
+-- KEYS[4] = target scheduled tier ZSET
+-- KEYS[5..4+S] = every scheduled tier ZSET, tier 0 first
+-- KEYS[5+S..#KEYS] = every terminal-state hash
+-- ARGV[1] = channel ID member, ARGV[2] = handle member
+-- ARGV[3] = channel_id, ARGV[4] = canonical handle
+-- ARGV[5] = S, ARGV[6..] = carried field/value pairs
+local meta = KEYS[1]
+local old_meta = KEYS[2]
+local unresolved = KEYS[3]
+local target = KEYS[4]
+local member = ARGV[1]
+local old_member = ARGV[2]
+local channel_id = ARGV[3]
+local handle = ARGV[4]
+local tiers = tonumber(ARGV[5])
+
+redis.call('ZREM', unresolved, old_member)
+redis.call('DEL', old_meta)
+
+local function is_existing()
+    if redis.call('HEXISTS', meta, 'state') == 1 then
+        return true
+    end
+    for i = 5, 4 + tiers do
+        if redis.call('ZSCORE', KEYS[i], member) then
+            return true
+        end
+    end
+    for i = 5 + tiers, #KEYS do
+        if redis.call('HEXISTS', KEYS[i], member) == 1 then
+            return true
+        end
+    end
+    return false
+end
+
+if is_existing() then
+    redis.call('HSETNX', meta, 'handle', handle)
+    return 'existing'
+end
+redis.call('ZADD', target, 'NX', 0, member)
+redis.call('HSET', meta, 'channel_id', channel_id,
+           'handle', handle, 'state', 'scheduled')
+for i = 6, #ARGV, 2 do
+    redis.call('HSETNX', meta, ARGV[i], ARGV[i + 1])
+end
+return 'promoted'
+'''
+
 _REAP_LUA: str = '''
 -- KEYS[1] = soft_unavailable hash
 -- KEYS[2] = queue:scheduled:0 ZSET
@@ -989,7 +1042,7 @@ class ChannelScrapeQueue(ABC):
     @abstractmethod
     async def promote_to_scheduled(
         self, handle: str, channel_id: str,
-    ) -> None: ...
+    ) -> str: ...
 
     @abstractmethod
     async def update_tier(
@@ -1235,6 +1288,9 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         self._rng: random.Random = rng or random.Random()
         self._recount_script: Any = redis.register_script(
             _RECOUNT_LISTING_LUA,
+        )
+        self._promote_script: Any = redis.register_script(
+            _PROMOTE_LUA,
         )
 
     @property
@@ -1712,7 +1768,18 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
 
     async def promote_to_scheduled(
         self, handle: str, channel_id: str,
-    ) -> None:
+    ) -> str:
+        '''Promote an unresolved handle onto its channel ID.
+
+        Returns ``'promoted'`` for a channel the queue has not seen
+        and ``'existing'`` for a channel ID that is already stateful,
+        already scheduled in a tier, or already in a terminal state.
+        An existing channel keeps its state, tier and score; only a
+        new one is scheduled, in the tier from the tier map. Fields
+        from the handle record are copied only into fields the channel
+        record does not already have. The unresolved member and its
+        metadata are removed in both cases.
+        '''
         if not channel_id.startswith('UC'):
             raise ValueError(
                 f'channel_id must start with UC: '
@@ -1733,36 +1800,34 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         fields: dict[str, str] = (
             await self._redis.hgetall(old_meta)
         )
-        fields['channel_id'] = channel_id
-        fields['handle'] = canonical
-        fields['state'] = ChannelState.SCHEDULED.value
-        pipe: aioredis.client.Pipeline = (
-            self._redis.pipeline(transaction=True)
-        )
-        # Fields that always reflect the new identity.
         forced: dict[str, str] = {
             'channel_id': channel_id,
             'handle': canonical,
             'state': ChannelState.SCHEDULED.value,
         }
-        # Old-meta fields we want to carry forward only
-        # if the destination doesn't already have them.
         carried: dict[str, str] = {
-            k: v for k, v in fields.items()
-            if k not in forced
+            key: value for key, value in fields.items()
+            if key not in forced
         }
-        pipe.zrem(self._k_unresolved(), old_member)
-        pipe.zadd(
+        keys: list[str] = [
+            new_meta, old_meta, self._k_unresolved(),
             self._k_scheduled(tier),
-            {new_member: 0.0},
-            nx=True,
-        )
-        pipe.hset(new_meta, mapping=forced)
+            *self._k_all_scheduled(),
+            *self._k_terminal_states(),
+        ]
+        args: list[str] = [
+            new_member, old_member, channel_id, canonical,
+            str(len(self._k_all_scheduled())),
+        ]
+        field: str
+        value: str
         for field, value in carried.items():
-            pipe.hsetnx(new_meta, field, value)
-        pipe.delete(old_meta)
-        await pipe.execute()
+            args.extend([field, value])
+        outcome: str = await self._promote_script(
+            keys=keys, args=args,
+        )
         await self.recount_listing(new_member)
+        return outcome
 
     async def pop_scheduled(
         self, batch: int, *, now: float,

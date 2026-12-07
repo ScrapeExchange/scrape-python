@@ -90,3 +90,33 @@ class TestChannelImportRedisIntegration(
             score for score in scores if score is not None
         ]
         self.assertEqual(len(scheduled), 1)
+
+    async def test_promote_does_not_revive_terminal(self) -> None:
+        channel_id: str = 'UCintegpromote0000000000'
+        member: str = f'i:{channel_id}'
+        handle_meta: str = 'youtube:channel:meta:h:foo'
+        await self.redis.hset(
+            f'youtube:channel:meta:{member}',
+            mapping={'state': 'removed'},
+        )
+        await self.redis.hset(
+            'youtube:channel:removed', member, '1',
+        )
+        await self.queue.enqueue_unresolved('foo', source='cli')
+        outcome: str = await self.queue.promote_to_scheduled(
+            'foo', channel_id,
+        )
+        self.assertEqual(outcome, 'existing')
+        meta: dict[str, str] = await self.redis.hgetall(
+            f'youtube:channel:meta:{member}',
+        )
+        self.assertEqual(meta.get('state'), 'removed')
+        scores: list[float | None] = [
+            await self.redis.zscore(
+                f'youtube:channel:queue:scheduled:{tier}',
+                member,
+            )
+            for tier in range(5)
+        ]
+        self.assertEqual(scores, [None] * 5)
+        self.assertEqual(await self.redis.exists(handle_meta), 0)
