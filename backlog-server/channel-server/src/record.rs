@@ -102,6 +102,25 @@ pub enum State {
 }
 
 impl State {
+    /// Every state, in discriminant order. Handy for metrics and
+    /// exhaustive reporting.
+    pub const STATES: [State; 14] = [
+        State::PendingResolution,
+        State::Scheduled,
+        State::NotFound,
+        State::InvalidHandle,
+        State::InconsistentIdentity,
+        State::Terminated,
+        State::Unresolved,
+        State::Removed,
+        State::SoftUnavailable,
+        State::HardUnavailable,
+        State::Topic,
+        State::NoVideos,
+        State::LowSubs,
+        State::Moved,
+    ];
+
     /// The state for a Python `ChannelState` wire name.
     pub fn from_name(name: &str) -> Option<State> {
         Some(match name {

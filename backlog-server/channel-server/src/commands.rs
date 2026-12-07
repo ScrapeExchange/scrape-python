@@ -1656,6 +1656,7 @@ impl Owner {
                 Value::Int(i64::from(self.imported_at().unwrap_or(0))),
             ),
             (meta_key("records"), int_value(records)),
+            (meta_key("tiers"), int_value(u64::from(self.config().tiers))),
             (
                 meta_key("queued"),
                 int_value(due_total.saturating_sub(leased_total)),

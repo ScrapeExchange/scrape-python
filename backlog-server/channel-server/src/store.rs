@@ -72,6 +72,22 @@ const ENTRY_OVERHEAD: u64 = 32;
 /// The three generation files of a partition.
 const GENERATION_FILES: [&str; 3] = ["ids", "recs", "blobs"];
 
+/// How [`Store::commit`] makes a group durable.
+///
+/// `Immediate` fsyncs before applying the group, one group at a time;
+/// it is what the command tests and `Owner::handle` use.
+/// `Deferred` appends and applies the group but leaves the fsync to
+/// [`Store::sync_pending`], so the server's owner loop can fsync one
+/// batch of commands with a single fsync (group commit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    /// fsync before applying.
+    #[default]
+    Immediate,
+    /// Append and apply now, fsync at [`Store::sync_pending`].
+    Deferred,
+}
+
 /// Store configuration. Later tasks add fields.
 #[derive(Debug, Clone, Copy)]
 pub struct StoreConfig {
@@ -309,6 +325,14 @@ pub struct Store {
     /// pinning arrives in Task 18; it is empty until then, and
     /// [`Store::publish`] already honours it.
     pinned_generations: BTreeSet<(u8, u64)>,
+    /// Whether [`Store::commit`] fsyncs before applying.
+    sync_mode: SyncMode,
+    /// True when a `Deferred` commit is applied but not yet fsynced.
+    wal_dirty: bool,
+    /// Number of fsyncs [`Store::sync_pending`] actually issued. Only
+    /// the group-commit test reads it.
+    #[cfg(test)]
+    syncs: u64,
 }
 
 impl Store {
@@ -352,9 +376,46 @@ impl Store {
             leases,
             next_lease_token: 0,
             pinned_generations: BTreeSet::new(),
+            sync_mode: SyncMode::Immediate,
+            wal_dirty: false,
+            #[cfg(test)]
+            syncs: 0,
         };
         store.replay()?;
         Ok(store)
+    }
+
+    /// Set how [`Store::commit`] makes a group durable. The server
+    /// switches to [`SyncMode::Deferred`] for group commit; every
+    /// other caller keeps the immediate default.
+    pub fn set_sync_mode(&mut self, mode: SyncMode) {
+        self.sync_mode = mode;
+    }
+
+    /// The current sync mode.
+    pub fn sync_mode(&self) -> SyncMode {
+        self.sync_mode
+    }
+
+    /// fsync the WAL once if a `Deferred` commit left it dirty. A
+    /// no-op in [`SyncMode::Immediate`] and when nothing was written.
+    pub fn sync_pending(&mut self) -> StoreResult<()> {
+        if !self.wal_dirty {
+            return Ok(());
+        }
+        self.wal.sync()?;
+        self.wal_dirty = false;
+        #[cfg(test)]
+        {
+            self.syncs += 1;
+        }
+        Ok(())
+    }
+
+    /// The number of fsyncs [`Store::sync_pending`] issued so far.
+    #[cfg(test)]
+    pub fn sync_count(&self) -> u64 {
+        self.syncs
     }
 
     /// Replay the WAL from the manifest's `wal_start` into the delta
@@ -438,9 +499,17 @@ impl Store {
             }
         }
         let lsn: u64 = self.wal.append(&entries)?;
-        self.wal.sync()?;
+        // Immediate mode fsyncs before applying, as it always has; the
+        // server's Deferred mode applies first and leaves the fsync to
+        // `sync_pending`, so one batch of commands costs one fsync.
+        if self.sync_mode == SyncMode::Immediate {
+            self.wal.sync()?;
+        }
         for entry in entries {
             self.apply(entry);
+        }
+        if self.sync_mode == SyncMode::Deferred {
+            self.wal_dirty = true;
         }
         Ok(lsn)
     }
@@ -592,6 +661,28 @@ impl Store {
         })
     }
 
+    /// Undo a [`Store::freeze`] whose merge failed: move the frozen
+    /// delta back into the live one, keeping every change committed
+    /// after the freeze (the live delta wins on an equal ID). The
+    /// partition then looks exactly as it did before the freeze, so
+    /// the merge can be retried on the next tick.
+    pub fn unfreeze(&mut self, p: u8) -> StoreResult<()> {
+        let slot: usize = usize::from(p);
+        let Some(frozen) = self.frozen[slot].take() else {
+            return Err(StoreError::NotFrozen(p));
+        };
+        let live: &mut BTreeMap<ChannelId, Channel> =
+            Arc::make_mut(&mut self.live[slot]);
+        for (id, channel) in frozen.delta.iter() {
+            // A channel committed after the freeze is newer than the
+            // frozen one and must not be replaced.
+            live.entry(*id).or_insert_with(|| channel.clone());
+        }
+        self.live_bytes[slot] = delta_map_bytes(live);
+        self.frozen_bytes[slot] = 0;
+        Ok(())
+    }
+
     /// Publish a finished merge: rewrite the manifest, swap in the new
     /// base, drop the frozen delta and unlink the old generation unless
     /// a snapshot pins it.
@@ -635,6 +726,10 @@ impl Store {
         leases: Vec<(ChannelId, u8, u32, u64)>,
         next_lease_token: u64,
     ) -> StoreResult<()> {
+        // A Deferred commit may still be in the kernel's page cache;
+        // checkpointing computes cuts from its LSN, so make it durable
+        // before the manifest refers to it.
+        self.sync_pending()?;
         let last_lsn: u64 = self.wal.next_lsn().saturating_sub(1);
         // A partition with no live or frozen changes has every one of
         // its entries in its base, so its cut moves up to the last LSN.
@@ -726,7 +821,6 @@ fn channel_bytes(channel: &Channel) -> u64 {
 }
 
 /// The estimated bytes of one delta map.
-#[cfg(test)]
 fn delta_map_bytes(delta: &BTreeMap<ChannelId, Channel>) -> u64 {
     delta.values().map(channel_bytes).sum()
 }
@@ -1475,5 +1569,57 @@ mod tests {
         );
         assert_eq!(view.get(first).unwrap().rec.tier, 1);
         assert_eq!(store.get(first).unwrap().rec.tier, 2);
+    }
+
+    #[test]
+    fn deferred_commit_syncs_once_per_batch() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        store.set_sync_mode(SyncMode::Deferred);
+        let ids: Vec<ChannelId> = (1u128..=5).map(ChannelId).collect();
+        for id in &ids {
+            store.commit(vec![put(*id, 1, 10)]).unwrap();
+        }
+        // Applied but not yet fsynced.
+        assert!(store.get(ids[0]).is_some());
+        assert_eq!(store.sync_count(), 0);
+        store.sync_pending().unwrap();
+        assert_eq!(store.sync_count(), 1, "a batch cost more than one fsync");
+        // Nothing dirty, so another sync is a no-op.
+        store.sync_pending().unwrap();
+        assert_eq!(store.sync_count(), 1);
+
+        // A read-only batch (no commit) leaves the WAL clean.
+        store.sync_pending().unwrap();
+        assert_eq!(store.sync_count(), 1);
+
+        // Restart replays the deferred entries.
+        drop(store);
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert_eq!(store.get(ids[0]).unwrap().rec.tier, 1);
+        assert_eq!(store.get(ids[4]).unwrap().rec.tier, 1);
+    }
+
+    #[test]
+    fn unfreeze_restores_live_and_keeps_later_changes() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let (a, b, p) = same_partition_pair();
+        store.commit(vec![put(a, 1, 10)]).unwrap();
+        store.commit(vec![put(b, 1, 10)]).unwrap();
+        let job: MergeJob = store.freeze(p).unwrap();
+        assert_eq!(store.get(a).unwrap().rec.tier, 1);
+
+        // A change committed while the merge runs is newer.
+        store.commit(vec![put(a, 2, 20)]).unwrap();
+        store.unfreeze(p).unwrap();
+
+        assert_eq!(store.get(a).unwrap().rec.tier, 2);
+        assert_eq!(store.get(b).unwrap().rec.tier, 1);
+        assert_eq!(store.delta_bytes(), store.delta_bytes_recount());
+        assert_eq!(store.dirty_partitions(), vec![p]);
+        // A retry can freeze it again.
+        let retry: MergeJob = store.freeze(p).unwrap();
+        assert_eq!(retry.generation, job.generation);
     }
 }
