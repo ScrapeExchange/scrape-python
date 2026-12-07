@@ -142,7 +142,7 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
     let handler: Arc<dyn AppHandler> = app;
     let opts: ServeOptions = ServeOptions {
         name: ServerName("channel-server"),
-        auth: cfg.password.clone(),
+        auth: cfg.password().map(str::to_owned),
         limits: backlog_core::resp::AUTHED,
         max_connections: cfg.max_connections,
         metrics_listener: Some(mlistener),

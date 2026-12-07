@@ -188,13 +188,22 @@ impl ServeConfig {
         if self.max_connections == 0 {
             bail!("CHANNEL_SERVER_MAX_CONNECTIONS must be positive");
         }
-        if !self.listen.ip().is_loopback() && self.password.is_none() {
+        if !self.listen.ip().is_loopback() && self.password().is_none() {
             bail!(
                 "CHANNEL_SERVER_PASSWORD is required when listening on {}",
                 self.listen
             );
         }
         Ok(())
+    }
+
+    /// The password clients must send, or `None` when the server takes
+    /// unauthenticated clients. An empty value (compose passes an unset
+    /// variable through as one) counts as missing, so a server started
+    /// from an empty variable is either refused or open, never a server
+    /// that accepts AUTH and then refuses every command.
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref().filter(|value| !value.is_empty())
     }
 }
 
@@ -243,6 +252,19 @@ pub(crate) mod tests {
         let locked: ServeConfig =
             test_config(&["--listen", "0.0.0.0:6391", "--password", "pw"]);
         locked.validate().unwrap();
+    }
+
+    #[test]
+    fn an_empty_password_counts_as_missing() {
+        // Compose passes an unset variable through as an empty string;
+        // that must not start a server that refuses every AUTH.
+        let empty: ServeConfig =
+            test_config(&["--listen", "0.0.0.0:6391", "--password", ""]);
+        assert!(empty.password().is_none());
+        assert!(empty.validate().is_err());
+        let loopback: ServeConfig = test_config(&["--password", ""]);
+        assert!(loopback.password().is_none());
+        loopback.validate().unwrap();
     }
 
     #[test]
