@@ -1,0 +1,277 @@
+'''Unit tests for the channel state export tool (migration step 2).'''
+
+import json
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import fakeredis.aioredis
+
+from scrape_exchange.channel_scrape_queue import ChannelScrapeQueueSettings
+
+from tools import yt_channel_state_export as export
+
+ID_A: str = 'UCIDDTKpFprPwQ36bbhYbSvw'
+ID_B: str = 'UC6SOIzIoYSUqawUdE2MPMzA'
+ID_C: str = 'UCc6h2MjQQD3XcuT8LyfLB2A'
+MEMBER_A: str = f'i:{ID_A}'
+MEMBER_B: str = f'i:{ID_B}'
+MEMBER_C: str = f'i:{ID_C}'
+NOW: int = 1_800_000_000
+
+
+def _build(
+    member: str,
+    meta: dict[str, str],
+    parked: dict[str, str] | None = None,
+    tier_hash: int | None = None,
+    zsets: dict[int, float] | None = None,
+    intervals: list[int] | None = None,
+    cutoffs: list[int] | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    return export.build_row(
+        member,
+        meta,
+        parked or {},
+        tier_hash,
+        zsets or {},
+        [604_800, 86_400] if intervals is None else intervals,
+        NOW,
+        tier_cutoffs=[100_000, 0] if cutoffs is None else cutoffs,
+    )
+
+
+class TierPrecedenceTest(unittest.TestCase):
+
+    def test_tier_precedence(self) -> None:
+        row, conflicts = _build(
+            MEMBER_A, {'state': 'scheduled'},
+            tier_hash=1, zsets={0: 5.0},
+        )
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row['tier'], 1)
+        self.assertIn('tier_disagreement', conflicts)
+
+    def test_tier_falls_back_to_the_zset(self) -> None:
+        row, conflicts = _build(
+            MEMBER_A, {'state': 'scheduled'}, zsets={1: 5.0},
+        )
+        assert row is not None
+        self.assertEqual(row['tier'], 1)
+        self.assertEqual(conflicts, [])
+
+    def test_tier_falls_back_to_the_subscriber_count(self) -> None:
+        row, _ = _build(
+            MEMBER_A, {'state': 'scheduled', 'subscriber_count': '250000'},
+        )
+        assert row is not None
+        self.assertEqual(row['tier'], 0)
+
+
+class StateRulesTest(unittest.TestCase):
+
+    def test_meta_state_wins_but_parked_fields_kept(self) -> None:
+        parked: dict[str, str] = {
+            'low_subs': json.dumps({
+                'ts': 1_700_000_000,
+                'subscriber_count': 12,
+                'video_count': 3,
+                'view_count': 40,
+                'channel_title': 'A channel',
+                'handle': '@achannel',
+                'note': 'too small',
+                'checked_at': 1_700_000_100,
+            }),
+        }
+        row, conflicts = _build(
+            MEMBER_A, {'state': 'scheduled', 'subscriber_count': '13'},
+            parked=parked,
+        )
+        assert row is not None
+        self.assertEqual(row['state'], 'scheduled')
+        self.assertIn('state_disagreement', conflicts)
+        fields = row['fields']
+        self.assertEqual(fields['parked_subscriber_count'], '12')
+        self.assertEqual(fields['parked_video_count'], '3')
+        self.assertEqual(fields['parked_view_count'], '40')
+        self.assertEqual(fields['ts'], '1700000000')
+        self.assertEqual(row['blobs']['channel_title'], 'A channel')
+        self.assertEqual(row['blobs']['handle'], '@achannel')
+        self.assertEqual(row['blobs']['note'], 'too small')
+        # checked_at has no server field, so it is dropped, and the
+        # meta count stays the live count.
+        self.assertNotIn('checked_at', fields)
+        self.assertEqual(fields['subscriber_count'], '13')
+
+    def test_successful_scrapes_absent_not_tracked(self) -> None:
+        row, _ = _build(MEMBER_A, {'state': 'scheduled'})
+        assert row is not None
+        self.assertNotIn('successful_scrapes', row['fields'])
+
+    def test_h_members_skipped(self) -> None:
+        row, conflicts = export.build_row(
+            'h:@achannel', {'state': 'scheduled'}, {}, None, {},
+            [604_800], NOW,
+        )
+        self.assertIsNone(row)
+        self.assertEqual(conflicts, [])
+
+    def test_bad_id_quarantined(self) -> None:
+        row, conflicts = _build('i:UCnotachannelid000000', {})
+        self.assertIsNone(row)
+        self.assertIn('bad_id', conflicts)
+
+
+class ScheduleRulesTest(unittest.TestCase):
+
+    def test_scheduled_without_zset_deterministic_spread(self) -> None:
+        interval: int = 86_400
+        row, conflicts = _build(
+            MEMBER_B, {'state': 'scheduled', 'subscriber_count': '0'},
+            tier_hash=1,
+            intervals=[604_800, interval],
+        )
+        assert row is not None
+        expected: int = NOW + (export.decode_channel_id(ID_B) % interval)
+        self.assertEqual(row['due'], expected)
+        self.assertIn('scheduled_without_zset', conflicts)
+
+    def test_scheduled_without_zset_no_respawn_has_no_due(self) -> None:
+        row, conflicts = _build(
+            MEMBER_B, {'state': 'scheduled'},
+            tier_hash=1, intervals=[604_800, -1],
+        )
+        assert row is not None
+        self.assertIsNone(row['due'])
+        self.assertIn('scheduled_without_zset_no_due', conflicts)
+
+    def test_zset_only_minimal_record(self) -> None:
+        row, conflicts = _build(
+            MEMBER_C, {}, zsets={0: float(NOW + 60)},
+        )
+        assert row is not None
+        self.assertEqual(row['state'], 'scheduled')
+        self.assertEqual(row['tier'], 0)
+        self.assertEqual(row['due'], NOW + 60)
+        self.assertEqual(row['fields'], {})
+        self.assertEqual(row['blobs'], {})
+        self.assertIn('zset_only', conflicts)
+
+    def test_several_zsets_earliest_due(self) -> None:
+        row, conflicts = _build(
+            MEMBER_A, {'state': 'scheduled'},
+            zsets={0: 500.0, 1: 100.0},
+        )
+        assert row is not None
+        self.assertEqual(row['due'], 100)
+        self.assertEqual(row['tier'], 1)
+        self.assertIn('several_zsets', conflicts)
+
+    def test_scheduled_due_is_the_zset_score(self) -> None:
+        row, _ = _build(
+            MEMBER_A, {'state': 'scheduled'}, zsets={0: 1234.9},
+        )
+        assert row is not None
+        self.assertEqual(row['due'], 1234)
+
+
+class RowSchemaTest(unittest.TestCase):
+
+    SCHEMA_KEYS = frozenset(
+        {'id', 'state', 'tier', 'due', 'fields', 'blobs'},
+    )
+
+    def test_row_matches_import_schema(self) -> None:
+        mapped: set[str] = set(
+            Path(
+                'backlog-server/channel-server/tests/fields_mapped.txt',
+            ).read_text(encoding='utf-8').split()
+        )
+        parked: dict[str, str] = {
+            'low_subs': json.dumps({
+                'subscriber_count': 12, 'channel_title': 'T',
+                'last_error': 'gone',
+            }),
+        }
+        row, _ = _build(
+            MEMBER_A,
+            {'state': 'low_subs', 'subscriber_count': '12'},
+            parked=parked, cutoffs=[100_000, 0],
+        )
+        assert row is not None
+        self.assertEqual(set(row), self.SCHEMA_KEYS)
+        allowed: set[str] = mapped | set(export.PARKED_FIELD_NAMES.values())
+        self.assertTrue(set(row['fields']) <= allowed)
+        self.assertEqual(str(row['id']), ID_A)
+        self.assertIn('parked_subscriber_count', row['fields'])
+        self.assertTrue(
+            set(row['blobs']) <= export.BLOB_FIELD_NAMES,
+        )
+        export.validate_row(row)
+        bad: dict[str, Any] = dict(row)
+        bad['fields'] = {**row['fields'], 'not_a_field': '1'}
+        with self.assertRaises(ValueError):
+            export.validate_row(bad)
+
+    def test_partition_matches_the_rust_mix(self) -> None:
+        value: int = export.decode_channel_id(ID_A)
+        mask: int = (1 << 128) - 1
+        constant: int = 0x9E3779B97F4A7C15F39CC0605CEDC835
+        expected: int = ((value * constant) & mask) >> 120
+        self.assertEqual(export.partition_for(ID_A), expected)
+        self.assertLess(expected, 256)
+
+
+class CollectStateTest(unittest.IsolatedAsyncioTestCase):
+
+    async def test_collects_meta_parked_tiers_and_zsets(self) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        settings = ChannelScrapeQueueSettings(channel_tiers='7:100000,0:0')
+        await redis.hset(
+            f'youtube:channel:meta:{MEMBER_A}', mapping={'state': 'scheduled'},
+        )
+        await redis.hset(f'youtube:channel:tiers', ID_A, '1')
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:1', {MEMBER_A: 500.0},
+        )
+        await redis.hset(
+            'youtube:channel:low_subs', MEMBER_B,
+            json.dumps({'subscriber_count': 5}),
+        )
+        state = await export.collect_state(redis, settings)
+        self.assertIn(MEMBER_A, state.meta)
+        self.assertEqual(state.tiers[ID_A], 1)
+        self.assertEqual(state.zsets[MEMBER_A], {1: 500.0})
+        self.assertEqual(
+            state.parked[MEMBER_B]['low_subs'],
+            json.dumps({'subscriber_count': 5}),
+        )
+
+    async def test_dry_run_sends_no_import(self) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        server = MagicMock()
+        server.execute_command = AsyncMock()
+        settings = ChannelScrapeQueueSettings(channel_tiers='7:0,0:0')
+        await redis.hset(
+            f'youtube:channel:meta:{MEMBER_A}',
+            mapping={'state': 'scheduled', 'subscriber_count': '0'},
+        )
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:1', {MEMBER_A: 500.0},
+        )
+        report = await export.export(
+            settings, redis=redis, server=server, dry_run=True,
+        )
+        server.execute_command.assert_not_awaited()
+        self.assertEqual(report['rows'], 1)
+        self.assertEqual(report['counts'].get('total'), 1)
+        self.assertIn('partitions', report)
+
+
+if __name__ == '__main__':
+    unittest.main()

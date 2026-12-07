@@ -18,6 +18,8 @@ next_retry_at
 not_found_attempts
 note
 partial_attempts
+reconcile_reason
+reconciled_at
 redirected_to
 retries_done
 source
