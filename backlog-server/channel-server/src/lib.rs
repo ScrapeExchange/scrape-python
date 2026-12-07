@@ -19,6 +19,7 @@ pub mod id;
 pub mod leases;
 pub mod manifest;
 pub mod merge;
+pub mod ops_terminal;
 pub mod ops_tier;
 pub mod owner;
 pub mod record;

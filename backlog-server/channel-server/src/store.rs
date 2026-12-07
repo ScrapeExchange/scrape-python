@@ -371,9 +371,57 @@ impl Store {
         Arc::make_mut(&mut self.live[p]).insert(id, channel);
     }
 
+    /// Visit every channel as the reader sees it: base generation
+    /// entries with the frozen and live deltas applied on top, in
+    /// partition/ID order. Each channel is visited exactly once.
+    ///
+    /// This walks the owner task inline. Task 16 moves the scans onto
+    /// a `ScanView` clone of the per-partition `Arc`s and a blocking
+    /// thread; until then only the `REAPSOFT` scan uses it.
+    pub(crate) fn for_each_record(
+        &self,
+        mut visit: impl FnMut(ChannelId, Record),
+    ) {
+        for p in 0..PARTITIONS {
+            let base: &PartitionBase = &self.bases[p];
+            let live: &Arc<BTreeMap<ChannelId, Channel>> = &self.live[p];
+            let frozen: Option<&Arc<BTreeMap<ChannelId, Channel>>> =
+                self.frozen[p].as_ref().map(|delta| &delta.delta);
+            for (id, rec) in base.iter() {
+                if let Some(channel) = live.get(&id) {
+                    visit(id, channel.rec);
+                } else if let Some(delta) = frozen
+                    && let Some(channel) = delta.get(&id)
+                {
+                    visit(id, channel.rec);
+                } else {
+                    visit(id, rec);
+                }
+            }
+            for (&id, channel) in live.iter() {
+                if base.get(id).is_none() {
+                    visit(id, channel.rec);
+                }
+            }
+            if let Some(delta) = frozen {
+                for (&id, channel) in delta.iter() {
+                    if base.get(id).is_none() && !live.contains_key(&id) {
+                        visit(id, channel.rec);
+                    }
+                }
+            }
+        }
+    }
+
     /// The store-wide counts: base headers plus every applied change.
     pub fn counts(&self) -> &Counts {
         &self.counts
+    }
+
+    /// The LSN the store's next WAL group will get. Tests use it to
+    /// count how many groups a scan committed.
+    pub fn next_lsn(&self) -> u64 {
+        self.wal.next_lsn()
     }
 
     /// Partitions whose live delta holds at least one change.

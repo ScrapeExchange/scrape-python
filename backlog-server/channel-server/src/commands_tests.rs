@@ -452,12 +452,18 @@ fn promote_queued_keeps_due() {
 
 #[test]
 fn every_finishing_command_ends_lease() {
-    let commands: [&str; 5] = [
+    let commands: [&str; 11] = [
         "ENQUEUE",
         "PROMOTE",
         "UPDATETIER",
         "UPDATETIER no progress",
         "RETRYMISSING",
+        "MARK",
+        "MARKPARTIAL 0",
+        "MARKPARTIAL 1",
+        "MARKSOFT",
+        "NOTFOUNDCONFIRMED 0",
+        "NOTFOUNDCONFIRMED 1",
     ];
     for command in commands {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
@@ -493,6 +499,54 @@ fn every_finishing_command_ends_lease() {
                     catch_all_tier: 1,
                     catch_all_interval: 604_800,
                     unpublished_retries: 1,
+                },
+                NOW + 5,
+            ),
+            "MARK" => owner.handle(mark_request(id, State::NotFound), NOW + 5),
+            "MARKPARTIAL 0" => owner.handle(
+                Request::MarkPartial {
+                    id,
+                    last_error: None,
+                    retry_seconds: 100,
+                    max_retries: 0,
+                    expected: None,
+                },
+                NOW + 5,
+            ),
+            "MARKPARTIAL 1" => owner.handle(
+                Request::MarkPartial {
+                    id,
+                    last_error: None,
+                    retry_seconds: 100,
+                    max_retries: 1,
+                    expected: None,
+                },
+                NOW + 5,
+            ),
+            "MARKSOFT" => owner.handle(
+                Request::MarkSoft {
+                    id,
+                    last_error: None,
+                    hard_threshold: 5,
+                    retry_seconds: 100,
+                },
+                NOW + 5,
+            ),
+            "NOTFOUNDCONFIRMED 0" => owner.handle(
+                Request::NotFoundConfirmed {
+                    id,
+                    last_error: None,
+                    threshold: 5,
+                    retry_seconds: 100,
+                },
+                NOW + 5,
+            ),
+            "NOTFOUNDCONFIRMED 1" => owner.handle(
+                Request::NotFoundConfirmed {
+                    id,
+                    last_error: None,
+                    threshold: 1,
+                    retry_seconds: 100,
                 },
                 NOW + 5,
             ),
@@ -2057,4 +2111,857 @@ fn progress_unknown_channel_writes_nothing() {
         owner.handle(enqueue_new(id, 0, false), NOW),
         bulk("enqueued")
     );
+}
+
+// --- Task 14: terminal, partial and force commands -------------------
+
+fn mark_request(id: ChannelId, state: State) -> Request {
+    Request::Mark {
+        id,
+        state,
+        note: None,
+        last_error: None,
+        extras: Vec::new(),
+    }
+}
+
+fn mark_with_extras(
+    id: ChannelId,
+    state: State,
+    extras: &[(&str, &str)],
+) -> Request {
+    Request::Mark {
+        id,
+        state,
+        note: Some("operator note".to_string()),
+        last_error: Some("HTTP 404".to_string()),
+        extras: extras
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+    }
+}
+
+fn error_text(reply: &Value) -> String {
+    let Value::Error(message) = reply else {
+        panic!("expected an error, got {reply:?}");
+    };
+    message.clone()
+}
+
+// Python test_moves_scheduled_to_not_found: a terminal mark removes the
+// channel from every scheduled tier, so a later pop never returns it.
+#[test]
+fn mark_then_pop_never_returns() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_000);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    assert_eq!(pop(&mut owner, 1, &[0], NOW).len(), 1);
+
+    assert_eq!(
+        owner.handle(mark_request(id, State::NotFound), NOW + 5),
+        ok_reply()
+    );
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::NotFound);
+    assert!(!rec.flags.contains(Flags::HAS_NEXT_DUE));
+    assert!(!owner.leases.is_leased(id), "MARK kept the lease");
+    assert_eq!(owner.handle(Request::ReapSoft, NOW + 6), Value::Int(0));
+    assert!(
+        pop(&mut owner, 10, &[0, 1], NOW + 10).is_empty(),
+        "MARK left a live schedule entry"
+    );
+}
+
+// Python test_update_parked_record_merges (checked_at, subscriber_count)
+// and the mark extras the plan maps onto parked counts and blobs.
+#[test]
+fn mark_extra_keys_mapped() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_001);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let request: Request = mark_with_extras(
+        id,
+        State::LowSubs,
+        &[
+            ("retries_done", "4"),
+            ("next_retry_at", "1234"),
+            ("checked_at", "99"),
+            ("subscriber_count", "50"),
+            ("video_count", "7"),
+            ("view_count", "900"),
+            ("channel_title", "A title"),
+        ],
+    );
+    assert_eq!(owner.handle(request, NOW), ok_reply());
+
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::LowSubs);
+    assert_eq!(rec.retries_done, 4);
+    assert_eq!(rec.next_retry, 1234);
+    assert_eq!(rec.checked_at, 99);
+    assert_eq!(rec.parked_subs.get(), Some(50));
+    assert_eq!(rec.parked_videos.get(), Some(7));
+    assert_eq!(rec.parked_views.get(), Some(900));
+    assert_eq!(
+        blob(&owner, id, BlobField::ChannelTitle),
+        Some("A title".to_string())
+    );
+    assert_eq!(
+        blob(&owner, id, BlobField::Note),
+        Some("operator note".to_string())
+    );
+}
+
+// Python test_marking_terminal_clears_moved: a new terminal mark
+// replaces the previous end-state record, so its extras go too.
+#[test]
+fn mark_new_terminal_clears_previous_extras() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_017);
+    owner.handle(
+        mark_with_extras(
+            id,
+            State::Moved,
+            &[("moved_to", VALID), ("channel_title", "old")],
+        ),
+        NOW,
+    );
+    assert_eq!(
+        blob(&owner, id, BlobField::MovedTo),
+        Some(VALID.to_string())
+    );
+    assert_eq!(
+        owner.handle(mark_request(id, State::Removed), NOW + 1),
+        ok_reply()
+    );
+    assert_eq!(blob(&owner, id, BlobField::MovedTo), None);
+    assert_eq!(blob(&owner, id, BlobField::ChannelTitle), None);
+    assert_eq!(record(&owner, id).state, State::Removed);
+}
+
+// The plan's MARK mapping is closed: any other key is an error and
+// nothing is written.
+#[test]
+fn mark_unknown_extra_rejected() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_002);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let before: Record = record(&owner, id);
+    let reply: Value = owner.handle(
+        mark_with_extras(id, State::NotFound, &[("bogus", "1")]),
+        NOW,
+    );
+    let message: String = error_text(&reply);
+    assert!(message.contains("unknown extra bogus"), "{message:?}");
+    assert_eq!(record(&owner, id), before, "the bad key wrote a record");
+}
+
+// Python test_unmark_returns_to_scheduled and
+// test_unmark_with_score_overrides_due_now: score 0 (or absent) is due
+// now, and the channel pops again.
+#[test]
+fn unmark_score_zero_pops_now() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_003);
+    owner.handle(enqueue_scheduled(id, 1), NOW);
+    owner.handle(mark_request(id, State::NotFound), NOW);
+    assert_eq!(
+        owner.handle(
+            Request::Unmark {
+                id,
+                score: Some(0),
+                tier: None,
+            },
+            NOW
+        ),
+        ok_reply()
+    );
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[1], NOW);
+    assert_eq!(
+        popped.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(),
+        vec![(id, 1)],
+        "UNMARK did not queue the channel in its stored tier"
+    );
+}
+
+// Python test_unmark_clears_unavailable_counter and
+// test_moved_is_terminal_and_unmark_clears_it: the terminal-only fields
+// and the end-state blobs are gone.
+#[test]
+fn unmark_clears_terminal_fields() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_004);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    owner.handle(
+        mark_with_extras(
+            id,
+            State::Removed,
+            &[
+                ("retries_done", "3"),
+                ("next_retry_at", "555"),
+                ("subscriber_count", "5"),
+                ("moved_to", VALID),
+                ("channel_title", "old"),
+            ],
+        ),
+        NOW,
+    );
+    assert_eq!(
+        owner.handle(
+            Request::Unmark {
+                id,
+                score: None,
+                tier: None,
+            },
+            NOW
+        ),
+        ok_reply()
+    );
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::Scheduled);
+    assert_eq!(rec.retries_done, 0);
+    assert_eq!(rec.next_retry, 0);
+    assert_eq!(rec.unavailable_attempts, 0);
+    assert_eq!(rec.parked_subs.get(), None);
+    assert_eq!(blob(&owner, id, BlobField::Note), None);
+    assert_eq!(blob(&owner, id, BlobField::LastError), None);
+    assert_eq!(blob(&owner, id, BlobField::MovedTo), None);
+    assert_eq!(blob(&owner, id, BlobField::ChannelTitle), None);
+}
+
+// Python test_scheduled_writes_force_metadata: FORCE restores the
+// channel at due now, sets the force fields and clears the counters.
+#[test]
+fn force_pops_now_after_cursor_passed() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_005);
+    owner.handle(enqueue_scheduled(id, 1), NOW);
+    {
+        let mut rec: Record = record(&owner, id);
+        rec.next_due = NOW + 10_000;
+        rec.sched_seq = rec.sched_seq.wrapping_add(1);
+        rec.unavailable_attempts = 2;
+        rec.not_found_attempts = 1;
+        put(&mut owner, id, rec);
+    }
+    assert_eq!(
+        owner.handle(
+            Request::Force {
+                id,
+                mode: ForceMode::Full,
+                source: ForceSource::Cli,
+            },
+            NOW
+        ),
+        ok_reply()
+    );
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::Scheduled);
+    assert_eq!(rec.next_due, NOW);
+    assert_eq!(rec.unavailable_attempts, 0);
+    assert_eq!(rec.not_found_attempts, 0);
+    assert_eq!(rec.force_mode, ForceMode::Full);
+    assert_eq!(rec.force_source, ForceSource::Cli);
+    assert_eq!(rec.force_requested, NOW);
+
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[1], NOW);
+    assert_eq!(
+        popped.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(),
+        vec![(id, 1)]
+    );
+}
+
+// Python tests/unit/test_channel_scrape_queue_partial.py
+// test_terminal_state_set_during_scrape_is_kept (None), -1;
+// test_reschedules_in_stored_tier (True), 1; and
+// test_gives_up_after_max_retries (False), 0.
+#[test]
+fn markpartial_returns_minus1_0_1() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_006);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    put(&mut owner, id, scheduled(0, Some(1_000_000), 0));
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(popped.len(), 1);
+
+    let request = |expected: Option<u16>, max: u8| Request::MarkPartial {
+        id,
+        last_error: Some("boom".to_string()),
+        retry_seconds: 100,
+        max_retries: max,
+        expected,
+    };
+    // A stale progress snapshot is superseded: no write, lease kept.
+    assert_eq!(owner.handle(request(Some(5), 3), NOW), Value::Int(-1));
+    assert!(owner.leases.is_leased(id), "the -1 branch ended the lease");
+    assert_eq!(record(&owner, id).partial_attempts, 0);
+
+    assert_eq!(owner.handle(request(Some(0), 1), NOW), Value::Int(1));
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.partial_attempts, 1);
+    assert_eq!(rec.next_due, NOW + 100);
+    assert_eq!(
+        blob(&owner, id, BlobField::LastPartialError),
+        Some("boom".to_string())
+    );
+    assert!(!owner.leases.is_leased(id));
+
+    // Pop again so the second partial attempt owns a lease.
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW + 100);
+    assert_eq!(popped.len(), 1);
+    assert_eq!(owner.handle(request(None, 1), NOW + 100), Value::Int(0));
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.partial_attempts, 2);
+    assert!(!rec.flags.contains(Flags::HAS_NEXT_DUE));
+    assert!(!owner.leases.is_leased(id), "the 0 branch kept the lease");
+}
+
+// Python test_gives_up_after_max_retries: once the retries are used up
+// no entry is added, so a restart cannot re-deliver the channel.
+#[test]
+fn markpartial_exhausted_not_popped_after_restart() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(1_007);
+    {
+        let mut owner: Owner = owner(d.path());
+        owner.handle(enqueue_scheduled(id, 0), NOW);
+        let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+        assert_eq!(popped.len(), 1);
+        let reply: Value = owner.handle(
+            Request::MarkPartial {
+                id,
+                last_error: None,
+                retry_seconds: 100,
+                max_retries: 0,
+                expected: None,
+            },
+            NOW,
+        );
+        assert_eq!(reply, Value::Int(0));
+        owner.checkpoint().unwrap();
+    }
+    let mut owner: Owner = owner(d.path());
+    assert!(
+        pop(&mut owner, 10, &[0, 1], NOW + 1_000).is_empty(),
+        "the exhausted channel was re-delivered"
+    );
+}
+
+// Python test_third_failure_escalates_to_hard and
+// test_first_failure_sets_counter_one.
+#[test]
+fn marksoft_reaches_hard_threshold() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_008);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let soft = |owner: &mut Owner, now: u32| {
+        owner.handle(
+            Request::MarkSoft {
+                id,
+                last_error: Some("timeout".to_string()),
+                hard_threshold: 3,
+                retry_seconds: 86_400,
+            },
+            now,
+        )
+    };
+    assert_eq!(soft(&mut owner, NOW), ok_reply());
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::SoftUnavailable);
+    assert_eq!(rec.unavailable_attempts, 1);
+    assert_eq!(rec.next_retry, NOW + 86_400);
+
+    assert_eq!(soft(&mut owner, NOW + 1), ok_reply());
+    assert_eq!(soft(&mut owner, NOW + 2), ok_reply());
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::HardUnavailable);
+    assert_eq!(rec.unavailable_attempts, 3);
+    assert_eq!(rec.retries_done, 2);
+    assert_eq!(rec.next_retry, 0);
+    assert!(!rec.flags.contains(Flags::HAS_NEXT_DUE));
+    assert!(!owner.leases.is_leased(id));
+}
+
+// Python test_undue_entries_stay_parked.
+#[test]
+fn reapsoft_only_due() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let due: ChannelId = ChannelId(1_009);
+    let later: ChannelId = ChannelId(1_010);
+    for id in [due, later] {
+        owner.handle(enqueue_scheduled(id, 0), NOW);
+    }
+    owner.handle(
+        Request::MarkSoft {
+            id: due,
+            last_error: None,
+            hard_threshold: 10,
+            retry_seconds: 0,
+        },
+        NOW,
+    );
+    owner.handle(
+        Request::MarkSoft {
+            id: later,
+            last_error: None,
+            hard_threshold: 10,
+            retry_seconds: 100,
+        },
+        NOW,
+    );
+    assert_eq!(owner.handle(Request::ReapSoft, NOW), Value::Int(1));
+    assert_eq!(record(&owner, due).state, State::Scheduled);
+    assert_eq!(record(&owner, later).state, State::SoftUnavailable);
+}
+
+// Python test_due_entries_move_back_to_scheduled: a reaped channel is
+// queued again and pops at due now.
+#[test]
+fn reaped_channel_is_popped() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_011);
+    owner.handle(enqueue_scheduled(id, 1), NOW);
+    owner.handle(
+        Request::MarkSoft {
+            id,
+            last_error: None,
+            hard_threshold: 10,
+            retry_seconds: 0,
+        },
+        NOW,
+    );
+    assert_eq!(owner.handle(Request::ReapSoft, NOW), Value::Int(1));
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::Scheduled);
+    assert_eq!(rec.next_due, NOW);
+    assert_eq!(rec.next_retry, 0);
+    assert!(rec.flags.contains(Flags::HAS_NEXT_DUE));
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0, 1], NOW);
+    assert_eq!(
+        popped.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(),
+        vec![(id, 1)],
+        "REAPSOFT used the wrong tier"
+    );
+}
+
+// Python test_not_found_requires_confirmations: below the threshold the
+// channel is rescheduled for a retry and not marked.
+#[test]
+fn notfoundconfirmed_below_threshold_requeues() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_012);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(popped.len(), 1);
+    let reply: Value = owner.handle(
+        Request::NotFoundConfirmed {
+            id,
+            last_error: Some("HTTP 404".to_string()),
+            threshold: 3,
+            retry_seconds: 100,
+        },
+        NOW,
+    );
+    assert_eq!(reply, Value::Int(0));
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::Scheduled);
+    assert_eq!(rec.not_found_attempts, 1);
+    assert_eq!(rec.last_not_found, NOW);
+    assert_eq!(rec.next_retry, NOW + 100);
+    assert_eq!(rec.next_due, NOW + 100);
+    assert!(!owner.leases.is_leased(id));
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW + 100);
+    assert_eq!(popped.len(), 1);
+}
+
+// Python test_third_not_found_marks_terminal.
+#[test]
+fn notfoundconfirmed_at_threshold_marks() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_013);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let call = |owner: &mut Owner, now: u32| {
+        owner.handle(
+            Request::NotFoundConfirmed {
+                id,
+                last_error: Some("HTTP 404".to_string()),
+                threshold: 3,
+                retry_seconds: 100,
+            },
+            now,
+        )
+    };
+    assert_eq!(call(&mut owner, NOW), Value::Int(0));
+    assert_eq!(call(&mut owner, NOW + 100), Value::Int(0));
+    assert_eq!(call(&mut owner, NOW + 200), Value::Int(1));
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::NotFound);
+    assert_eq!(rec.not_found_attempts, 3);
+    assert_eq!(rec.retries_done, 2);
+    assert!(!rec.flags.contains(Flags::HAS_NEXT_DUE));
+    assert_eq!(
+        blob(&owner, id, BlobField::LastError),
+        Some("HTTP 404".to_string())
+    );
+}
+
+// Python test_update_parked_record_absent_member: not parked in that
+// state, so nothing is written.
+#[test]
+fn updateparked_false_when_not_parked() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_014);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let before: Record = record(&owner, id);
+    let reply: Value = owner.handle(
+        Request::UpdateParked {
+            id,
+            state: State::LowSubs,
+            extras: vec![("checked_at".to_string(), "5".to_string())],
+        },
+        NOW,
+    );
+    assert_eq!(reply, Value::Int(0));
+    assert_eq!(record(&owner, id), before);
+    assert!(owner.store.get(ChannelId(1_099)).is_none());
+}
+
+// Python test_update_parked_record_merges via the command wrapper.
+#[test]
+fn updateparked_merges_fields() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_015);
+    owner.handle(
+        mark_with_extras(id, State::LowSubs, &[("subscriber_count", "50")]),
+        NOW,
+    );
+    let reply: Value = owner.handle(
+        Request::UpdateParked {
+            id,
+            state: State::LowSubs,
+            extras: vec![
+                ("checked_at".to_string(), "123".to_string()),
+                ("subscriber_count".to_string(), "60".to_string()),
+            ],
+        },
+        NOW,
+    );
+    assert_eq!(reply, Value::Int(1));
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::LowSubs);
+    assert_eq!(rec.checked_at, 123);
+    assert_eq!(rec.parked_subs.get(), Some(60));
+}
+
+// MARK and UPDATEPARKED reject a non-terminal state argument before
+// reading or writing anything.
+#[test]
+fn mark_unknown_state_rejected() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_016);
+    let reply: Value = owner.handle(mark_request(id, State::Scheduled), NOW);
+    let message: String = error_text(&reply);
+    assert!(message.contains("not terminal"), "{message:?}");
+    assert!(owner.store.get(id).is_none(), "a record was written");
+
+    let reply: Value = owner.handle(
+        Request::UpdateParked {
+            id,
+            state: State::Scheduled,
+            extras: Vec::new(),
+        },
+        NOW,
+    );
+    assert!(error_text(&reply).contains("not terminal"));
+}
+
+/// The REAPSOFT scan commits in bounded groups. 2,500 due channels are
+/// 2,500 `Put`s and 2,500 `Sched` entries; the apply step reaps them in
+/// three commits of 1,000/1,000/500 channels.
+#[test]
+fn reapsoft_commits_in_bounded_groups() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let mut entries: Vec<Entry> = Vec::with_capacity(2_500);
+    for index in 0..2_500u32 {
+        let rec: Record = Record {
+            state: State::SoftUnavailable,
+            tier: u8::try_from(index % 2).unwrap(),
+            next_retry: 1,
+            sched_seq: 1,
+            ..Record::default()
+        };
+        entries.push(Entry::Put {
+            id: ChannelId(10_000 + u128::from(index)),
+            rec,
+        });
+    }
+    owner.store.commit(entries).expect("seed soft channels");
+
+    let before: u64 = owner.store.next_lsn();
+    assert_eq!(owner.handle(Request::ReapSoft, NOW), Value::Int(2_500));
+    let commits: u64 = owner.store.next_lsn() - before;
+    assert_eq!(commits, 3, "REAPSOFT did not commit in bounded groups");
+
+    let counts: &crate::counts::Counts = owner.store.counts();
+    assert_eq!(
+        counts.by_state[State::SoftUnavailable as usize],
+        0,
+        "a soft channel was left parked"
+    );
+    assert_eq!(
+        counts.by_state[State::Scheduled as usize],
+        2_500,
+        "not every due channel was reaped"
+    );
+    let due: u64 = counts.due_by_tier.iter().sum();
+    assert_eq!(due, 2_500);
+}
+
+/// UNMARK, FORCE, MARKPARTIAL 1, REAPSOFT and NOTFOUNDCONFIRMED 0 all
+/// add their `Sched` entry in the same WAL group as the record, so the
+/// channel survives a power loss before a checkpoint (same pattern as
+/// `scheduled_channel_survives_power_loss_before_checkpoint`).
+#[test]
+fn terminal_reschedule_survives_power_loss() {
+    type Step = fn(&mut Owner, ChannelId);
+    fn mark_terminal(owner: &mut Owner, id: ChannelId) {
+        assert_eq!(
+            owner.handle(mark_request(id, State::NotFound), NOW),
+            ok_reply()
+        );
+    }
+    let cases: [(&str, Step, Step); 5] = [
+        (
+            "unmark",
+            |owner, id| {
+                owner.handle(enqueue_scheduled(id, 1), NOW);
+                mark_terminal(owner, id);
+            },
+            |owner, id| {
+                assert_eq!(
+                    owner.handle(
+                        Request::Unmark {
+                            id,
+                            score: None,
+                            tier: None,
+                        },
+                        NOW
+                    ),
+                    ok_reply()
+                );
+            },
+        ),
+        (
+            "force",
+            |owner, id| {
+                owner.handle(enqueue_scheduled(id, 1), NOW);
+                mark_terminal(owner, id);
+            },
+            |owner, id| {
+                assert_eq!(
+                    owner.handle(
+                        Request::Force {
+                            id,
+                            mode: ForceMode::Full,
+                            source: ForceSource::Cli,
+                        },
+                        NOW
+                    ),
+                    ok_reply()
+                );
+            },
+        ),
+        (
+            "markpartial 1",
+            |owner, id| {
+                owner.handle(enqueue_scheduled(id, 1), NOW);
+            },
+            |owner, id| {
+                let popped: Vec<(ChannelId, u8, u64)> =
+                    pop(owner, 1, &[1], NOW);
+                assert_eq!(popped.len(), 1);
+                assert_eq!(
+                    owner.handle(
+                        Request::MarkPartial {
+                            id,
+                            last_error: None,
+                            retry_seconds: 1_000,
+                            max_retries: 1,
+                            expected: None,
+                        },
+                        NOW
+                    ),
+                    Value::Int(1)
+                );
+            },
+        ),
+        (
+            "reapsoft",
+            |owner, id| {
+                owner.handle(enqueue_scheduled(id, 1), NOW);
+            },
+            |owner, id| {
+                assert_eq!(
+                    owner.handle(
+                        Request::MarkSoft {
+                            id,
+                            last_error: None,
+                            hard_threshold: 10,
+                            retry_seconds: 0,
+                        },
+                        NOW
+                    ),
+                    ok_reply()
+                );
+                assert_eq!(owner.handle(Request::ReapSoft, NOW), Value::Int(1));
+            },
+        ),
+        (
+            "notfoundconfirmed 0",
+            |owner, id| {
+                owner.handle(enqueue_scheduled(id, 1), NOW);
+            },
+            |owner, id| {
+                let popped: Vec<(ChannelId, u8, u64)> =
+                    pop(owner, 1, &[1], NOW);
+                assert_eq!(popped.len(), 1);
+                assert_eq!(
+                    owner.handle(
+                        Request::NotFoundConfirmed {
+                            id,
+                            last_error: None,
+                            threshold: 5,
+                            retry_seconds: 100,
+                        },
+                        NOW
+                    ),
+                    Value::Int(0)
+                );
+            },
+        ),
+    ];
+    for (name, prepare, act) in cases {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let synced: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let sched: std::path::PathBuf = d.path().join("sched");
+        let id: ChannelId = ChannelId(910);
+        {
+            let mut owner: Owner = owner_with_tiers(d.path(), 2);
+            prepare(&mut owner, id);
+            owner.checkpoint().unwrap();
+            if sched.exists() {
+                copy_dir(&sched, synced.path());
+            }
+            act(&mut owner, id);
+            // Dropped without a checkpoint: the schedule files lose
+            // every write since the checkpoint.
+        }
+        std::fs::remove_dir_all(&sched).unwrap();
+        copy_dir(synced.path(), &sched);
+        let mut owner: Owner = owner_with_tiers(d.path(), 2);
+        let popped: Vec<(ChannelId, u8, u64)> =
+            pop(&mut owner, 10, &[0, 1], NOW + 1_000);
+        assert_eq!(
+            popped.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(),
+            vec![(id, 1)],
+            "{name}: the scheduled channel was lost"
+        );
+    }
+}
+
+#[test]
+fn parse_rejects_bad_arity_and_numbers_14() {
+    let good: [&[&str]; 5] = [
+        &["CHANNEL.MARK", VALID, "not_found", "-", "-", "-"],
+        &["CHANNEL.UNMARK", VALID, "-", "-"],
+        &["CHANNEL.FORCE", VALID, "full", "cli"],
+        &["CHANNEL.CLEARFORCE", VALID],
+        &["CHANNEL.REAPSOFT"],
+    ];
+    for args in good {
+        let args: Vec<Vec<u8>> = arg_vec(args);
+        assert!(Request::parse(&args).is_ok(), "{args:?}");
+    }
+    let good: [&[&str]; 3] = [
+        &["CHANNEL.MARKPARTIAL", VALID, "-", "100", "3", "-"],
+        &["CHANNEL.MARKSOFT", VALID, "-", "3", "86400"],
+        &["CHANNEL.NOTFOUNDCONFIRMED", VALID, "-", "3", "100"],
+    ];
+    for args in good {
+        let args: Vec<Vec<u8>> = arg_vec(args);
+        assert!(Request::parse(&args).is_ok(), "{args:?}");
+    }
+    let good_parked: Vec<Vec<u8>> = arg_vec(&[
+        "CHANNEL.UPDATEPARKED",
+        VALID,
+        "low_subs",
+        "{\"checked_at\": 123}",
+    ]);
+    assert!(Request::parse(&good_parked).is_ok());
+
+    let cases: [(&[&str], &str); 11] = [
+        (&["CHANNEL.MARK", VALID], "expects 5"),
+        (
+            &[
+                "CHANNEL.MARK",
+                "ucIDDTKpFprPwQ36bbhYbSvw",
+                "not_found",
+                "-",
+                "-",
+                "-",
+            ],
+            "bad channel ID",
+        ),
+        (
+            &["CHANNEL.MARK", VALID, "no_such_state", "-", "-", "-"],
+            "state",
+        ),
+        (
+            &["CHANNEL.MARK", VALID, "not_found", "-", "-", "{"],
+            "extra JSON",
+        ),
+        (&["CHANNEL.UNMARK", VALID, "x", "-"], "score"),
+        (&["CHANNEL.FORCE", VALID, "bogus", "cli"], "mode"),
+        (
+            &["CHANNEL.MARKPARTIAL", VALID, "-", "x", "3", "-"],
+            "retry seconds",
+        ),
+        (
+            &["CHANNEL.MARKSOFT", VALID, "-", "x", "1"],
+            "hard threshold",
+        ),
+        (
+            &["CHANNEL.NOTFOUNDCONFIRMED", VALID, "-", "x", "1"],
+            "threshold",
+        ),
+        (
+            &["CHANNEL.UPDATEPARKED", VALID, "low_subs", "[]"],
+            "extra JSON",
+        ),
+        (&["CHANNEL.REAPSOFT", VALID], "expects 0"),
+    ];
+    for (bad, expected) in cases {
+        let args: Vec<Vec<u8>> = arg_vec(bad);
+        let err: String =
+            Request::parse(&args).expect_err("bad arguments parsed");
+        assert!(err.contains(expected), "{err:?} does not name {expected:?}");
+    }
 }

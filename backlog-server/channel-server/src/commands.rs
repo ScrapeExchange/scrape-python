@@ -23,8 +23,8 @@ use crate::id::ChannelId;
 use crate::ops_tier::UpdateTierArgs;
 use crate::owner::{Owner, record_is_live};
 use crate::record::{
-    self, DERIVED_FIELDS, FIELD_MAP, Flags, RESERVED_FIELDS, Record, Source,
-    State,
+    self, DERIVED_FIELDS, FIELD_MAP, Flags, ForceMode, ForceSource,
+    RESERVED_FIELDS, Record, Source, State,
 };
 use crate::store::{Channel, StoreError};
 use crate::wal::Entry;
@@ -112,6 +112,61 @@ pub enum Request {
     },
     /// `CHANNEL.BACKOFF <id> <seconds>`
     Backoff { id: ChannelId, seconds: u32 },
+    /// `CHANNEL.MARK <id> <state> <note|-> <last_error|-> <extras|->`
+    Mark {
+        id: ChannelId,
+        state: State,
+        note: Option<String>,
+        last_error: Option<String>,
+        extras: Vec<(String, String)>,
+    },
+    /// `CHANNEL.UNMARK <id> <score|-> <tier|->`
+    Unmark {
+        id: ChannelId,
+        score: Option<u32>,
+        tier: Option<u8>,
+    },
+    /// `CHANNEL.FORCE <id> <mode> <source>`
+    Force {
+        id: ChannelId,
+        mode: ForceMode,
+        source: ForceSource,
+    },
+    /// `CHANNEL.CLEARFORCE <id>`
+    ClearForce { id: ChannelId },
+    /// `CHANNEL.MARKPARTIAL <id> <last_error|-> <retry_seconds>`
+    /// ` <max_retries> <expected|->`
+    MarkPartial {
+        id: ChannelId,
+        last_error: Option<String>,
+        retry_seconds: u32,
+        max_retries: u8,
+        expected: Option<u16>,
+    },
+    /// `CHANNEL.MARKSOFT <id> <last_error|-> <hard_threshold>`
+    /// ` <retry_seconds>`
+    MarkSoft {
+        id: ChannelId,
+        last_error: Option<String>,
+        hard_threshold: u32,
+        retry_seconds: u32,
+    },
+    /// `CHANNEL.REAPSOFT`
+    ReapSoft,
+    /// `CHANNEL.NOTFOUNDCONFIRMED <id> <last_error|-> <threshold>`
+    /// ` <retry_seconds>`
+    NotFoundConfirmed {
+        id: ChannelId,
+        last_error: Option<String>,
+        threshold: u32,
+        retry_seconds: u32,
+    },
+    /// `CHANNEL.UPDATEPARKED <id> <state> <extras-json>`
+    UpdateParked {
+        id: ChannelId,
+        state: State,
+        extras: Vec<(String, String)>,
+    },
 }
 
 impl Request {
@@ -141,6 +196,15 @@ impl Request {
             "CHANNEL.PROGRESS" => parse_progress(rest),
             "CHANNEL.RETRYMISSING" => parse_retrymissing(rest),
             "CHANNEL.BACKOFF" => parse_backoff(rest),
+            "CHANNEL.MARK" => parse_mark(rest),
+            "CHANNEL.UNMARK" => parse_unmark(rest),
+            "CHANNEL.FORCE" => parse_force(rest),
+            "CHANNEL.CLEARFORCE" => parse_clearforce(rest),
+            "CHANNEL.MARKPARTIAL" => parse_markpartial(rest),
+            "CHANNEL.MARKSOFT" => parse_marksoft(rest),
+            "CHANNEL.REAPSOFT" => parse_no_args(rest, Request::ReapSoft),
+            "CHANNEL.NOTFOUNDCONFIRMED" => parse_notfound(rest),
+            "CHANNEL.UPDATEPARKED" => parse_updateparked(rest),
             _ => Err(format!("unknown command {name}")),
         }
     }
@@ -281,6 +345,7 @@ fn parse_no_args(
         Request::Counts => "CHANNEL.COUNTS",
         Request::Info => "CHANNEL.INFO",
         Request::SchedStats => "CHANNEL.SCHEDSTATS",
+        Request::ReapSoft => "CHANNEL.REAPSOFT",
         _ => "CHANNEL",
     };
     arity(args, 0, name)?;
@@ -478,6 +543,144 @@ fn parse_backoff(args: &[Vec<u8>]) -> Result<Request, String> {
     })
 }
 
+/// An optional text argument: `-` means absent.
+fn opt_text(arg: &[u8], what: &str) -> Result<Option<String>, String> {
+    let value: &str = text(arg, what)?;
+    if value == "-" {
+        return Ok(None);
+    }
+    Ok(Some(value.to_string()))
+}
+
+fn parse_state(arg: &[u8], what: &str) -> Result<State, String> {
+    let value: &str = text(arg, what)?;
+    State::from_name(value)
+        .ok_or_else(|| format!("bad {what} {value:?}: unknown state"))
+}
+
+/// The extra JSON object as key/value pairs. Numbers become their
+/// decimal text so the record fields can parse them.
+fn parse_extras(
+    arg: &[u8],
+    what: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let value: &str = text(arg, what)?;
+    if value == "-" {
+        return Ok(Vec::new());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(value)
+        .map_err(|err| format!("bad {what}: {err}"))?;
+    let serde_json::Value::Object(map) = parsed else {
+        return Err(format!("bad {what}: expected a JSON object"));
+    };
+    let mut extras: Vec<(String, String)> = Vec::with_capacity(map.len());
+    for (key, value) in map {
+        let text: String = match value {
+            serde_json::Value::String(text) => text,
+            serde_json::Value::Number(number) => number.to_string(),
+            _ => {
+                return Err(format!(
+                    "bad {what}: extra {key} is not a string or number"
+                ));
+            }
+        };
+        extras.push((key, text));
+    }
+    Ok(extras)
+}
+
+fn parse_mark(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 5, "CHANNEL.MARK")?;
+    Ok(Request::Mark {
+        id: parse_id(&args[0])?,
+        state: parse_state(&args[1], "state")?,
+        note: opt_text(&args[2], "note")?,
+        last_error: opt_text(&args[3], "last error")?,
+        extras: parse_extras(&args[4], "extra JSON")?,
+    })
+}
+
+fn parse_unmark(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 3, "CHANNEL.UNMARK")?;
+    let score: Option<u32> = opt_u32(&args[1], "score")?;
+    let tier: Option<u8> = match text(&args[2], "tier")? {
+        "-" => None,
+        value => Some(value.parse().map_err(|_| {
+            format!("bad tier {value:?}: expected a small number or -")
+        })?),
+    };
+    Ok(Request::Unmark {
+        id: parse_id(&args[0])?,
+        score,
+        tier,
+    })
+}
+
+fn parse_force(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 3, "CHANNEL.FORCE")?;
+    let mode_text: &str = text(&args[1], "mode")?;
+    let mode: ForceMode = ForceMode::from_name(mode_text).ok_or_else(|| {
+        format!("bad mode {mode_text:?}: expected default, full or metadata")
+    })?;
+    let source_text: &str = text(&args[2], "source")?;
+    // Free-form labels have no record field; keep the wire value only
+    // when it names a known force source.
+    let source: ForceSource =
+        ForceSource::from_name(source_text).unwrap_or(ForceSource::Unknown);
+    Ok(Request::Force {
+        id: parse_id(&args[0])?,
+        mode,
+        source,
+    })
+}
+
+fn parse_clearforce(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 1, "CHANNEL.CLEARFORCE")?;
+    Ok(Request::ClearForce {
+        id: parse_id(&args[0])?,
+    })
+}
+
+fn parse_markpartial(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 5, "CHANNEL.MARKPARTIAL")?;
+    Ok(Request::MarkPartial {
+        id: parse_id(&args[0])?,
+        last_error: opt_text(&args[1], "last error")?,
+        retry_seconds: parse_u32(&args[2], "retry seconds")?,
+        max_retries: parse_u8(&args[3], "max retries")?,
+        expected: opt_u16(&args[4], "expected count")?,
+    })
+}
+
+fn parse_marksoft(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 4, "CHANNEL.MARKSOFT")?;
+    Ok(Request::MarkSoft {
+        id: parse_id(&args[0])?,
+        last_error: opt_text(&args[1], "last error")?,
+        hard_threshold: parse_u32(&args[2], "hard threshold")?,
+        retry_seconds: parse_u32(&args[3], "retry seconds")?,
+    })
+}
+
+fn parse_notfound(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 4, "CHANNEL.NOTFOUNDCONFIRMED")?;
+    Ok(Request::NotFoundConfirmed {
+        id: parse_id(&args[0])?,
+        last_error: opt_text(&args[1], "last error")?,
+        threshold: parse_u32(&args[2], "threshold")?,
+        retry_seconds: parse_u32(&args[3], "retry seconds")?,
+    })
+}
+
+fn parse_updateparked(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 3, "CHANNEL.UPDATEPARKED")?;
+    Ok(Request::UpdateParked {
+        id: parse_id(&args[0])?,
+        state: parse_state(&args[1], "state")?,
+        extras: parse_extras(&args[2], "extra JSON")?,
+    })
+}
+
 fn parse_u32(arg: &[u8], what: &str) -> Result<u32, String> {
     let value: &str = text(arg, what)?;
     value
@@ -614,6 +817,62 @@ impl Owner {
                 )
             }
             Request::Backoff { id, seconds } => self.backoff(id, seconds, now),
+            Request::Mark {
+                id,
+                state,
+                note,
+                last_error,
+                extras,
+            } => self.mark(id, state, note, last_error, &extras, now),
+            Request::Unmark { id, score, tier } => {
+                self.unmark(id, score, tier, now)
+            }
+            Request::Force { id, mode, source } => {
+                self.force(id, mode, source, now)
+            }
+            Request::ClearForce { id } => self.clear_force(id),
+            Request::MarkPartial {
+                id,
+                last_error,
+                retry_seconds,
+                max_retries,
+                expected,
+            } => self.mark_partial(
+                id,
+                last_error,
+                retry_seconds,
+                max_retries,
+                expected,
+                now,
+            ),
+            Request::MarkSoft {
+                id,
+                last_error,
+                hard_threshold,
+                retry_seconds,
+            } => self.mark_soft(
+                id,
+                last_error,
+                hard_threshold,
+                retry_seconds,
+                now,
+            ),
+            Request::ReapSoft => self.reap_soft(now),
+            Request::NotFoundConfirmed {
+                id,
+                last_error,
+                threshold,
+                retry_seconds,
+            } => self.not_found_confirmed(
+                id,
+                last_error,
+                threshold,
+                retry_seconds,
+                now,
+            ),
+            Request::UpdateParked { id, state, extras } => {
+                self.update_parked(id, state, &extras)
+            }
         }
     }
 
