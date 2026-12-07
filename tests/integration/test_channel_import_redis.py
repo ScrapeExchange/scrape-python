@@ -5,14 +5,28 @@ Requires a live Redis at redis://localhost:6379/1. Clears the
 '''
 
 import asyncio
+import os
+import tempfile
 import time
 import unittest
 from typing import Any
 from unittest.mock import patch
 
 import redis.asyncio as aioredis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
 
+from scrape_exchange.channel_import_checkpoint import (
+    CheckpointStore,
+    backend_digest,
+    file_identity,
+    new_state,
+)
+from scrape_exchange.channel_import_runner import (
+    ImportOptions,
+    StopFlag,
+    run_id_import,
+)
 from scrape_exchange.channel_import_stage import StagePolicy, run_stage
 from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeProgress,
@@ -396,3 +410,110 @@ class TestChannelImportRedisIntegration(
             await client.aclose()
             await proxy.stop()
         self.assertEqual(outcomes, {cid: 'new' for cid in ids})
+
+    async def test_resume_end_to_end(self) -> None:
+        '''A failed run resumes from its checkpoint and finishes.'''
+        total: int = 5000
+        ids: list[str] = [f'UC{n:022d}' for n in range(total)]
+        with tempfile.TemporaryDirectory() as directory:
+            path: str = f'{directory}/in.txt'
+            with open(  # noqa: ASYNC230 - test fixture
+                path, 'w', encoding='utf-8',
+            ) as handle:
+                handle.write('\n'.join(ids) + '\n')
+            checkpoint_path: str = f'{directory}/cp.json'
+            store: CheckpointStore = CheckpointStore(checkpoint_path)
+            store.acquire(resume=False)
+            fd: int = os.open(path, os.O_RDONLY)
+            state = new_state(
+                file_identity(fd, path),
+                known_scope='queue',
+                source='cli',
+                priority=False,
+                backend_digest=backend_digest(
+                    self.queue._redis, 'youtube:channel',
+                ),
+            )
+            options = ImportOptions(
+                known_scope='queue',
+                source='cli',
+                priority=False,
+                max_records=500,
+                max_bytes=4 * 10 ** 6,
+                max_line_bytes=65536,
+                policy=StagePolicy(10.0, 0.5),
+                progress_interval=10 ** 6,
+            )
+            original = self.queue.enqueue_new_many
+            calls: list[int] = []
+
+            async def flaky(
+                channel_ids: list[str], **kwargs: Any,
+            ) -> dict[str, str]:
+                calls.append(1)
+                if len(calls) > 4:
+                    raise RedisConnectionError('proxy died')
+                return await original(channel_ids, **kwargs)
+
+            self.queue.enqueue_new_many = flaky  # type: ignore[method-assign]
+            try:
+                first = await run_id_import(
+                    os.fdopen(fd, 'rb'),
+                    self.queue,
+                    options=options,
+                    stop=StopFlag(),
+                    checkpoint=store,
+                    state=state,
+                )
+                self.assertEqual(first.exit_status, 1)
+                self.assertFalse(first.completed)
+                store.release()
+                resumed_store: CheckpointStore = CheckpointStore(
+                    checkpoint_path,
+                )
+                resumed = resumed_store.acquire(resume=True)
+                self.assertEqual(resumed.next_line, 4 * 500 + 1)
+                self.queue.enqueue_new_many = (  # type: ignore[method-assign]
+                    original
+                )
+                fd2: int = os.open(path, os.O_RDONLY)
+                second = await run_id_import(
+                    os.fdopen(fd2, 'rb'),
+                    self.queue,
+                    options=options,
+                    stop=StopFlag(),
+                    checkpoint=resumed_store,
+                    state=resumed,
+                )
+                resumed_store.release()
+            finally:
+                self.queue.enqueue_new_many = (  # type: ignore[method-assign]
+                    original
+                )
+                store.release()
+        self.assertEqual(second.exit_status, 0)
+        self.assertTrue(second.completed)
+        self.assertEqual(
+            sum(first.classifications.values())
+            + sum(second.classifications.values()),
+            total,
+        )
+        self.assertEqual(second.classifications.get('new'), total - 2000)
+        for channel_id in ids:
+            member: str = f'i:{channel_id}'
+            memberships: int = 0
+            for tier in range(5):
+                score: float | None = await self.redis.zscore(
+                    f'youtube:channel:queue:scheduled:{tier}', member,
+                )
+                if score is not None:
+                    memberships += 1
+            self.assertEqual(memberships, 1)
+        listing_before: dict[str, str] = await self.redis.hgetall(
+            'youtube:channel:listing_counts',
+        )
+        await self.queue.recount_listing(*[f'i:{cid}' for cid in ids])
+        listing_after: dict[str, str] = await self.redis.hgetall(
+            'youtube:channel:listing_counts',
+        )
+        self.assertEqual(listing_before, listing_after)
