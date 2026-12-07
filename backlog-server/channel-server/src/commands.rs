@@ -18,6 +18,7 @@ use std::str;
 
 use backlog_core::resp::Value;
 
+use crate::backpressure::{Admission, Caps, CommandKind, admit};
 use crate::blobs::{BlobField, Blobs};
 use crate::id::ChannelId;
 use crate::ops_tier::UpdateTierArgs;
@@ -772,6 +773,21 @@ fn record_has_field(rec: &Record, name: &str) -> bool {
 impl Owner {
     /// Execute one parsed command at server time *now*.
     pub fn handle(&mut self, req: Request, now: u32) -> Value {
+        let kind: CommandKind = req.kind();
+        let caps: Caps = self.config().caps;
+        let admission: Admission = admit(
+            kind,
+            self.store.delta_bytes(),
+            self.store.wal_bytes(),
+            &caps,
+        );
+        if admission == Admission::Refuse {
+            self.busy_replies = self.busy_replies.saturating_add(1);
+            return match kind {
+                CommandKind::Pop => pop_retry_reply(caps.retry_after_seconds),
+                _ => busy_reply(),
+            };
+        }
         match req {
             Request::Enqueue {
                 id,
@@ -1125,9 +1141,8 @@ impl Owner {
             return pop_reply(&[]);
         }
 
-        // Back-pressure (Task 15): when the store is at its cap, reply
-        // `[retry_after, []]` instead of popping and leaving a TODO hook
-        // here.
+        // Back-pressure is checked in `handle` before dispatch, from
+        // the store's fill, so a refused POP never reaches here.
         let lease_seconds: u32 = self.config().lease_seconds;
         let deadline: u32 = now.saturating_add(lease_seconds);
         let base: u64 = self.leases.next_token();
@@ -1424,15 +1439,15 @@ impl Owner {
         Value::Map(self.info_pairs())
     }
 
-    /// The INFO fields as `(name, value)` pairs. Caps fill arrives with
-    /// Task 15.
+    /// The INFO fields as `(name, value)` pairs, including the
+    /// delta/WAL fill and caps and the refusal count.
     pub fn info_pairs(&self) -> Vec<(Value, Value)> {
-        // TODO(Task 15): add the delta/WAL caps fill fields.
         let counts: &crate::counts::Counts = self.store.counts();
         let records: u64 = counts.by_state.iter().sum();
         let leased: Vec<u64> = self.leases.leased_by_tier();
         let due_total: u64 = counts.due_by_tier.iter().sum();
         let leased_total: u64 = leased.iter().sum();
+        let caps: Caps = self.config().caps;
         vec![
             (
                 meta_key("imported_at"),
@@ -1444,6 +1459,11 @@ impl Owner {
                 int_value(due_total.saturating_sub(leased_total)),
             ),
             (meta_key("leased"), int_value(leased_total)),
+            (meta_key("delta_bytes"), int_value(self.store.delta_bytes())),
+            (meta_key("delta_cap"), int_value(caps.delta_hard)),
+            (meta_key("wal_bytes"), int_value(self.store.wal_bytes())),
+            (meta_key("wal_cap"), int_value(caps.wal_hard)),
+            (meta_key("busy_replies"), int_value(self.busy_replies())),
         ]
     }
 
@@ -1595,6 +1615,20 @@ fn apply_source(
             blob_sets.push((BlobField::SourceLabel, None));
         }
     }
+}
+
+/// The refusal reply for a write at the hard cap: a `BUSY` error, not
+/// an `ERR` the client would treat as a bug.
+fn busy_reply() -> Value {
+    Value::Error("BUSY store full".to_string())
+}
+
+/// The POP reply at the cap: `[retry_after_seconds, []]`.
+fn pop_retry_reply(retry_after_seconds: u32) -> Value {
+    Value::Array(Some(vec![
+        Value::Int(i64::from(retry_after_seconds)),
+        Value::Array(Some(Vec::new())),
+    ]))
 }
 
 /// A POP reply: `[0, [[id, tier, token] …]]`.

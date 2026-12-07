@@ -9,6 +9,7 @@
 
 use std::path::Path;
 
+use crate::backpressure::Caps;
 use crate::id::ChannelId;
 use crate::leases::{self, Leases};
 use crate::manifest::{self, Manifest};
@@ -27,6 +28,8 @@ pub struct OwnerConfig {
     pub tiers: u8,
     /// Lease timeout in seconds.
     pub lease_seconds: u32,
+    /// Back-pressure caps and the reserved quota.
+    pub caps: Caps,
 }
 
 impl Default for OwnerConfig {
@@ -34,6 +37,7 @@ impl Default for OwnerConfig {
         OwnerConfig {
             tiers: 0,
             lease_seconds: DEFAULT_LEASE_SECONDS,
+            caps: Caps::default(),
         }
     }
 }
@@ -46,6 +50,9 @@ pub struct Owner {
     config: OwnerConfig,
     /// When the store was imported, cached from the manifest at open.
     imported_at: Option<u32>,
+    /// Commands refused for back-pressure (Task 17 exports this as
+    /// `channel_busy_replies_total`).
+    pub(crate) busy_replies: u64,
 }
 
 impl Owner {
@@ -88,6 +95,7 @@ impl Owner {
             leases,
             config,
             imported_at,
+            busy_replies: 0,
         })
     }
 
@@ -100,6 +108,11 @@ impl Owner {
     /// The owner configuration.
     pub fn config(&self) -> OwnerConfig {
         self.config
+    }
+
+    /// How many commands have been refused for back-pressure.
+    pub fn busy_replies(&self) -> u64 {
+        self.busy_replies
     }
 
     /// Persist the schedule cursors, the lease table and the store

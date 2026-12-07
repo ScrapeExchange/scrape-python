@@ -1,6 +1,7 @@
 use super::*;
 use std::path::Path;
 
+use crate::backpressure::Caps;
 use crate::leases::Leases;
 use crate::owner::{Owner, OwnerConfig};
 use crate::record::Record;
@@ -24,6 +25,7 @@ fn owner(dir: &Path) -> Owner {
         OwnerConfig {
             tiers: 2,
             lease_seconds: LEASE,
+            caps: Caps::default(),
         },
         NOW,
     )
@@ -1235,6 +1237,7 @@ fn owner_with_tiers(dir: &Path, tiers: u8) -> Owner {
         OwnerConfig {
             tiers,
             lease_seconds: LEASE,
+            caps: Caps::default(),
         },
         NOW,
     )

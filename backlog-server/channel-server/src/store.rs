@@ -566,6 +566,12 @@ impl Store {
         }
         total
     }
+
+    /// The WAL's in-memory size: the bytes over every segment file,
+    /// tracked as groups are appended and segments truncated.
+    pub fn wal_bytes(&self) -> u64 {
+        self.wal.size_bytes()
+    }
 }
 
 /// The estimated bytes of one delta map.

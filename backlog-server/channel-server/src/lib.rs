@@ -11,6 +11,7 @@
 //! `ops_tier`).
 
 pub mod app;
+pub mod backpressure;
 pub mod base;
 pub mod blobs;
 pub mod commands;
@@ -28,6 +29,7 @@ pub mod store;
 pub mod wal;
 
 pub use app::{ChannelApp, spawn_owner};
+pub use backpressure::{Admission, Caps, CommandKind, admit, over_soft};
 pub use commands::{EnqueueMode, Request, SourceSpec};
 pub use leases::{LeaseToken, Leases, requeue_expired};
 pub use ops_tier::UpdateTierArgs;
