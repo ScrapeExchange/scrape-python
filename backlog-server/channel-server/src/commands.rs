@@ -20,6 +20,7 @@ use backlog_core::resp::Value;
 
 use crate::blobs::{BlobField, Blobs};
 use crate::id::ChannelId;
+use crate::ops_tier::UpdateTierArgs;
 use crate::owner::{Owner, record_is_live};
 use crate::record::{
     self, DERIVED_FIELDS, FIELD_MAP, Flags, RESERVED_FIELDS, Record, Source,
@@ -92,6 +93,25 @@ pub enum Request {
     Info,
     /// `CHANNEL.SCHEDSTATS`
     SchedStats,
+    /// `CHANNEL.UPDATETIER <id> <expected|-> <new|-> <next_full|->`
+    /// ` <tier> <interval> <missing_base> <catch_all_tier>`
+    /// ` <catch_all_interval> <unpublished_retries> <full> <topic>`
+    /// ` <with_progress>`
+    UpdateTier(UpdateTierArgs),
+    /// `CHANNEL.PROGRESS <id> <existing 0|1>`
+    Progress { id: ChannelId, existing: bool },
+    /// `CHANNEL.RETRYMISSING <id> <now> <missing_base>`
+    /// ` <catch_all_tier> <catch_all_interval> <unpublished_retries>`
+    RetryMissing {
+        id: ChannelId,
+        now: u32,
+        missing_base: i64,
+        catch_all_tier: u8,
+        catch_all_interval: i32,
+        unpublished_retries: i64,
+    },
+    /// `CHANNEL.BACKOFF <id> <seconds>`
+    Backoff { id: ChannelId, seconds: u32 },
 }
 
 impl Request {
@@ -117,6 +137,10 @@ impl Request {
             "CHANNEL.COUNTS" => parse_no_args(rest, Request::Counts),
             "CHANNEL.INFO" => parse_no_args(rest, Request::Info),
             "CHANNEL.SCHEDSTATS" => parse_no_args(rest, Request::SchedStats),
+            "CHANNEL.UPDATETIER" => parse_updatetier(rest),
+            "CHANNEL.PROGRESS" => parse_progress(rest),
+            "CHANNEL.RETRYMISSING" => parse_retrymissing(rest),
+            "CHANNEL.BACKOFF" => parse_backoff(rest),
             _ => Err(format!("unknown command {name}")),
         }
     }
@@ -347,6 +371,120 @@ fn parse_usize(arg: &[u8], what: &str) -> Result<usize, String> {
         .map_err(|_| format!("bad {what} {value:?}: expected a number"))
 }
 
+fn parse_i32(arg: &[u8], what: &str) -> Result<i32, String> {
+    let value: &str = text(arg, what)?;
+    value
+        .parse()
+        .map_err(|_| format!("bad {what} {value:?}: expected a signed number"))
+}
+
+fn parse_i64(arg: &[u8], what: &str) -> Result<i64, String> {
+    let value: &str = text(arg, what)?;
+    value
+        .parse()
+        .map_err(|_| format!("bad {what} {value:?}: expected a signed number"))
+}
+
+/// An optional numeric argument: `-` means absent.
+fn opt_u32(arg: &[u8], what: &str) -> Result<Option<u32>, String> {
+    let value: &str = text(arg, what)?;
+    if value == "-" {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| format!("bad {what} {value:?}: expected a number or -"))
+}
+
+fn opt_u16(arg: &[u8], what: &str) -> Result<Option<u16>, String> {
+    let value: &str = text(arg, what)?;
+    if value == "-" {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| format!("bad {what} {value:?}: expected a number or -"))
+}
+
+fn parse_flag(arg: &[u8], what: &str) -> Result<bool, String> {
+    let value: &str = text(arg, what)?;
+    match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        other => Err(format!("bad {what} {other:?}: expected 0 or 1")),
+    }
+}
+
+fn parse_updatetier(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 13, "CHANNEL.UPDATETIER")?;
+    let id: ChannelId = parse_id(&args[0])?;
+    let expected: Option<u32> = opt_u32(&args[1], "expected count")?;
+    let new_count: Option<u16> = opt_u16(&args[2], "new count")?;
+    let next_full: Option<u32> = opt_u32(&args[3], "next full scrape")?;
+    let tier: i32 = parse_i32(&args[4], "tier")?;
+    let interval: i32 = parse_i32(&args[5], "interval")?;
+    let missing_base: i64 = parse_i64(&args[6], "missing base")?;
+    let catch_all_tier: u8 = parse_u8(&args[7], "catch-all tier")?;
+    let catch_all_interval: i32 = parse_i32(&args[8], "catch-all interval")?;
+    let unpublished_retries: i64 = parse_i64(&args[9], "unpublished retries")?;
+    // The client computes next_full from `full_scrape` before the call,
+    // so the flag itself has no server-side effect.
+    let _full: bool = parse_flag(&args[10], "full")?;
+    let topic: bool = parse_flag(&args[11], "topic")?;
+    let with_progress: bool = parse_flag(&args[12], "with_progress")?;
+    Ok(Request::UpdateTier(UpdateTierArgs {
+        id,
+        expected,
+        new_count,
+        next_full,
+        tier,
+        interval,
+        missing_base,
+        catch_all_tier,
+        catch_all_interval,
+        unpublished_retries,
+        topic,
+        with_progress,
+    }))
+}
+
+fn parse_progress(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 2, "CHANNEL.PROGRESS")?;
+    Ok(Request::Progress {
+        id: parse_id(&args[0])?,
+        existing: parse_flag(&args[1], "existing")?,
+    })
+}
+
+fn parse_retrymissing(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 6, "CHANNEL.RETRYMISSING")?;
+    Ok(Request::RetryMissing {
+        id: parse_id(&args[0])?,
+        now: parse_u32(&args[1], "now")?,
+        missing_base: parse_i64(&args[2], "missing base")?,
+        catch_all_tier: parse_u8(&args[3], "catch-all tier")?,
+        catch_all_interval: parse_i32(&args[4], "catch-all interval")?,
+        unpublished_retries: parse_i64(&args[5], "unpublished retries")?,
+    })
+}
+
+fn parse_backoff(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 2, "CHANNEL.BACKOFF")?;
+    Ok(Request::Backoff {
+        id: parse_id(&args[0])?,
+        seconds: parse_u32(&args[1], "seconds")?,
+    })
+}
+
+fn parse_u32(arg: &[u8], what: &str) -> Result<u32, String> {
+    let value: &str = text(arg, what)?;
+    value
+        .parse()
+        .map_err(|_| format!("bad {what} {value:?}: expected a number"))
+}
+
 fn resp_error(message: impl std::fmt::Display) -> Value {
     Value::Error(format!("ERR {message}"))
 }
@@ -355,7 +493,7 @@ pub(crate) fn error_reply(message: impl std::fmt::Display) -> Value {
     resp_error(message)
 }
 
-fn commit_error(err: StoreError) -> Value {
+pub(crate) fn commit_error(err: StoreError) -> Value {
     resp_error(err)
 }
 
@@ -365,7 +503,7 @@ fn bulk(text: &str) -> Value {
 
 /// The `queued` definition used throughout: state `scheduled`,
 /// `HAS_NEXT_DUE` set, and no lease held.
-fn is_queued(
+pub(crate) fn is_queued(
     rec: &Record,
     leases: &crate::leases::Leases,
     id: ChannelId,
@@ -453,6 +591,29 @@ impl Owner {
             Request::Counts => self.counts_reply(),
             Request::Info => self.info_reply(),
             Request::SchedStats => self.schedstats_reply(),
+            Request::UpdateTier(args) => self.update_tier(args, now),
+            Request::Progress { id, existing } => self.progress(id, existing),
+            Request::RetryMissing {
+                id,
+                now: client_now,
+                missing_base,
+                catch_all_tier,
+                catch_all_interval,
+                unpublished_retries,
+            } => {
+                if let Err(err) = self.check_tier(catch_all_tier) {
+                    return err;
+                }
+                self.retry_missing(
+                    id,
+                    client_now,
+                    missing_base,
+                    catch_all_tier,
+                    catch_all_interval,
+                    unpublished_retries,
+                )
+            }
+            Request::Backoff { id, seconds } => self.backoff(id, seconds, now),
         }
     }
 
@@ -802,7 +963,7 @@ impl Owner {
     }
 
     /// Reject a tier argument the schedule has no queue for.
-    fn check_tier(&self, tier: u8) -> Result<(), Value> {
+    pub(crate) fn check_tier(&self, tier: u8) -> Result<(), Value> {
         if tier >= self.config().tiers {
             return Err(resp_error(format!(
                 "tier {tier} out of range: {} tiers",
@@ -814,7 +975,7 @@ impl Owner {
 
     /// The schedule tier for a stored record: a tier the schedule has
     /// no queue for (the tier count was lowered) maps to tier 0.
-    fn sched_tier(&self, tier: u8) -> u8 {
+    pub(crate) fn sched_tier(&self, tier: u8) -> u8 {
         if tier >= self.config().tiers { 0 } else { tier }
     }
 
@@ -1088,7 +1249,7 @@ fn meta_key(name: &str) -> Value {
     Value::Bulk(Some(name.as_bytes().to_vec()))
 }
 
-fn ok_reply() -> Value {
+pub(crate) fn ok_reply() -> Value {
     Value::Simple("OK".to_string())
 }
 

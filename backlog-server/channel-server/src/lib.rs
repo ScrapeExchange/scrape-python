@@ -6,8 +6,9 @@
 //! files and their sparse index (`base`), the change log (`wal`), the
 //! store manifest (`manifest`), the store itself (`store`), the
 //! one-partition merge (`merge`), the near-heap/hour-file schedule
-//! (`schedule`) and the durable leases (`leases`). The RESP command
-//! layer arrives in a later task.
+//! (`schedule`), the durable leases (`leases`) and the RESP command
+//! layer (`commands`, with the tier and progress commands in
+//! `ops_tier`).
 
 pub mod app;
 pub mod base;
@@ -18,6 +19,7 @@ pub mod id;
 pub mod leases;
 pub mod manifest;
 pub mod merge;
+pub mod ops_tier;
 pub mod owner;
 pub mod record;
 pub mod schedule;
@@ -27,6 +29,7 @@ pub mod wal;
 pub use app::{ChannelApp, spawn_owner};
 pub use commands::{EnqueueMode, Request, SourceSpec};
 pub use leases::{LeaseToken, Leases, requeue_expired};
+pub use ops_tier::UpdateTierArgs;
 pub use owner::{DEFAULT_LEASE_SECONDS, Owner, OwnerConfig};
 pub use schedule::{NEAR_HEAP_CAP, Schedule, ScheduleConfig};
 

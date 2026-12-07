@@ -452,7 +452,14 @@ fn promote_queued_keeps_due() {
 
 #[test]
 fn every_finishing_command_ends_lease() {
-    for command in ["ENQUEUE", "PROMOTE"] {
+    let commands: [&str; 5] = [
+        "ENQUEUE",
+        "PROMOTE",
+        "UPDATETIER",
+        "UPDATETIER no progress",
+        "RETRYMISSING",
+    ];
+    for command in commands {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let mut owner: Owner = owner(d.path());
         let id: ChannelId = ChannelId(19);
@@ -466,9 +473,32 @@ fn every_finishing_command_ends_lease() {
             "PROMOTE" => {
                 owner.handle(promote(id, 0, &[("handle", "h")]), NOW + 5)
             }
+            "UPDATETIER" => {
+                let mut args: UpdateTierArgs = tier_args(id);
+                args.expected = None;
+                args.interval = 1_000;
+                owner.handle(Request::UpdateTier(args), NOW + 5)
+            }
+            "UPDATETIER no progress" => {
+                let mut args: UpdateTierArgs = tier_args(id);
+                args.interval = 1_000;
+                args.with_progress = false;
+                owner.handle(Request::UpdateTier(args), NOW + 5)
+            }
+            "RETRYMISSING" => owner.handle(
+                Request::RetryMissing {
+                    id,
+                    now: NOW + 5,
+                    missing_base: 86_400,
+                    catch_all_tier: 1,
+                    catch_all_interval: 604_800,
+                    unpublished_retries: 1,
+                },
+                NOW + 5,
+            ),
             other => panic!("unhandled finishing command {other}"),
         };
-        assert_eq!(reply, Value::Int(1), "{command}");
+        assert!(!matches!(reply, Value::Error(_)), "{command}: {reply:?}");
         assert!(
             !owner.leases.is_leased(id),
             "{command} did not end the lease"
@@ -774,7 +804,7 @@ fn stored_out_of_range_tier_schedules_in_tier_zero() {
 
 // ---- Task 12b: meta, state, counts and stats commands ----
 
-use crate::record::{Opt32, Opt64};
+use crate::record::{ForceMode, ForceSource, Opt32, Opt64};
 
 fn setmeta(id: ChannelId, pairs: &[(&str, &str)]) -> Request {
     Request::SetMeta {
@@ -1140,6 +1170,840 @@ fn parse_rejects_bad_arity_12b() {
         &["CHANNEL.MGETMETA", "1", "handle", VALID],
         &["CHANNEL.COUNTS"],
         &["CHANNEL.SCHEDSTATS"],
+    ];
+    for args in good {
+        let args: Vec<Vec<u8>> = arg_vec(args);
+        assert!(Request::parse(&args).is_ok(), "{args:?}");
+    }
+}
+
+// ---- Task 13: tier, progress and missing-subscriber commands ----
+
+use crate::ops_tier::UpdateTierArgs;
+
+/// An owner with *tiers* schedule tiers, for the catch-all branches.
+fn owner_with_tiers(dir: &Path, tiers: u8) -> Owner {
+    Owner::open(
+        dir,
+        &store_config(tiers),
+        OwnerConfig {
+            tiers,
+            lease_seconds: LEASE,
+        },
+        NOW,
+    )
+    .unwrap()
+}
+
+/// Default UPDATETIER arguments: change the fields a test cares about.
+fn tier_args(id: ChannelId) -> UpdateTierArgs {
+    UpdateTierArgs {
+        id,
+        expected: Some(0),
+        new_count: Some(1),
+        next_full: Some(1),
+        tier: 0,
+        interval: 86_400,
+        missing_base: 86_400,
+        catch_all_tier: 1,
+        catch_all_interval: 604_800,
+        unpublished_retries: 1,
+        topic: false,
+        with_progress: true,
+    }
+}
+
+/// A scheduled record with scrape progress tracked at 0, as
+/// `get_scrape_progress` leaves it before a scrape.
+fn scheduled(tier: u8, subs: Option<u32>, attempts: u8) -> Record {
+    let mut flags: Flags = Flags::default();
+    flags.insert(Flags::PROGRESS_TRACKED);
+    flags.insert(Flags::HAS_NEXT_DUE);
+    Record {
+        state: State::Scheduled,
+        tier,
+        flags,
+        sched_seq: 1,
+        next_due: NOW,
+        successful_scrapes: 0,
+        missing_sub_attempts: attempts,
+        meta_subs: Opt32::from_option(subs),
+        ..Record::default()
+    }
+}
+
+fn ints(reply: &Value) -> Vec<i64> {
+    let Value::Array(Some(items)) = reply else {
+        panic!("reply is not an array: {reply:?}");
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Int(value) => *value,
+            other => panic!("array item is not an integer: {other:?}"),
+        })
+        .collect()
+}
+
+// Python test_count_resets_counter_in_lua_path: a counted scrape moves
+// the channel to its tier and reschedules at the tier interval.
+#[test]
+fn complete_reschedules_in_tier() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(50);
+    put(&mut owner, id, scheduled(0, Some(2_000_000), 0));
+
+    assert_eq!(
+        owner.handle(Request::UpdateTier(tier_args(id)), NOW),
+        Value::Int(1)
+    );
+    let after: Record = record(&owner, id);
+    assert_eq!(after.tier, 0);
+    assert_eq!(after.successful_scrapes, 1);
+    assert_eq!(after.last_attempt, NOW);
+    assert_eq!(after.next_due, NOW + 86_400);
+    assert!(after.flags.contains(Flags::HAS_NEXT_DUE));
+
+    let popped: Vec<(ChannelId, u8, u64)> =
+        pop(&mut owner, 1, &[0], NOW + 86_400);
+    assert_eq!(
+        popped.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(),
+        vec![(id, 0)]
+    );
+}
+
+// Python test_terminal_state_is_not_overridden: the Lua compare-and-set
+// refuses a channel whose successful_scrapes moved, and the lease the
+// worker holds is left alone so the entry is re-delivered on expiry.
+#[test]
+fn complete_count_mismatch_returns_zero() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(51);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(popped.len(), 1);
+    let before: Record = record(&owner, id);
+
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.expected = Some(5);
+    assert_eq!(owner.handle(Request::UpdateTier(args), NOW), Value::Int(0));
+
+    assert_eq!(record(&owner, id), before, "the mismatch wrote a record");
+    assert!(owner.leases.is_leased(id), "the mismatch ended the lease");
+    assert_eq!(owner.schedule.heap_len(0), 0);
+}
+
+// Python test_tier_is_preserved_on_a_miss: a stored count keeps the
+// record's tier and backs off from the base.
+#[test]
+fn complete_keeps_stored_tier_on_miss() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(52);
+    put(&mut owner, id, scheduled(1, Some(5_000), 0));
+
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.tier = -1;
+    args.interval = -1;
+    let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+    assert_eq!(ints(&reply), vec![1, 86_400, 1, 0]);
+
+    let after: Record = record(&owner, id);
+    assert_eq!(after.tier, 1);
+    assert_eq!(after.missing_sub_attempts, 1);
+    assert_eq!(after.force_mode, ForceMode::Metadata);
+    assert_eq!(after.next_due, NOW + 86_400);
+    let popped: Vec<(ChannelId, u8, u64)> =
+        pop(&mut owner, 1, &[1], NOW + 86_400);
+    assert_eq!(popped.iter().map(|g| g.1).collect::<Vec<_>>(), vec![1]);
+}
+
+// Python test_negative_catch_all_interval_drops_channel: a negative cap
+// means no respawn; the record and the WAL keep that across a restart.
+#[test]
+fn complete_no_respawn_cap_negative() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(53);
+    {
+        let mut owner: Owner = owner_with_tiers(d.path(), 2);
+        put(&mut owner, id, scheduled(1, Some(5_000), 0));
+
+        let mut args: UpdateTierArgs = tier_args(id);
+        args.tier = -1;
+        args.interval = -1;
+        args.catch_all_interval = -1;
+        let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+        assert_eq!(ints(&reply), vec![1, -1, 1, 0]);
+
+        let after: Record = record(&owner, id);
+        assert_eq!(after.tier, 1);
+        assert!(!after.flags.contains(Flags::HAS_NEXT_DUE));
+        assert_eq!(owner.schedule.heap_len(1), 0);
+    }
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let popped: Vec<(ChannelId, u8, u64)> =
+        pop(&mut owner, 10, &[0, 1], NOW + 1_000_000);
+    assert!(popped.is_empty(), "the dropped channel came back");
+}
+
+// Python test_logged_attempts_are_not_clamped: the exponent is clamped
+// at 20, so the delay is the cap and the counter still advances.
+#[test]
+fn complete_clamps_backoff_exponent() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(54);
+    put(&mut owner, id, scheduled(1, Some(5_000), 25));
+
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.tier = -1;
+    args.interval = -1;
+    args.unpublished_retries = 50;
+    let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+    assert_eq!(ints(&reply), vec![1, 604_800, 26, 0]);
+
+    let after: Record = record(&owner, id);
+    assert_eq!(after.next_due, NOW + 604_800);
+    assert_eq!(after.missing_sub_attempts, 26);
+}
+
+// Python test_python_path_backoff_doubles_then_caps: the cap clamps the
+// delay only when the base is positive; a zero base stays zero, and the
+// zero delay is still a respawn at now.
+#[test]
+fn complete_delay_capped_only_when_base_and_cap_valid() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+
+    let zero: ChannelId = ChannelId(55);
+    put(&mut owner, zero, scheduled(1, Some(5_000), 0));
+    let mut args: UpdateTierArgs = tier_args(zero);
+    args.tier = -1;
+    args.interval = -1;
+    args.missing_base = 0;
+    args.catch_all_interval = 1_000;
+    let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+    assert_eq!(ints(&reply), vec![1, 0, 1, 0]);
+    assert_eq!(record(&owner, zero).next_due, NOW);
+
+    let capped: ChannelId = ChannelId(56);
+    put(&mut owner, capped, scheduled(1, Some(5_000), 0));
+    let mut args: UpdateTierArgs = tier_args(capped);
+    args.tier = -1;
+    args.interval = -1;
+    args.catch_all_interval = 1_000;
+    let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+    assert_eq!(ints(&reply), vec![1, 1_000, 1, 0]);
+    assert_eq!(record(&owner, capped).next_due, NOW + 1_000);
+}
+
+// Python test_found_count_clears_not_public: a counted scrape clears
+// the not-public flag and the miss counter.
+#[test]
+fn complete_recovered_count_clears_not_public() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(57);
+    let mut seed: Record = scheduled(1, None, 2);
+    seed.flags.insert(Flags::SUBS_NOT_PUBLIC);
+    put(&mut owner, id, seed);
+
+    assert_eq!(
+        owner.handle(Request::UpdateTier(tier_args(id)), NOW),
+        Value::Int(1)
+    );
+    let after: Record = record(&owner, id);
+    assert_eq!(after.tier, 0);
+    assert!(!after.flags.contains(Flags::SUBS_NOT_PUBLIC));
+    assert_eq!(after.missing_sub_attempts, 0);
+    assert_eq!(after.next_due, NOW + 86_400);
+}
+
+// Python test_counted_channel_without_tier_uses_tier_0 and Q3: a stored
+// tier outside the schedule is reset to 0. An out-of-range *argument*
+// is rejected before anything is written.
+#[test]
+fn complete_out_of_range_tier_resets_to_zero() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(58);
+    put(&mut owner, id, scheduled(7, Some(5_000), 0));
+
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.tier = -1;
+    args.interval = -1;
+    let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+    assert_eq!(ints(&reply), vec![1, 86_400, 1, 0]);
+    assert_eq!(record(&owner, id).tier, 0);
+
+    let before: Record = record(&owner, id);
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.tier = 2;
+    let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+    let Value::Error(message) = &reply else {
+        panic!("expected an error, got {reply:?}");
+    };
+    assert!(message.contains("tier 2 out of range"), "{message}");
+    assert_eq!(record(&owner, id), before, "a rejected tier was written");
+}
+
+// Python test_count_resets_counter_in_python_path: UPDATETIER without a
+// count runs the retry-missing logic.
+#[test]
+fn update_tier_without_count_runs_retrymissing() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(59);
+    put(&mut owner, id, scheduled(1, None, 0));
+
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.tier = -1;
+    args.interval = -1;
+    args.with_progress = false;
+    let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+    assert_eq!(ints(&reply), vec![86_400, 1, 0]);
+
+    let after: Record = record(&owner, id);
+    assert_eq!(after.tier, 1);
+    assert_eq!(after.missing_sub_attempts, 1);
+    assert_eq!(after.force_mode, ForceMode::Metadata);
+    assert_eq!(after.next_due, NOW + 86_400);
+}
+
+// Python test_updates_meta_state_and_last_attempt and
+// test_clears_unavailable_attempts: the plain form sets the tier,
+// state and last attempt and clears the failure counters.
+#[test]
+fn update_tier_clears_counters_and_moves_tier() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(60);
+    let mut seed: Record = scheduled(1, Some(2_000_000), 2);
+    seed.unavailable_attempts = 2;
+    seed.partial_attempts = 2;
+    seed.flags.insert(Flags::SUBS_NOT_PUBLIC);
+    put(&mut owner, id, seed);
+
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.with_progress = false;
+    assert_eq!(
+        owner.handle(Request::UpdateTier(args), NOW),
+        Value::Simple("OK".to_string())
+    );
+    let after: Record = record(&owner, id);
+    assert_eq!(after.state, State::Scheduled);
+    assert_eq!(after.tier, 0);
+    assert_eq!(after.last_attempt, NOW);
+    assert_eq!(after.unavailable_attempts, 0);
+    assert_eq!(after.partial_attempts, 0);
+    assert_eq!(after.missing_sub_attempts, 0);
+    assert!(!after.flags.contains(Flags::SUBS_NOT_PUBLIC));
+    assert_eq!(after.next_due, NOW + 86_400);
+
+    let popped: Vec<(ChannelId, u8, u64)> =
+        pop(&mut owner, 1, &[0], NOW + 86_400);
+    assert_eq!(popped.iter().map(|g| g.1).collect::<Vec<_>>(), vec![0]);
+}
+
+// Python test_low_sub_count_uses_tier_minus_one, "also after restart":
+// a negative interval clears HAS_NEXT_DUE and adds no entry.
+#[test]
+fn update_tier_no_respawn_clears_next_due() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(61);
+    {
+        let mut owner: Owner = owner_with_tiers(d.path(), 2);
+        put(&mut owner, id, scheduled(0, Some(5_000), 0));
+        let mut args: UpdateTierArgs = tier_args(id);
+        args.with_progress = false;
+        args.interval = -1;
+        assert_eq!(
+            owner.handle(Request::UpdateTier(args), NOW),
+            Value::Simple("OK".to_string())
+        );
+        let after: Record = record(&owner, id);
+        assert!(!after.flags.contains(Flags::HAS_NEXT_DUE));
+        assert_eq!(owner.schedule.heap_len(0), 0);
+    }
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let popped: Vec<(ChannelId, u8, u64)> =
+        pop(&mut owner, 10, &[0, 1], NOW + 1_000_000);
+    assert!(popped.is_empty(), "the no-respawn channel came back");
+}
+
+// Python test_xx_skips_when_not_present: a popped channel is absent
+// from the scheduled set, so BACKOFF is a no-op and keeps the lease.
+#[test]
+fn backoff_noop_when_popped() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(62);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(popped.len(), 1);
+    let before: Record = record(&owner, id);
+
+    let reply: Value = owner.handle(Request::Backoff { id, seconds: 300 }, NOW);
+    assert_eq!(reply, Value::Int(0));
+    assert_eq!(record(&owner, id), before);
+    assert!(owner.leases.is_leased(id));
+}
+
+// Python test_pushes_score_into_future: BACKOFF moves a queued channel's
+// due time forward and bumps the sequence.
+#[test]
+fn backoff_moves_queued_due() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(63);
+    owner.handle(enqueue(id, 0, true, SourceSpec::Fixed(Source::Cli)), NOW);
+    let before: Record = record(&owner, id);
+
+    let reply: Value = owner.handle(Request::Backoff { id, seconds: 300 }, NOW);
+    assert_eq!(reply, Value::Int(1));
+    let after: Record = record(&owner, id);
+    assert_eq!(after.next_due, NOW + 300);
+    assert_ne!(after.sched_seq, before.sched_seq);
+    assert!(pop(&mut owner, 1, &[0], NOW).is_empty());
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW + 300);
+    assert_eq!(popped.iter().map(|g| g.0).collect::<Vec<_>>(), vec![id]);
+}
+
+// Python test_preserves_tier_and_schedules_metadata_retry: RETRYMISSING
+// keeps a counted channel's tier and returns the delay, the new attempt
+// count and the not-public flag.
+#[test]
+fn missing_subscriber_reply_array() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(64);
+    put(&mut owner, id, scheduled(1, Some(50_000), 0));
+
+    let reply: Value = owner.handle(
+        Request::RetryMissing {
+            id,
+            now: 100,
+            missing_base: 600,
+            catch_all_tier: 1,
+            catch_all_interval: 604_800,
+            unpublished_retries: 1,
+        },
+        100,
+    );
+    assert_eq!(ints(&reply), vec![600, 1, 0]);
+    let after: Record = record(&owner, id);
+    assert_eq!(after.tier, 1);
+    assert_eq!(after.last_attempt, 100);
+    assert_eq!(after.next_due, 700);
+    assert_eq!(after.force_mode, ForceMode::Metadata);
+    assert_eq!(after.force_source, ForceSource::MissingSubscriberCount);
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[1], 700);
+    assert_eq!(popped.iter().map(|g| g.1).collect::<Vec<_>>(), vec![1]);
+}
+
+// Python test_never_counted_channel_uses_catch_all_tier: no stored count
+// moves the channel to the catch-all tier, not tier 0.
+#[test]
+fn never_counted_moves_to_catch_all() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(65);
+    put(&mut owner, id, scheduled(0, None, 0));
+
+    let reply: Value = owner.handle(
+        Request::RetryMissing {
+            id,
+            now: 100,
+            missing_base: 86_400,
+            catch_all_tier: 1,
+            catch_all_interval: 604_800,
+            unpublished_retries: 1,
+        },
+        100,
+    );
+    assert_eq!(ints(&reply), vec![86_400, 1, 0]);
+    let after: Record = record(&owner, id);
+    assert_eq!(after.tier, 1);
+    assert_eq!(after.next_due, 100 + 86_400);
+}
+
+// Python test_lua_path_retries_once_then_not_public: once the retries
+// are used up the count is marked not public, the force fields are
+// cleared and the channel is scheduled at the catch-all interval.
+#[test]
+fn unpublished_after_retries_sets_not_public() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(66);
+    put(&mut owner, id, scheduled(1, None, 1));
+
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.tier = -1;
+    args.interval = -1;
+    let reply: Value = owner.handle(Request::UpdateTier(args), NOW);
+    assert_eq!(ints(&reply), vec![1, 604_800, -1, 1]);
+    let after: Record = record(&owner, id);
+    assert!(after.flags.contains(Flags::SUBS_NOT_PUBLIC));
+    assert_eq!(after.missing_sub_attempts, 0);
+    assert_eq!(after.force_mode, ForceMode::Default);
+    assert_eq!(after.force_source, ForceSource::Unknown);
+    assert_eq!(after.next_due, NOW + 604_800);
+
+    // The retry path agrees: a channel already marked not public gets
+    // the catch-all interval and no new attempt.
+    let other: ChannelId = ChannelId(67);
+    let mut seed: Record = scheduled(1, None, 0);
+    seed.flags.insert(Flags::SUBS_NOT_PUBLIC);
+    put(&mut owner, other, seed);
+    let reply: Value = owner.handle(
+        Request::RetryMissing {
+            id: other,
+            now: 100,
+            missing_base: 86_400,
+            catch_all_tier: 1,
+            catch_all_interval: 604_800,
+            unpublished_retries: 1,
+        },
+        100,
+    );
+    assert_eq!(ints(&reply), vec![604_800, -1, 1]);
+    assert_eq!(record(&owner, other).missing_sub_attempts, 0);
+}
+
+// Python test_does_not_override_terminal_state: a terminal channel is
+// left alone by both forms.
+#[test]
+fn update_tier_noop_when_terminal() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let id: ChannelId = ChannelId(68);
+    let terminal: Record = Record {
+        state: State::Terminated,
+        tier: 0,
+        sched_seq: 4,
+        ..Record::default()
+    };
+    put(&mut owner, id, terminal);
+
+    assert_eq!(
+        owner.handle(Request::UpdateTier(tier_args(id)), NOW),
+        Value::Int(0)
+    );
+    let mut args: UpdateTierArgs = tier_args(id);
+    args.with_progress = false;
+    assert_eq!(
+        owner.handle(Request::UpdateTier(args), NOW),
+        Value::Simple("OK".to_string())
+    );
+    let after: Record = record(&owner, id);
+    assert_eq!(after.state, State::Terminated);
+    assert_eq!(after.sched_seq, 4);
+    assert_eq!(owner.schedule.heap_len(0), 0);
+}
+
+// Python test_first_scrape_assigns_tier / TestAwaitingFirstFullScrape:
+// PROGRESS is HSETNX for both fields: a new channel starts at 0/1, an
+// existing one at 1/11, and a second call changes nothing.
+#[test]
+fn progress_four_cases() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let new: ChannelId = ChannelId(69);
+    let existing: ChannelId = ChannelId(70);
+    owner.handle(enqueue_scheduled(new, 0), NOW);
+    owner.handle(enqueue_scheduled(existing, 0), NOW);
+
+    let reply: Value = owner.handle(
+        Request::Progress {
+            id: new,
+            existing: false,
+        },
+        NOW,
+    );
+    assert_eq!(ints(&reply), vec![0, 1]);
+    let reply: Value = owner.handle(
+        Request::Progress {
+            id: new,
+            existing: false,
+        },
+        NOW,
+    );
+    assert_eq!(ints(&reply), vec![0, 1], "a second call changed progress");
+
+    let reply: Value = owner.handle(
+        Request::Progress {
+            id: existing,
+            existing: true,
+        },
+        NOW,
+    );
+    assert_eq!(ints(&reply), vec![1, 11]);
+    let reply: Value = owner.handle(
+        Request::Progress {
+            id: existing,
+            existing: true,
+        },
+        NOW,
+    );
+    assert_eq!(ints(&reply), vec![1, 11]);
+
+    let rec: Record = record(&owner, new);
+    assert_eq!(rec.field("successful_scrapes").as_deref(), Some("0"));
+    assert_eq!(rec.field("next_full_scrape").as_deref(), Some("1"));
+    let rec: Record = record(&owner, existing);
+    assert_eq!(rec.field("successful_scrapes").as_deref(), Some("1"));
+    assert_eq!(rec.field("next_full_scrape").as_deref(), Some("11"));
+}
+
+// One case per branch of retry_missing_subscriber_count: tier kept or
+// catch-all, a negative cap, an already not-public channel and a
+// terminal channel.
+#[test]
+fn retrymissing_matches_python_branches() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+
+    // Counted channel with a stored tier: keep the tier.
+    let kept: ChannelId = ChannelId(71);
+    put(&mut owner, kept, scheduled(1, Some(50_000), 0));
+    let reply: Value = owner.handle(
+        Request::RetryMissing {
+            id: kept,
+            now: 100,
+            missing_base: 600,
+            catch_all_tier: 1,
+            catch_all_interval: 604_800,
+            unpublished_retries: 1,
+        },
+        100,
+    );
+    assert_eq!(ints(&reply), vec![600, 1, 0]);
+    assert_eq!(record(&owner, kept).tier, 1);
+
+    // Counted channel whose stored tier is out of range: tier 0.
+    let clamped: ChannelId = ChannelId(72);
+    put(&mut owner, clamped, scheduled(9, Some(50_000), 0));
+    let reply: Value = owner.handle(
+        Request::RetryMissing {
+            id: clamped,
+            now: 100,
+            missing_base: 600,
+            catch_all_tier: 1,
+            catch_all_interval: 604_800,
+            unpublished_retries: 1,
+        },
+        100,
+    );
+    assert_eq!(ints(&reply), vec![600, 1, 0]);
+    assert_eq!(record(&owner, clamped).tier, 0);
+
+    // Never counted: catch-all tier.
+    let uncounted: ChannelId = ChannelId(73);
+    put(&mut owner, uncounted, scheduled(0, None, 0));
+    let reply: Value = owner.handle(
+        Request::RetryMissing {
+            id: uncounted,
+            now: 100,
+            missing_base: 86_400,
+            catch_all_tier: 1,
+            catch_all_interval: 604_800,
+            unpublished_retries: 5,
+        },
+        100,
+    );
+    assert_eq!(ints(&reply), vec![86_400, 1, 0]);
+    assert_eq!(record(&owner, uncounted).tier, 1);
+
+    // Negative cap: no respawn, but the attempt is still counted.
+    let dropped: ChannelId = ChannelId(74);
+    put(&mut owner, dropped, scheduled(1, Some(50_000), 0));
+    let reply: Value = owner.handle(
+        Request::RetryMissing {
+            id: dropped,
+            now: 100,
+            missing_base: 86_400,
+            catch_all_tier: 1,
+            catch_all_interval: -1,
+            unpublished_retries: 5,
+        },
+        100,
+    );
+    assert_eq!(ints(&reply), vec![-1, 1, 0]);
+    let after: Record = record(&owner, dropped);
+    assert!(!after.flags.contains(Flags::HAS_NEXT_DUE));
+    assert_eq!(after.missing_sub_attempts, 1);
+
+    // Terminal: the Python method returns without changing anything.
+    let gone: ChannelId = ChannelId(75);
+    put(
+        &mut owner,
+        gone,
+        Record {
+            state: State::Terminated,
+            ..Record::default()
+        },
+    );
+    let reply: Value = owner.handle(
+        Request::RetryMissing {
+            id: gone,
+            now: 100,
+            missing_base: 86_400,
+            catch_all_tier: 1,
+            catch_all_interval: 604_800,
+            unpublished_retries: 1,
+        },
+        100,
+    );
+    assert_eq!(reply, Value::Bulk(None));
+    assert_eq!(record(&owner, gone).state, State::Terminated);
+    assert!(!owner.schedule.in_heap(1, gone));
+}
+
+/// UPDATETIER adds its `Sched` entry in the same WAL group as the
+/// record, so a reschedule survives a power loss before a checkpoint
+/// (same pattern as `scheduled_channel_survives_power_loss_before_checkpoint`).
+#[test]
+fn updatetier_reschedule_survives_power_loss() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let synced: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let sched: std::path::PathBuf = d.path().join("sched");
+    let id: ChannelId = ChannelId(904);
+    {
+        let mut owner: Owner = owner_with_tiers(d.path(), 2);
+        owner.handle(enqueue_scheduled(id, 0), NOW);
+        // The enqueue's record, with progress tracking added so the
+        // expected count matches.
+        put(&mut owner, id, scheduled(0, Some(2_000_000), 0));
+        owner.checkpoint().unwrap();
+        copy_dir(&sched, synced.path());
+
+        let mut args: UpdateTierArgs = tier_args(id);
+        args.tier = 1;
+        args.interval = 1_000;
+        assert_eq!(owner.handle(Request::UpdateTier(args), NOW), Value::Int(1));
+        // Dropped without a checkpoint: the schedule files lose the
+        // new entry.
+    }
+    std::fs::remove_dir_all(&sched).unwrap();
+    copy_dir(synced.path(), &sched);
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let popped: Vec<(ChannelId, u8, u64)> =
+        pop(&mut owner, 10, &[0, 1], NOW + 1_000);
+    assert_eq!(
+        popped.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(),
+        vec![(id, 1)],
+        "the rescheduled channel was lost"
+    );
+}
+
+#[test]
+fn parse_rejects_bad_arity_and_numbers_13() {
+    let args: Vec<Vec<u8>> = arg_vec(&[
+        "CHANNEL.UPDATETIER",
+        VALID,
+        "0",
+        "1",
+        "1",
+        "0",
+        "86400",
+        "86400",
+        "1",
+        "604800",
+        "1",
+        "0",
+        "0",
+        "1",
+    ]);
+    assert!(Request::parse(&args).is_ok(), "UPDATETIER did not parse");
+
+    let cases: [(&[&str], &str); 8] = [
+        (&["CHANNEL.UPDATETIER", VALID], "expects 13"),
+        (
+            &[
+                "CHANNEL.UPDATETIER",
+                "ucIDDTKpFprPwQ36bbhYbSvw",
+                "0",
+                "1",
+                "1",
+                "0",
+                "86400",
+                "86400",
+                "1",
+                "604800",
+                "1",
+                "0",
+                "0",
+                "1",
+            ],
+            "bad channel ID",
+        ),
+        (
+            &[
+                "CHANNEL.UPDATETIER",
+                VALID,
+                "-",
+                "-",
+                "-",
+                "x",
+                "86400",
+                "86400",
+                "1",
+                "604800",
+                "1",
+                "0",
+                "0",
+                "1",
+            ],
+            "tier",
+        ),
+        (
+            &[
+                "CHANNEL.UPDATETIER",
+                VALID,
+                "-",
+                "-",
+                "-",
+                "0",
+                "86400",
+                "86400",
+                "1",
+                "604800",
+                "1",
+                "2",
+                "0",
+                "1",
+            ],
+            "full",
+        ),
+        (&["CHANNEL.PROGRESS", VALID, "2"], "existing"),
+        (
+            &["CHANNEL.RETRYMISSING", VALID, "x", "1", "0", "2", "1"],
+            "now",
+        ),
+        (&["CHANNEL.BACKOFF", VALID, "x"], "seconds"),
+        (&["CHANNEL.BACKOFF", VALID], "expects 2"),
+    ];
+    for (bad, expected) in cases {
+        let args: Vec<Vec<u8>> = arg_vec(bad);
+        let err: String =
+            Request::parse(&args).expect_err("bad arguments parsed");
+        assert!(err.contains(expected), "{err:?} does not name {expected:?}");
+    }
+
+    let good: [&[&str]; 3] = [
+        &["CHANNEL.PROGRESS", VALID, "1"],
+        &[
+            "CHANNEL.RETRYMISSING",
+            VALID,
+            "100",
+            "600",
+            "1",
+            "604800",
+            "2",
+        ],
+        &["CHANNEL.BACKOFF", VALID, "300"],
     ];
     for args in good {
         let args: Vec<Vec<u8>> = arg_vec(args);
