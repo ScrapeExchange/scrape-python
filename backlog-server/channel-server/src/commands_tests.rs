@@ -3529,3 +3529,67 @@ async fn owner_not_blocked_during_scan() {
     drop(app);
     handle.await.unwrap();
 }
+
+/// ITERSTATE without FIELDS returns every present field (as GETMETA),
+/// since Python's `iter_parked` hands back the whole record.
+#[test]
+fn iterstate_without_fields_returns_all_present() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(7_050);
+    put(
+        &mut owner,
+        id,
+        Record {
+            state: State::LowSubs,
+            parked_subs: Opt32::from_option(Some(42)),
+            ..Record::default()
+        },
+    );
+    owner
+        .store
+        .commit(vec![Entry::Blob {
+            id,
+            field: BlobField::ChannelTitle,
+            value: Some("A title".to_string()),
+        }])
+        .unwrap();
+    let reply: Value = owner.handle(
+        Request::IterState {
+            state: State::LowSubs,
+            cursor: crate::scan::Cursor::Start,
+            count: 10,
+            tier: None,
+            checked_before: None,
+            fields: Vec::new(),
+        },
+        NOW,
+    );
+    let channel: crate::store::Channel = owner.store.get(id).unwrap();
+    let expected: Value = Value::Array(Some(vec![
+        bulk("0"),
+        Value::Array(Some(vec![Value::Array(Some(vec![
+            bulk(&id.to_string()),
+            Value::Map(meta_pairs(&channel)),
+        ]))])),
+    ]));
+    assert_eq!(reply, expected);
+    let pairs: Vec<(Value, Value)> = meta_pairs(&channel);
+    assert!(pairs.contains(&(bulk("parked_subscriber_count"), bulk("42"))));
+    assert!(pairs.contains(&(bulk("channel_title"), bulk("A title"))));
+}
+
+#[test]
+fn scan_page_sizes_must_be_positive() {
+    let cases: [&[&str]; 3] = [
+        &["CHANNEL.ITERSTATE", "low_subs", "0", "0"],
+        &["CHANNEL.SEARCHMETA", "handle", "*", "0", "0"],
+        &["CHANNEL.TOPSTATE", "low_subs", "0", "0"],
+    ];
+    for args in cases {
+        let args: Vec<Vec<u8>> = arg_vec(args);
+        let err: String =
+            Request::parse(&args).expect_err("a 0 page size parsed");
+        assert!(err.contains("above 0"), "{err}");
+    }
+}

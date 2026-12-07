@@ -13,15 +13,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use backlog_core::conn::{AppHandler, BoxFuture, ConnState};
 use backlog_core::resp::Value;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::{Reply, Request, error_reply};
 use crate::id::ChannelId;
 use crate::owner::Owner;
-use crate::scan::ScanOutcome;
+use crate::scan::{ScanJob, ScanOutcome};
 
 /// Queue depth for commands waiting on the owner task.
 const QUEUE_DEPTH: usize = 1_024;
+
+/// Most scans running at once. A scan holds a [`ScanView`], and while
+/// it does, a commit to any partition the view holds clones that
+/// partition's delta: a long scan can pin up to a whole delta's worth
+/// of copies, and every extra concurrent scan another. Past the limit
+/// a scan is refused with `-BUSY` before its view is kept.
+///
+/// [`ScanView`]: crate::store::ScanView
+const MAX_SCANS: usize = 4;
 
 /// One command's argument vector and the channel its reply goes to.
 type Command = (Vec<Vec<u8>>, oneshot::Sender<Value>);
@@ -46,6 +57,7 @@ pub fn spawn_owner(
 ) -> (Arc<ChannelApp>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Command>(QUEUE_DEPTH);
     let (scan_tx, mut scan_rx) = mpsc::channel::<ReapDone>(QUEUE_DEPTH);
+    let scans: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
     let info: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let cached: Arc<Mutex<String>> = Arc::clone(&info);
     let handle: tokio::task::JoinHandle<()> = tokio::spawn(async move {
@@ -71,31 +83,25 @@ pub fn spawn_owner(
                                 let _ = reply.send(value);
                             }
                             Reply::Scan(job) => {
-                                let scan_tx = scan_tx.clone();
-                                // The owner loop moves straight on:
-                                // the scan runs on the blocking pool
-                                // and replies itself, or hands
-                                // REAPSOFT's due list back here.
-                                tokio::spawn(async move {
-                                    let outcome = tokio::task::spawn_blocking(
-                                        move || job.run_outcome(),
-                                    )
-                                    .await;
-                                    match outcome {
-                                        Ok(ScanOutcome::Reply(value)) => {
-                                            let _ = reply.send(value);
-                                        }
-                                        Ok(ScanOutcome::ReapDue { due, now }) => {
-                                            let done = ReapDone { due, now, reply };
-                                            let _ = scan_tx.send(done).await;
-                                        }
-                                        Err(err) => {
-                                            let _ = reply.send(error_reply(
-                                                format!("scan failed: {err}"),
-                                            ));
-                                        }
-                                    }
-                                });
+                                let running: Arc<AtomicUsize> =
+                                    Arc::clone(&scans);
+                                if running.fetch_add(1, Relaxed) >= MAX_SCANS
+                                {
+                                    running.fetch_sub(1, Relaxed);
+                                    // Dropping the job releases its view.
+                                    drop(job);
+                                    let _ = reply.send(Value::Error(
+                                        "BUSY too many scans in progress"
+                                            .to_string(),
+                                    ));
+                                    continue;
+                                }
+                                tokio::spawn(run_scan(
+                                    job,
+                                    reply,
+                                    scan_tx.clone(),
+                                    running,
+                                ));
                             }
                         },
                         Err(text) => {
@@ -132,6 +138,32 @@ fn info_section(owner: &Owner) -> String {
         out.push_str(&format!("{key}:{number}\r\n"));
     }
     out
+}
+
+/// Run one scan on the blocking pool, then reply from here (the owner
+/// loop has moved on) or hand `REAPSOFT`'s due list back to the owner.
+async fn run_scan(
+    job: ScanJob,
+    reply: oneshot::Sender<Value>,
+    scan_tx: mpsc::Sender<ReapDone>,
+    running: Arc<AtomicUsize>,
+) {
+    let outcome: Result<ScanOutcome, tokio::task::JoinError> =
+        tokio::task::spawn_blocking(move || job.run_outcome()).await;
+    // The view is gone with the job.
+    running.fetch_sub(1, Relaxed);
+    match outcome {
+        Ok(ScanOutcome::Reply(value)) => {
+            let _ = reply.send(value);
+        }
+        Ok(ScanOutcome::ReapDue { due, now }) => {
+            let done: ReapDone = ReapDone { due, now, reply };
+            let _ = scan_tx.send(done).await;
+        }
+        Err(err) => {
+            let _ = reply.send(error_reply(format!("scan failed: {err}")));
+        }
+    }
 }
 
 /// The server clock: seconds since the Unix epoch, clamped to `u32`.

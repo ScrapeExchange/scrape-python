@@ -19,7 +19,7 @@ use std::fmt;
 use backlog_core::resp::Value;
 
 use crate::blobs::{BlobField, Blobs};
-use crate::commands::{bulk, meta_key, read_view};
+use crate::commands::{bulk, meta_key, meta_pairs, read_view};
 use crate::id::ChannelId;
 use crate::record::{Record, State};
 use crate::schedule::{TierStats, read_stats_entries};
@@ -594,6 +594,15 @@ fn record_item(
         rec: *rec,
         blobs: blobs.cloned().unwrap_or_default(),
     };
+    // No FIELDS: every present field, as GETMETA (Python's
+    // `iter_parked` hands back the whole record).
+    if fields.is_empty() {
+        let pairs: Vec<(Value, Value)> = meta_pairs(&channel);
+        return Value::Array(Some(vec![
+            bulk(&id.to_string()),
+            Value::Map(pairs),
+        ]));
+    }
     let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(fields.len());
     for name in fields {
         if let Some(value) = read_view(&channel, name) {

@@ -716,7 +716,7 @@ fn parse_iterstate(args: &[Vec<u8>]) -> Result<Request, String> {
     }
     let state: State = parse_state(&args[0], "state")?;
     let cursor: Cursor = Cursor::parse(text(&args[1], "cursor")?)?;
-    let count: usize = parse_usize(&args[2], "count")?;
+    let count: usize = parse_count(&args[2], "count")?;
     let mut tier: Option<u8> = None;
     let mut checked_before: Option<u32> = None;
     let mut fields: Vec<String> = Vec::new();
@@ -769,7 +769,7 @@ fn parse_topstate(args: &[Vec<u8>]) -> Result<Request, String> {
     arity(args, 3, "CHANNEL.TOPSTATE")?;
     Ok(Request::TopState {
         state: parse_state(&args[0], "state")?,
-        n: parse_usize(&args[1], "n")?,
+        n: parse_count(&args[1], "n")?,
         checked_before: parse_u32(&args[2], "checked_before")?,
     })
 }
@@ -787,8 +787,17 @@ fn parse_searchmeta(args: &[Vec<u8>]) -> Result<Request, String> {
         field,
         glob: text(&args[1], "glob")?.to_string(),
         cursor: Cursor::parse(text(&args[2], "cursor")?)?,
-        count: parse_usize(&args[3], "count")?,
+        count: parse_count(&args[3], "count")?,
     })
+}
+
+/// A page size: a number above 0 (a 0-sized page makes no progress).
+fn parse_count(arg: &[u8], what: &str) -> Result<usize, String> {
+    let value: usize = parse_usize(arg, what)?;
+    if value == 0 {
+        return Err(format!("bad {what} 0: expected a number above 0"));
+    }
+    Ok(value)
 }
 
 fn parse_u32(arg: &[u8], what: &str) -> Result<u32, String> {
@@ -1733,7 +1742,7 @@ fn read_meta_field(channel: &Channel, name: &str) -> Option<String> {
 /// Every present field of a channel's read view plus its blobs, as a
 /// RESP map of bulk strings. `source` is the label when the record's
 /// source is `other`.
-fn meta_pairs(channel: &Channel) -> Vec<(Value, Value)> {
+pub(crate) fn meta_pairs(channel: &Channel) -> Vec<(Value, Value)> {
     let mut names: Vec<String> =
         Vec::with_capacity(FIELD_MAP.len() + BlobField::ALL.len() + 3);
     for (name, _) in FIELD_MAP {
