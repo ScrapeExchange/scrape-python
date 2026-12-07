@@ -771,3 +771,408 @@ fn stored_out_of_range_tier_schedules_in_tier_zero() {
     let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
     assert_eq!(popped.iter().map(|g| g.0).collect::<Vec<_>>(), vec![id]);
 }
+
+// ---- Task 12b: meta, state, counts and stats commands ----
+
+use crate::record::{Opt32, Opt64};
+
+fn setmeta(id: ChannelId, pairs: &[(&str, &str)]) -> Request {
+    Request::SetMeta {
+        id,
+        fields: pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    }
+}
+
+fn delmeta(id: ChannelId, fields: &[&str]) -> Request {
+    Request::DelMeta {
+        id,
+        fields: fields.iter().map(|name| name.to_string()).collect(),
+    }
+}
+
+fn mgetmeta(fields: &[&str], ids: &[ChannelId]) -> Request {
+    Request::MGetMeta {
+        fields: fields.iter().map(|name| name.to_string()).collect(),
+        ids: ids.to_vec(),
+    }
+}
+
+fn map_get(reply: &Value, key: &str) -> Option<Value> {
+    let Value::Map(pairs) = reply else {
+        panic!("reply is not a map: {reply:?}");
+    };
+    pairs.iter().find_map(|(name, value)| {
+        let Value::Bulk(Some(name)) = name else {
+            return None;
+        };
+        (name.as_slice() == key.as_bytes()).then(|| value.clone())
+    })
+}
+
+fn map_int(reply: &Value, key: &str) -> i64 {
+    match map_get(reply, key) {
+        Some(Value::Int(value)) => value,
+        other => panic!("map key {key:?} is not an integer: {other:?}"),
+    }
+}
+
+fn map_bulk(reply: &Value, key: &str) -> Option<Value> {
+    map_get(reply, key)
+}
+
+fn mget_item(reply: &Value, index: usize) -> Value {
+    let Value::Array(Some(items)) = reply else {
+        panic!("MGETMETA reply is not an array: {reply:?}");
+    };
+    items[index].clone()
+}
+
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::Bulk(Some(bytes)) => {
+            Some(String::from_utf8(bytes.clone()).unwrap())
+        }
+        Value::Bulk(None) => None,
+        other => panic!("value is not a bulk string: {other:?}"),
+    }
+}
+
+fn arg_vec(args: &[&str]) -> Vec<Vec<u8>> {
+    args.iter().map(|arg| arg.as_bytes().to_vec()).collect()
+}
+
+#[test]
+fn setmeta_rejects_reserved() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(30);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let before: Record = record(&owner, id);
+
+    for name in ["state", "tier", "next_due"] {
+        let reply: Value = owner.handle(setmeta(id, &[(name, "1")]), NOW);
+        let Value::Error(message) = &reply else {
+            panic!("{name}: expected an error, got {reply:?}");
+        };
+        assert!(
+            message.contains(&format!("reserved field {name}")),
+            "{message:?}"
+        );
+    }
+    let after: Record = record(&owner, id);
+    assert_eq!(after, before, "a reserved field was written");
+}
+
+#[test]
+fn delmeta_rejects_reserved_and_derived() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(31);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+
+    for name in ["state", "tier", "next_due"] {
+        let reply: Value = owner.handle(delmeta(id, &[name]), NOW);
+        let Value::Error(message) = &reply else {
+            panic!("{name}: expected an error, got {reply:?}");
+        };
+        assert!(message.contains("reserved field"), "{message:?}");
+    }
+    for name in ["listing_bucket", "channel_id"] {
+        let reply: Value = owner.handle(delmeta(id, &[name]), NOW);
+        let Value::Error(message) = &reply else {
+            panic!("{name}: expected an error, got {reply:?}");
+        };
+        assert!(
+            message.contains(&format!("derived field {name}")),
+            "{message:?}"
+        );
+    }
+}
+
+#[test]
+fn counts_scheduled_is_queued() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let leased: ChannelId = ChannelId(32);
+    owner.handle(enqueue_scheduled(leased, 0), NOW);
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(popped.len(), 1);
+    // A no-respawn channel: scheduled but HAS_NEXT_DUE is clear.
+    let no_respawn: ChannelId = ChannelId(33);
+    put(
+        &mut owner,
+        no_respawn,
+        Record {
+            state: State::Scheduled,
+            tier: 0,
+            sched_seq: 5,
+            ..Record::default()
+        },
+    );
+
+    let reply: Value = owner.handle(Request::Counts, NOW);
+    assert_eq!(map_int(&reply, "state:scheduled"), 0);
+    assert_eq!(map_int(&reply, "tier:0"), 0);
+}
+
+#[test]
+fn counts_exclude_leased_from_tier() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let first: ChannelId = ChannelId(34);
+    let second: ChannelId = ChannelId(35);
+    owner.handle(enqueue_scheduled(first, 0), NOW);
+    owner.handle(enqueue_scheduled(second, 0), NOW);
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(popped.len(), 1);
+
+    let reply: Value = owner.handle(Request::Counts, NOW);
+    assert_eq!(map_int(&reply, "tier:0"), 1);
+    assert_eq!(map_int(&reply, "state:scheduled"), 1);
+}
+
+#[test]
+fn schedstats_counts_live_entries() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let low: ChannelId = ChannelId(36);
+    let high: ChannelId = ChannelId(37);
+    owner.handle(enqueue_scheduled(low, 0), NOW);
+    owner.handle(enqueue_scheduled(high, 1), NOW);
+
+    let reply: Value = owner.handle(Request::SchedStats, NOW);
+    assert_eq!(map_int(&reply, "tier:0:live"), 1);
+    assert_eq!(map_int(&reply, "tier:0:leased"), 0);
+    assert_eq!(map_int(&reply, "tier:0:queued"), 1);
+    assert_eq!(map_int(&reply, "tier:1:live"), 1);
+
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(popped.len(), 1);
+    let reply: Value = owner.handle(Request::SchedStats, NOW);
+    assert_eq!(map_int(&reply, "tier:0:live"), 1);
+    assert_eq!(map_int(&reply, "tier:0:leased"), 1);
+    assert_eq!(map_int(&reply, "tier:0:queued"), 0);
+}
+
+#[test]
+fn mgetmeta_falls_back_to_parked_counts() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(38);
+    put(
+        &mut owner,
+        id,
+        Record {
+            state: State::NoVideos,
+            parked_subs: Opt32::from_option(Some(5)),
+            ..Record::default()
+        },
+    );
+
+    let reply: Value =
+        owner.handle(mgetmeta(&["subscriber_count"], &[id]), NOW);
+    let item: Value = mget_item(&reply, 0);
+    let Value::Array(Some(values)) = &item else {
+        panic!("MGETMETA element is not an array: {item:?}");
+    };
+    assert_eq!(text_of(&values[0]), Some("5".to_string()));
+}
+
+#[test]
+fn mgetmeta_prefers_meta_count() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(39);
+    put(
+        &mut owner,
+        id,
+        Record {
+            state: State::NoVideos,
+            meta_subs: Opt32::from_option(Some(7)),
+            parked_subs: Opt32::from_option(Some(5)),
+            parked_views: Opt64::from_option(Some(9)),
+            ..Record::default()
+        },
+    );
+
+    let reply: Value =
+        owner.handle(mgetmeta(&["subscriber_count"], &[id]), NOW);
+    let item: Value = mget_item(&reply, 0);
+    let Value::Array(Some(values)) = &item else {
+        panic!("MGETMETA element is not an array: {item:?}");
+    };
+    assert_eq!(text_of(&values[0]), Some("7".to_string()));
+
+    let reply: Value = owner.handle(mgetmeta(&["view_count"], &[id]), NOW);
+    let item: Value = mget_item(&reply, 0);
+    let Value::Array(Some(values)) = &item else {
+        panic!("MGETMETA element is not an array: {item:?}");
+    };
+    assert_eq!(text_of(&values[0]), Some("9".to_string()));
+}
+
+#[test]
+fn mgetmeta_nil_for_unknown() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(40);
+    let reply: Value =
+        owner.handle(mgetmeta(&["subscriber_count"], &[id]), NOW);
+    assert_eq!(mget_item(&reply, 0), Value::Bulk(None));
+
+    // An unknown field name yields a nil value for a present record.
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let reply: Value = owner.handle(mgetmeta(&["bogus_field"], &[id]), NOW);
+    let item: Value = mget_item(&reply, 0);
+    let Value::Array(Some(values)) = &item else {
+        panic!("MGETMETA element is not an array: {item:?}");
+    };
+    assert_eq!(values[0], Value::Bulk(None));
+}
+
+#[test]
+fn setmeta_unknown_channel_writes_nothing() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(41);
+
+    let reply: Value = owner.handle(setmeta(id, &[("handle", "h")]), NOW);
+    assert_eq!(reply, Value::Int(0));
+    assert_eq!(
+        owner.handle(Request::GetState { id }, NOW),
+        Value::Bulk(None)
+    );
+    assert_eq!(
+        owner.handle(enqueue_new(id, 0, false), NOW),
+        bulk("enqueued")
+    );
+}
+
+#[test]
+fn setmeta_error_writes_nothing() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(42);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let before: Record = record(&owner, id);
+
+    let reply: Value = owner
+        .handle(setmeta(id, &[("handle", "h"), ("state", "removed")]), NOW);
+    let Value::Error(message) = &reply else {
+        panic!("expected an error, got {reply:?}");
+    };
+    assert!(message.contains("reserved field state"), "{message:?}");
+
+    assert_eq!(record(&owner, id), before);
+    let meta: Value = owner.handle(Request::GetMeta { id }, NOW);
+    assert_eq!(map_bulk(&meta, "handle"), None);
+}
+
+#[test]
+fn setmeta_survives_restart() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(43);
+    {
+        let mut owner: Owner = owner(d.path());
+        owner.handle(enqueue_scheduled(id, 0), NOW);
+        let reply: Value =
+            owner.handle(setmeta(id, &[("handle", "carried")]), NOW);
+        assert_eq!(reply, Value::Simple("OK".to_string()));
+        // No checkpoint: the WAL alone must carry it.
+    }
+    let mut owner: Owner = owner(d.path());
+    let meta: Value = owner.handle(Request::GetMeta { id }, NOW);
+    assert_eq!(map_bulk(&meta, "handle"), Some(bulk("carried")));
+}
+
+#[test]
+fn getmeta_includes_blobs() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(44);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let fields: [(&str, &str); 2] =
+        [("channel_title", "A Title"), ("handle", "@handle")];
+    assert_eq!(
+        owner.handle(setmeta(id, &fields), NOW),
+        Value::Simple("OK".to_string())
+    );
+
+    let meta: Value = owner.handle(Request::GetMeta { id }, NOW);
+    assert_eq!(map_bulk(&meta, "channel_title"), Some(bulk("A Title")));
+    assert_eq!(map_bulk(&meta, "handle"), Some(bulk("@handle")));
+    assert_eq!(map_bulk(&meta, "state"), Some(bulk("scheduled")));
+}
+
+#[test]
+fn parse_rejects_bad_arity_12b() {
+    let cases: [(&[&str], &str); 7] = [
+        (&["CHANNEL.SETMETA", VALID, "handle"], "field/value"),
+        (&["CHANNEL.SETMETA", VALID], "field/value"),
+        (&["CHANNEL.MGETMETA", "3", "handle", VALID], "fields"),
+        (
+            &["CHANNEL.GETMETA", "ucIDDTKpFprPwQ36bbhYbSvw"],
+            "bad channel ID",
+        ),
+        (
+            &["CHANNEL.MGETMETA", "1", "handle", "bogus"],
+            "bad channel ID",
+        ),
+        (&["CHANNEL.COUNTS", "x"], "expects 0"),
+        (&["CHANNEL.DELMETA", VALID], "at least one field"),
+    ];
+    for (args, expected) in cases {
+        let args: Vec<Vec<u8>> = arg_vec(args);
+        let err: String =
+            Request::parse(&args).expect_err("bad arguments parsed");
+        assert!(err.contains(expected), "{err:?} does not name {expected:?}");
+    }
+
+    // Every 12b command parses.
+    let good: [&[&str]; 7] = [
+        &["CHANNEL.GETMETA", VALID],
+        &["CHANNEL.SETMETA", VALID, "handle", "h"],
+        &["CHANNEL.DELMETA", VALID, "handle"],
+        &["CHANNEL.GETSTATE", VALID],
+        &["CHANNEL.MGETMETA", "1", "handle", VALID],
+        &["CHANNEL.COUNTS"],
+        &["CHANNEL.SCHEDSTATS"],
+    ];
+    for args in good {
+        let args: Vec<Vec<u8>> = arg_vec(args);
+        assert!(Request::parse(&args).is_ok(), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn app_dispatches_and_rejects_unknown() {
+    use backlog_core::conn::{AppHandler, ConnState};
+
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(45);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let (app, handle) = crate::app::spawn_owner(owner);
+    let mut conn: ConnState = ConnState::default();
+
+    let args: Vec<Vec<u8>> = arg_vec(&["CHANNEL.GETSTATE", &id.to_string()]);
+    let reply: Value = app.call(&args, &mut conn).await;
+    assert_eq!(reply, bulk("scheduled"));
+
+    let info: String = app.info_sections();
+    assert!(info.starts_with("# Channels\r\n"), "{info:?}");
+    assert!(info.contains("records:1\r\n"), "{info:?}");
+
+    let args: Vec<Vec<u8>> = arg_vec(&["PING"]);
+    let reply: Value = app.call(&args, &mut conn).await;
+    let Value::Error(message) = &reply else {
+        panic!("expected an error, got {reply:?}");
+    };
+    assert!(message.contains("unknown command 'PING'"), "{message:?}");
+
+    drop(app);
+    handle.await.unwrap();
+}

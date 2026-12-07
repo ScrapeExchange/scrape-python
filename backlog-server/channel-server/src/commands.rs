@@ -11,17 +11,21 @@
 //!
 //! Task 12b adds the read commands (`GETMETA`, `GETSTATE`, `COUNTS`,
 //! ...); this module implements the mutating core commands
-//! (`ENQUEUE`, `PROMOTE`, `POP`, `RELEASE`, `TOUCH`).
+//! (`ENQUEUE`, `PROMOTE`, `POP`, `RELEASE`, `TOUCH`) and the Task 12b
+//! meta, state and count commands.
 
 use std::str;
 
 use backlog_core::resp::Value;
 
-use crate::blobs::BlobField;
+use crate::blobs::{BlobField, Blobs};
 use crate::id::ChannelId;
 use crate::owner::{Owner, record_is_live};
-use crate::record::{self, FIELD_MAP, Flags, Record, Source, State};
-use crate::store::StoreError;
+use crate::record::{
+    self, DERIVED_FIELDS, FIELD_MAP, Flags, RESERVED_FIELDS, Record, Source,
+    State,
+};
+use crate::store::{Channel, StoreError};
 use crate::wal::Entry;
 
 /// Which ENQUEUE mode was requested.
@@ -66,6 +70,28 @@ pub enum Request {
     Release { id: ChannelId, token: u64 },
     /// `CHANNEL.TOUCH <id> <token>`
     Touch { id: ChannelId, token: u64 },
+    /// `CHANNEL.GETMETA <id>`
+    GetMeta { id: ChannelId },
+    /// `CHANNEL.SETMETA <id> <field> <value> ...`
+    SetMeta {
+        id: ChannelId,
+        fields: Vec<(String, String)>,
+    },
+    /// `CHANNEL.DELMETA <id> <field> ...`
+    DelMeta { id: ChannelId, fields: Vec<String> },
+    /// `CHANNEL.GETSTATE <id>`
+    GetState { id: ChannelId },
+    /// `CHANNEL.MGETMETA <n_fields> <field>... <id>...`
+    MGetMeta {
+        fields: Vec<String>,
+        ids: Vec<ChannelId>,
+    },
+    /// `CHANNEL.COUNTS`
+    Counts,
+    /// `CHANNEL.INFO`
+    Info,
+    /// `CHANNEL.SCHEDSTATS`
+    SchedStats,
 }
 
 impl Request {
@@ -83,6 +109,14 @@ impl Request {
             "CHANNEL.POP" => parse_pop(rest),
             "CHANNEL.RELEASE" => parse_release(rest),
             "CHANNEL.TOUCH" => parse_touch(rest),
+            "CHANNEL.GETMETA" => parse_getmeta(rest),
+            "CHANNEL.SETMETA" => parse_setmeta(rest),
+            "CHANNEL.DELMETA" => parse_delmeta(rest),
+            "CHANNEL.GETSTATE" => parse_getstate(rest),
+            "CHANNEL.MGETMETA" => parse_mgetmeta(rest),
+            "CHANNEL.COUNTS" => parse_no_args(rest, Request::Counts),
+            "CHANNEL.INFO" => parse_no_args(rest, Request::Info),
+            "CHANNEL.SCHEDSTATS" => parse_no_args(rest, Request::SchedStats),
             _ => Err(format!("unknown command {name}")),
         }
     }
@@ -215,8 +249,110 @@ fn parse_touch(args: &[Vec<u8>]) -> Result<Request, String> {
     })
 }
 
+fn parse_no_args(
+    args: &[Vec<u8>],
+    request: Request,
+) -> Result<Request, String> {
+    let name: &str = match &request {
+        Request::Counts => "CHANNEL.COUNTS",
+        Request::Info => "CHANNEL.INFO",
+        Request::SchedStats => "CHANNEL.SCHEDSTATS",
+        _ => "CHANNEL",
+    };
+    arity(args, 0, name)?;
+    Ok(request)
+}
+
+fn parse_getmeta(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 1, "CHANNEL.GETMETA")?;
+    Ok(Request::GetMeta {
+        id: parse_id(&args[0])?,
+    })
+}
+
+fn parse_setmeta(args: &[Vec<u8>]) -> Result<Request, String> {
+    if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
+        return Err(format!(
+            "CHANNEL.SETMETA expects an id and field/value pairs, got {} \
+             arguments",
+            args.len()
+        ));
+    }
+    let id: ChannelId = parse_id(&args[0])?;
+    let mut fields: Vec<(String, String)> = Vec::with_capacity(args.len() / 2);
+    for pair in args[1..].chunks(2) {
+        let name: String = text(&pair[0], "field name")?.to_string();
+        let value: String = text(&pair[1], "field value")?.to_string();
+        fields.push((name, value));
+    }
+    Ok(Request::SetMeta { id, fields })
+}
+
+fn parse_delmeta(args: &[Vec<u8>]) -> Result<Request, String> {
+    if args.len() < 2 {
+        return Err(format!(
+            "CHANNEL.DELMETA expects an id and at least one field, got {} \
+             arguments",
+            args.len()
+        ));
+    }
+    let id: ChannelId = parse_id(&args[0])?;
+    let mut fields: Vec<String> = Vec::with_capacity(args.len() - 1);
+    for arg in &args[1..] {
+        fields.push(text(arg, "field name")?.to_string());
+    }
+    Ok(Request::DelMeta { id, fields })
+}
+
+fn parse_getstate(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 1, "CHANNEL.GETSTATE")?;
+    Ok(Request::GetState {
+        id: parse_id(&args[0])?,
+    })
+}
+
+fn parse_mgetmeta(args: &[Vec<u8>]) -> Result<Request, String> {
+    if args.is_empty() {
+        return Err(
+            "CHANNEL.MGETMETA expects n_fields, fields and ids".to_string()
+        );
+    }
+    let n_fields: usize = parse_usize(&args[0], "n_fields")?;
+    if args.len() < 1 + n_fields {
+        return Err(format!(
+            "CHANNEL.MGETMETA says {n_fields} fields but got {} arguments",
+            args.len() - 1
+        ));
+    }
+    if args.len() == 1 + n_fields {
+        return Err(
+            "CHANNEL.MGETMETA expects at least one channel ID".to_string()
+        );
+    }
+    let mut fields: Vec<String> = Vec::with_capacity(n_fields);
+    for arg in &args[1..1 + n_fields] {
+        fields.push(text(arg, "field name")?.to_string());
+    }
+    let mut ids: Vec<ChannelId> = Vec::with_capacity(args.len() - 1 - n_fields);
+    for arg in &args[1 + n_fields..] {
+        ids.push(parse_id(arg)?);
+    }
+    Ok(Request::MGetMeta { fields, ids })
+}
+
+fn parse_usize(arg: &[u8], what: &str) -> Result<usize, String> {
+    let value: &str = text(arg, what)?;
+    value
+        .parse()
+        .map_err(|_| format!("bad {what} {value:?}: expected a number"))
+}
+
 fn resp_error(message: impl std::fmt::Display) -> Value {
     Value::Error(format!("ERR {message}"))
+}
+
+pub(crate) fn error_reply(message: impl std::fmt::Display) -> Value {
+    resp_error(message)
 }
 
 fn commit_error(err: StoreError) -> Value {
@@ -309,6 +445,14 @@ impl Owner {
             Request::Pop { n, tiers } => self.pop(n, &tiers, now),
             Request::Release { id, token } => self.release(id, token, now),
             Request::Touch { id, token } => self.touch(id, token, now),
+            Request::GetMeta { id } => self.getmeta(id),
+            Request::SetMeta { id, fields } => self.setmeta(id, &fields),
+            Request::DelMeta { id, fields } => self.delmeta(id, &fields),
+            Request::GetState { id } => self.getstate(id),
+            Request::MGetMeta { fields, ids } => self.mgetmeta(&fields, &ids),
+            Request::Counts => self.counts_reply(),
+            Request::Info => self.info_reply(),
+            Request::SchedStats => self.schedstats_reply(),
         }
     }
 
@@ -692,6 +836,343 @@ impl Owner {
                 self.leases.touch(id, token, deadline);
                 Value::Int(1)
             }
+        }
+    }
+
+    fn getmeta(&self, id: ChannelId) -> Value {
+        let Some(channel) = self.store.get(id) else {
+            return Value::Map(Vec::new());
+        };
+        Value::Map(meta_pairs(&channel))
+    }
+
+    fn setmeta(&mut self, id: ChannelId, fields: &[(String, String)]) -> Value {
+        let Some(channel) = self.store.get(id) else {
+            return Value::Int(0);
+        };
+        let mut rec: Record = channel.rec;
+        let mut blob_sets: Vec<(BlobField, Option<String>)> = Vec::new();
+        // Validate and stage every pair before anything is written, so
+        // an error later in the list leaves the record untouched.
+        for (name, value) in fields {
+            if RESERVED_FIELDS.contains(&name.as_str()) {
+                return resp_error(format!("reserved field {name}"));
+            }
+            if DERIVED_FIELDS.contains(&name.as_str()) {
+                return resp_error(format!("derived field {name}"));
+            }
+            if name == "source" {
+                apply_source(&mut rec, value, &mut blob_sets);
+                continue;
+            }
+            if FIELD_MAP.iter().any(|(key, _)| key == name) {
+                if let Err(err) = rec.set_field(name, value) {
+                    return resp_error(format!(
+                        "invalid value for field {name}: {err}"
+                    ));
+                }
+                continue;
+            }
+            let Some(field) = BlobField::from_name(name) else {
+                return resp_error(format!("unknown field {name}"));
+            };
+            let mut probe: Blobs = channel.blobs.clone();
+            if let Err(err) = probe.set(field, value) {
+                return resp_error(format!(
+                    "invalid value for field {name}: {err}"
+                ));
+            }
+            blob_sets.push((field, Some(value.clone())));
+        }
+        let mut entries: Vec<Entry> = vec![Entry::Put { id, rec }];
+        for (field, value) in blob_sets {
+            entries.push(Entry::Blob { id, field, value });
+        }
+        match self.store.commit(entries) {
+            Err(err) => commit_error(err),
+            Ok(_) => ok_reply(),
+        }
+    }
+
+    fn delmeta(&mut self, id: ChannelId, fields: &[String]) -> Value {
+        let Some(channel) = self.store.get(id) else {
+            return Value::Int(0);
+        };
+        let mut rec: Record = channel.rec;
+        let mut blob_deletes: Vec<BlobField> = Vec::new();
+        for name in fields {
+            if RESERVED_FIELDS.contains(&name.as_str()) {
+                return resp_error(format!("reserved field {name}"));
+            }
+            if DERIVED_FIELDS.contains(&name.as_str()) {
+                return resp_error(format!("derived field {name}"));
+            }
+            if name == "source" {
+                rec.source = Source::Unknown;
+                blob_deletes.push(BlobField::SourceLabel);
+                continue;
+            }
+            if FIELD_MAP.iter().any(|(key, _)| key == name) {
+                if let Err(err) = rec.clear_field(name) {
+                    return resp_error(format!("{err} field {name}"));
+                }
+                continue;
+            }
+            let Some(field) = BlobField::from_name(name) else {
+                return resp_error(format!("unknown field {name}"));
+            };
+            blob_deletes.push(field);
+        }
+        let mut entries: Vec<Entry> = vec![Entry::Put { id, rec }];
+        for field in blob_deletes {
+            entries.push(Entry::Blob {
+                id,
+                field,
+                value: None,
+            });
+        }
+        match self.store.commit(entries) {
+            Err(err) => commit_error(err),
+            Ok(_) => ok_reply(),
+        }
+    }
+
+    fn getstate(&self, id: ChannelId) -> Value {
+        match self.store.get(id) {
+            Some(channel) => bulk(channel.rec.state.name()),
+            None => Value::Bulk(None),
+        }
+    }
+
+    fn mgetmeta(&self, fields: &[String], ids: &[ChannelId]) -> Value {
+        let items: Vec<Value> = ids
+            .iter()
+            .map(|&id| match self.store.get(id) {
+                None => Value::Bulk(None),
+                Some(channel) => Value::Array(Some(
+                    fields
+                        .iter()
+                        .map(|name| match read_meta_field(&channel, name) {
+                            Some(value) => bulk(&value),
+                            None => Value::Bulk(None),
+                        })
+                        .collect(),
+                )),
+            })
+            .collect();
+        Value::Array(Some(items))
+    }
+
+    fn counts_reply(&self) -> Value {
+        let counts: &crate::counts::Counts = self.store.counts();
+        let leased: Vec<u64> = self.leases.leased_by_tier();
+        let mut pairs: Vec<(Value, Value)> = Vec::new();
+        for state in ALL_STATES {
+            if state == State::Scheduled {
+                continue;
+            }
+            let count: u64 = counts.by_state[state as usize];
+            pairs.push((
+                meta_key(&format!("state:{}", state.name())),
+                int_value(count),
+            ));
+        }
+        let due_total: u64 = counts.due_by_tier.iter().sum();
+        let leased_total: u64 = leased.iter().sum();
+        pairs.push((
+            meta_key("state:scheduled"),
+            int_value(due_total.saturating_sub(leased_total)),
+        ));
+        for tier in 0..usize::from(self.config().tiers) {
+            let due: u64 = counts.due_by_tier.get(tier).copied().unwrap_or(0);
+            let held: u64 = leased.get(tier).copied().unwrap_or(0);
+            pairs.push((
+                meta_key(&format!("tier:{tier}")),
+                int_value(due.saturating_sub(held)),
+            ));
+        }
+        for (&(tier, status), &count) in &counts.listing {
+            pairs.push((
+                meta_key(&format!("listing:{tier}:{}", status.name())),
+                int_value(count),
+            ));
+        }
+        Value::Map(pairs)
+    }
+
+    fn info_reply(&self) -> Value {
+        Value::Map(self.info_pairs())
+    }
+
+    /// The INFO fields as `(name, value)` pairs. Caps fill arrives with
+    /// Task 15.
+    pub fn info_pairs(&self) -> Vec<(Value, Value)> {
+        // TODO(Task 15): add the delta/WAL caps fill fields.
+        let counts: &crate::counts::Counts = self.store.counts();
+        let records: u64 = counts.by_state.iter().sum();
+        let leased: Vec<u64> = self.leases.leased_by_tier();
+        let due_total: u64 = counts.due_by_tier.iter().sum();
+        let leased_total: u64 = leased.iter().sum();
+        vec![
+            (
+                meta_key("imported_at"),
+                Value::Int(i64::from(self.imported_at().unwrap_or(0))),
+            ),
+            (meta_key("records"), int_value(records)),
+            (
+                meta_key("queued"),
+                int_value(due_total.saturating_sub(leased_total)),
+            ),
+            (meta_key("leased"), int_value(leased_total)),
+        ]
+    }
+
+    fn schedstats_reply(&self) -> Value {
+        // TODO(Task 16): run this scan over a `ScanView` on a blocking
+        // thread (`spawn_blocking`) instead of inline on the owner.
+        let Owner {
+            store,
+            schedule,
+            leases,
+            ..
+        } = self;
+        let mut live = |id: ChannelId, _tier: u8, due: u32, seq: u32| {
+            record_is_live(store, id, due, seq)
+        };
+        let live_counts: Vec<u64> = schedule.live_entries(&mut live);
+        let leased: Vec<u64> = leases.leased_by_tier();
+        let mut pairs: Vec<(Value, Value)> = Vec::new();
+        for tier in 0..usize::from(self.config().tiers) {
+            let live_count: u64 = live_counts.get(tier).copied().unwrap_or(0);
+            let held: u64 = leased.get(tier).copied().unwrap_or(0);
+            pairs.push((
+                meta_key(&format!("tier:{tier}:live")),
+                int_value(live_count),
+            ));
+            pairs.push((
+                meta_key(&format!("tier:{tier}:leased")),
+                int_value(held),
+            ));
+            pairs.push((
+                meta_key(&format!("tier:{tier}:queued")),
+                int_value(live_count.saturating_sub(held)),
+            ));
+        }
+        Value::Map(pairs)
+    }
+}
+
+/// Every state, in `State` discriminant order.
+const ALL_STATES: [State; 14] = [
+    State::PendingResolution,
+    State::Scheduled,
+    State::NotFound,
+    State::InvalidHandle,
+    State::InconsistentIdentity,
+    State::Terminated,
+    State::Unresolved,
+    State::Removed,
+    State::SoftUnavailable,
+    State::HardUnavailable,
+    State::Topic,
+    State::NoVideos,
+    State::LowSubs,
+    State::Moved,
+];
+
+fn int_value(value: u64) -> Value {
+    Value::Int(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+fn meta_key(name: &str) -> Value {
+    Value::Bulk(Some(name.as_bytes().to_vec()))
+}
+
+fn ok_reply() -> Value {
+    Value::Simple("OK".to_string())
+}
+
+/// The read view of one field: the record's value, or the `source`
+/// label when the record's source is `other`, or a blob.
+fn read_view(channel: &Channel, name: &str) -> Option<String> {
+    if name == "source" {
+        if channel.rec.source == Source::Other
+            && let Some(label) = channel.blobs.get(BlobField::SourceLabel)
+        {
+            return Some(label.to_string());
+        }
+        return channel.rec.field("source");
+    }
+    if let Some(value) = channel.rec.field(name) {
+        return Some(value);
+    }
+    BlobField::from_name(name)
+        .and_then(|field| channel.blobs.get(field))
+        .map(str::to_string)
+}
+
+/// The reader view of one field for `MGETMETA`: each count is the meta
+/// count when present, else the parked count.
+fn read_meta_field(channel: &Channel, name: &str) -> Option<String> {
+    match name {
+        "subscriber_count" => channel
+            .rec
+            .field("subscriber_count")
+            .or_else(|| channel.rec.field("parked_subscriber_count")),
+        "video_count" => channel
+            .rec
+            .field("video_count")
+            .or_else(|| channel.rec.field("parked_video_count")),
+        "view_count" => channel
+            .rec
+            .field("view_count")
+            .or_else(|| channel.rec.field("parked_view_count")),
+        _ => read_view(channel, name),
+    }
+}
+
+/// Every present field of a channel's read view plus its blobs, as a
+/// RESP map of bulk strings. `source` is the label when the record's
+/// source is `other`.
+fn meta_pairs(channel: &Channel) -> Vec<(Value, Value)> {
+    let mut names: Vec<String> =
+        Vec::with_capacity(FIELD_MAP.len() + BlobField::ALL.len() + 3);
+    for (name, _) in FIELD_MAP {
+        names.push((*name).to_string());
+    }
+    for name in ["state", "tier", "next_due"] {
+        names.push(name.to_string());
+    }
+    for field in BlobField::ALL {
+        if field == BlobField::SourceLabel {
+            continue;
+        }
+        names.push(field.name().to_string());
+    }
+    let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(value) = read_view(channel, &name) {
+            pairs.push((meta_key(&name), bulk(&value)));
+        }
+    }
+    pairs
+}
+
+/// Set the `source` field: a fixed name clears the label blob, an
+/// open-ended value keeps it.
+fn apply_source(
+    rec: &mut Record,
+    value: &str,
+    blob_sets: &mut Vec<(BlobField, Option<String>)>,
+) {
+    match Source::from_name(value) {
+        Some(Source::Other) | None => {
+            rec.source = Source::Other;
+            blob_sets.push((BlobField::SourceLabel, Some(value.to_string())));
+        }
+        Some(fixed) => {
+            rec.source = fixed;
+            blob_sets.push((BlobField::SourceLabel, None));
         }
     }
 }

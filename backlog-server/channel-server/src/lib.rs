@@ -9,6 +9,7 @@
 //! (`schedule`) and the durable leases (`leases`). The RESP command
 //! layer arrives in a later task.
 
+pub mod app;
 pub mod base;
 pub mod blobs;
 pub mod commands;
@@ -23,6 +24,7 @@ pub mod schedule;
 pub mod store;
 pub mod wal;
 
+pub use app::{ChannelApp, spawn_owner};
 pub use commands::{EnqueueMode, Request, SourceSpec};
 pub use leases::{LeaseToken, Leases, requeue_expired};
 pub use owner::{DEFAULT_LEASE_SECONDS, Owner, OwnerConfig};

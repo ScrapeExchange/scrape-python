@@ -44,6 +44,8 @@ pub struct Owner {
     pub(crate) schedule: Schedule,
     pub(crate) leases: Leases,
     config: OwnerConfig,
+    /// When the store was imported, cached from the manifest at open.
+    imported_at: Option<u32>,
 }
 
 impl Owner {
@@ -58,6 +60,7 @@ impl Owner {
         let mut store: Store = Store::open(dir, store_config)?;
         let manifest: Manifest = manifest::read(dir)?
             .unwrap_or_else(|| Manifest::empty(usize::from(config.tiers)));
+        let imported_at: Option<u32> = manifest.imported_at;
         let mut schedule: Schedule = Schedule::open(
             dir,
             &manifest.tiers,
@@ -84,7 +87,14 @@ impl Owner {
             schedule,
             leases,
             config,
+            imported_at,
         })
+    }
+
+    /// When the store was imported, from the manifest (`None` when it
+    /// never was).
+    pub fn imported_at(&self) -> Option<u32> {
+        self.imported_at
     }
 
     /// The owner configuration.
