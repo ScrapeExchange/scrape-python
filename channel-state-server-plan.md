@@ -573,6 +573,13 @@ stated; package `channel_server`, binary `channel-server`.
 > (backfill, clear, key walks, retier move); `yt_channel_queue`
 > handlers take `(ns, queue, redis)` and read non-channel keys
 > (`youtube:creator_map`, `rss:youtube:*`) through `redis`.
+> 21: reconcile reads channel state through `members_present(members,
+> active_only)` (structure membership, never the meta `state` field)
+> and `get_meta_fields`; on the server backend only the five
+> channel/RSS cross-checks run (`_scan_state_missing_rss` added) and
+> Redis-only repair modes raise; the server path of `_schedule_channel`
+> is `enqueue_scheduled` + `set_meta(reconciled_at, reconcile_reason)`.
+> `iter_parked` / `iter_scheduled` take `page_size` (default 1000).
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
