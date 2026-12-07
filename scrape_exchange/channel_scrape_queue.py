@@ -18,13 +18,13 @@ from dataclasses import dataclass
 from typing import Any, Literal, Self
 
 import redis.asyncio as aioredis
+from prometheus_client import Counter
 from redis.exceptions import WatchError
 from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
-
 
 KEY_PREFIX: str = 'youtube:channel'
 
@@ -45,6 +45,13 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 # 10 per round trip without a COUNT hint, far too few for hashes with
 # millions of members.
 SCAN_PAGE_SIZE: int = 1000
+
+# A worker heals a scheduled member that was popped without channel
+# metadata, so drift left by older enqueue paths stays visible.
+CHANNEL_META_STATE_HEALED: Counter = Counter(
+    'channel_meta_state_healed_total',
+    'Scheduled channel members healed with missing state metadata.',
+)
 
 # Channel meta field set (to a unix timestamp) once a scrape has paged
 # every video, short and live broadcast of the channel to the end.
@@ -1798,13 +1805,33 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
 
         Existing channels start with an initial-scrape baseline; their
         tenth successful refresh after rollout performs full enumeration.
+
+        The same transaction heals a popped member that lost its
+        metadata: ``state``, ``channel_id`` and ``created_at`` are
+        written with HSETNX, so a normal record is left untouched.
+        Without the state the scrape commit cannot reschedule the
+        channel.
         '''
         key: str = self._k_meta(f'i:{channel_id}')
         async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.hsetnx(
+                key, 'state', ChannelState.SCHEDULED.value,
+            )
+            pipe.hsetnx(key, 'channel_id', channel_id)
+            pipe.hsetnx(
+                key, 'created_at', str(int(time.time())),
+            )
             pipe.hsetnx(key, 'successful_scrapes', '1' if existing else '0')
             pipe.hsetnx(key, 'next_full_scrape', '11' if existing else '1')
             pipe.hmget(key, ['successful_scrapes', 'next_full_scrape'])
             results: list[Any] = await pipe.execute()
+        state_reply: int = int(results[0])
+        if state_reply == 1:
+            _LOGGER.warning(
+                f'Healed stateless scheduled channel member {channel_id}',
+                extra={'channel_id': channel_id},
+            )
+            CHANNEL_META_STATE_HEALED.inc()
         await self.recount_listing(f'i:{channel_id}')
         return ChannelScrapeProgress(
             successful_scrapes=int(results[-1][0]),
