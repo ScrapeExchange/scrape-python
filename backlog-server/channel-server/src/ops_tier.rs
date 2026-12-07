@@ -443,11 +443,18 @@ impl Owner {
 
     /// `CHANNEL.PROGRESS`: `get_scrape_progress`'s two HSETNX calls.
     /// Returns the progress after the call.
+    ///
+    /// A channel with no record gets the initial values in the reply
+    /// and nothing is written: the server keeps no stateless records
+    /// (as `SETMETA`), and the completion that follows replies `0` for
+    /// a channel that is not `scheduled` either way.
     pub(crate) fn progress(&mut self, id: ChannelId, existing: bool) -> Value {
-        let mut rec: Record = match self.store.get(id) {
-            Some(channel) => channel.rec,
-            None => Record::default(),
+        let Some(channel) = self.store.get(id) else {
+            let (scrapes, next_full): (i64, i64) =
+                if existing { (1, 11) } else { (0, 1) };
+            return Value::Array(Some(vec![int(scrapes), int(next_full)]));
         };
+        let mut rec: Record = channel.rec;
         let mut changed: bool = false;
         if !rec.flags.contains(Flags::PROGRESS_TRACKED) {
             rec.successful_scrapes = if existing { 1 } else { 0 };

@@ -2040,3 +2040,21 @@ async fn app_dispatches_and_rejects_unknown() {
     drop(app);
     handle.await.unwrap();
 }
+
+/// PROGRESS on a channel with no record replies the initial values and
+/// writes nothing: no stateless record is created, so ENQUEUE new
+/// still sees the channel as unseen.
+#[test]
+fn progress_unknown_channel_writes_nothing() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(903);
+    let reply: Value =
+        owner.handle(Request::Progress { id, existing: true }, NOW);
+    assert_eq!(ints(&reply), vec![1, 11]);
+    assert!(owner.store.get(id).is_none(), "a record was written");
+    assert_eq!(
+        owner.handle(enqueue_new(id, 0, false), NOW),
+        bulk("enqueued")
+    );
+}
