@@ -7,6 +7,7 @@ import unittest
 
 import fakeredis
 
+from scrape_exchange.channel_state_reader import RedisChannelStateReader
 from scrape_exchange.youtube.privacy import (
     HARDCODED_ALLOWED_DOMAINS,
     ChannelPrivacyRecord,
@@ -84,17 +85,18 @@ class TestLookup(unittest.IsolatedAsyncioTestCase):
             fakeredis.aioredis.FakeRedis(decode_responses=True)
         )
         key: str = 'youtube:channel:meta:i:UCa'
-        self.assertIsNone(await lookup_channel_counts(redis, 'UCa'))
-        self.assertIsNone(await lookup_channel_counts(redis, None))
-        self.assertIsNone(await lookup_channel_counts(redis, ''))
+        reader: RedisChannelStateReader = RedisChannelStateReader(redis)
+        self.assertIsNone(await lookup_channel_counts(reader, 'UCa'))
+        self.assertIsNone(await lookup_channel_counts(reader, None))
+        self.assertIsNone(await lookup_channel_counts(reader, ''))
         await redis.hset(key, mapping={'state': 'scheduled'})
         self.assertEqual(
-            await lookup_channel_counts(redis, 'UCa'), (None, None))
+            await lookup_channel_counts(reader, 'UCa'), (None, None))
         await redis.hset(key, mapping={
             'subscriber_count': '12', 'view_count': '345',
         })
         self.assertEqual(
-            await lookup_channel_counts(redis, 'UCa'), (12, 345))
+            await lookup_channel_counts(reader, 'UCa'), (12, 345))
 
     async def test_unparseable_counts_are_unknown(self) -> None:
         redis: fakeredis.aioredis.FakeRedis = (
@@ -104,7 +106,9 @@ class TestLookup(unittest.IsolatedAsyncioTestCase):
             'subscriber_count': '', 'view_count': 'x',
         })
         self.assertEqual(
-            await lookup_channel_counts(redis, 'UCb'), (None, None))
+            await lookup_channel_counts(
+                RedisChannelStateReader(redis), 'UCb',
+            ), (None, None))
 
     async def test_bytes_responses(self) -> None:
         redis: fakeredis.aioredis.FakeRedis = (
@@ -114,7 +118,9 @@ class TestLookup(unittest.IsolatedAsyncioTestCase):
             'subscriber_count': '7',
         })
         self.assertEqual(
-            await lookup_channel_counts(redis, 'UCc'), (7, None))
+            await lookup_channel_counts(
+                RedisChannelStateReader(redis), 'UCc',
+            ), (7, None))
 
 
 class TestLookupChannelPrivacy(unittest.IsolatedAsyncioTestCase):
@@ -123,6 +129,9 @@ class TestLookupChannelPrivacy(unittest.IsolatedAsyncioTestCase):
         self.redis: fakeredis.aioredis.FakeRedis = (
             fakeredis.aioredis.FakeRedis(decode_responses=True)
         )
+        self.reader: RedisChannelStateReader = RedisChannelStateReader(
+            self.redis,
+        )
         self.addCleanup(self.redis.close)
 
     async def test_topic_flag(self) -> None:
@@ -130,7 +139,7 @@ class TestLookupChannelPrivacy(unittest.IsolatedAsyncioTestCase):
             'youtube:channel:meta:i:UCa', mapping={'topic': '1'},
         )
         self.assertEqual(
-            await lookup_channel_privacy(self.redis, 'UCa'),
+            await lookup_channel_privacy(self.reader, 'UCa'),
             ChannelPrivacyRecord(None, None, True),
         )
 
@@ -139,14 +148,20 @@ class TestLookupChannelPrivacy(unittest.IsolatedAsyncioTestCase):
             'subscriber_count': '12', 'view_count': '345',
         })
         self.assertEqual(
-            await lookup_channel_privacy(self.redis, 'UCb'),
+            await lookup_channel_privacy(self.reader, 'UCb'),
             ChannelPrivacyRecord(12, 345, False),
         )
 
     async def test_absent_key_and_missing_id(self) -> None:
-        self.assertIsNone(await lookup_channel_privacy(self.redis, 'UCz'))
-        self.assertIsNone(await lookup_channel_privacy(self.redis, None))
-        self.assertIsNone(await lookup_channel_privacy(self.redis, ''))
+        self.assertIsNone(
+            await lookup_channel_privacy(self.reader, 'UCz'),
+        )
+        self.assertIsNone(
+            await lookup_channel_privacy(self.reader, None),
+        )
+        self.assertIsNone(
+            await lookup_channel_privacy(self.reader, ''),
+        )
 
     async def test_bytes_topic_flag(self) -> None:
         redis: fakeredis.aioredis.FakeRedis = (
@@ -157,7 +172,9 @@ class TestLookupChannelPrivacy(unittest.IsolatedAsyncioTestCase):
             'youtube:channel:meta:i:UCc', mapping={'topic': b'1'},
         )
         self.assertEqual(
-            await lookup_channel_privacy(redis, 'UCc'),
+            await lookup_channel_privacy(
+                RedisChannelStateReader(redis), 'UCc',
+            ),
             ChannelPrivacyRecord(None, None, True),
         )
 

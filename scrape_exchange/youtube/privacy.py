@@ -25,7 +25,7 @@ from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from prometheus_client import Counter
 
-from ..channel_scrape_queue import KEY_PREFIX as CHANNEL_KEY_PREFIX
+from ..channel_state_reader import ChannelStateReader
 from .settings import YouTubeScraperSettings
 from .youtube_external_link import YouTubeExternalLink
 
@@ -607,14 +607,13 @@ def parse_count(value: Any) -> int | None:
 
 
 async def lookup_channel_counts(
-    redis: Any, channel_id: str | None,
+    reader: ChannelStateReader, channel_id: str | None,
 ) -> tuple[int | None, int | None] | None:
-    '''Return ``(subscriber_count, view_count)`` from the channel scrape
-    queue's meta hash of *channel_id*, or ``None`` when the channel is
-    not in the queue. A count that is missing or unparseable is
-    ``None``.'''
+    '''Return ``(subscriber_count, view_count)`` from the channel state
+    of *channel_id*, or ``None`` when the channel has no record. A
+    count that is missing or unparseable is ``None``.'''
     record: ChannelPrivacyRecord | None = await lookup_channel_privacy(
-        redis, channel_id,
+        reader, channel_id,
     )
     if record is None:
         return None
@@ -631,23 +630,25 @@ def _as_bool(value: Any) -> bool:
 
 
 async def lookup_channel_privacy(
-    redis: Any, channel_id: str | None,
+    reader: ChannelStateReader, channel_id: str | None,
 ) -> ChannelPrivacyRecord | None:
-    '''Return the privacy-relevant meta of the channel scrape queue's
-    hash for *channel_id*, or ``None`` when the channel is not in the
-    queue. One ``HMGET`` serves both the counts and the topic flag.'''
+    '''Return the privacy-relevant state of *channel_id*, or ``None``
+    when the channel has no record. One lookup serves both the counts
+    and the topic flag.
+
+    :class:`~scrape_exchange.channel_state_reader.ChannelStateUnavailable`
+    propagates: callers must not guess a size during an outage.
+    '''
     if not channel_id:
         return None
-    key: str = f'{CHANNEL_KEY_PREFIX}:meta:i:{channel_id}'
-    values: list[Any] = await redis.hmget(
-        key, ['subscriber_count', 'view_count', 'topic'],
+    result: dict[str, dict[str, str | None] | None] = await reader.lookup(
+        [channel_id], ('subscriber_count', 'view_count', 'topic'),
     )
-    if all(value is None for value in values) and not await redis.exists(
-        key,
-    ):
+    values: dict[str, str | None] | None = result.get(channel_id)
+    if values is None:
         return None
     return ChannelPrivacyRecord(
-        subscriber_count=parse_count(values[0]),
-        view_count=parse_count(values[1]),
-        topic=_as_bool(values[2]),
+        subscriber_count=parse_count(values.get('subscriber_count')),
+        view_count=parse_count(values.get('view_count')),
+        topic=_as_bool(values.get('topic')),
     )

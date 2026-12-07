@@ -2,10 +2,10 @@
 
 One-shot operator tool for the RSS creator queue in Dragonfly
 (``rss:youtube:*``). It walks every tier sorted set, reads each
-channel's subscriber count from the channel scrape queue meta hash
-(``youtube:channel:meta:i:<cid>``, the same field the RSS tier logic
-reads through ``lookup_channel_counts``) and parks the channels below
-``CHANNEL_MIN_SUBSCRIBERS`` in the terminal ``low_subs`` state.
+channel's subscriber count through :class:`ChannelStateReader` (the
+same view the RSS tier logic uses through ``lookup_channel_counts``)
+and parks the channels below ``CHANNEL_MIN_SUBSCRIBERS`` in the
+terminal ``low_subs`` state.
 
 Parking, not a bare ``ZREM``: the RSS queue's orphan recovery
 re-enqueues any member that is in the tiers hash but in no tier queue,
@@ -32,7 +32,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from redis.exceptions import RedisError
 
 from scrape_exchange.channel_scrape_queue import (
-    KEY_PREFIX as CHANNEL_KEY_PREFIX,
+    ChannelScrapeQueueSettings,
+)
+from scrape_exchange.channel_state_reader import (
+    ChannelStateReader,
+    ChannelStateUnavailable,
+    channel_state_reader_from_settings,
 )
 from scrape_exchange.creator_queue import RedisCreatorQueue
 from scrape_exchange.youtube.privacy import parse_count
@@ -138,11 +143,6 @@ def _as_bool(value: Any) -> bool:
     return str(value).strip().casefold() in ('1', 'true', 'yes')
 
 
-def _meta_key(channel_id: str) -> str:
-    '''Channel scrape queue meta hash of *channel_id*.'''
-    return f'{CHANNEL_KEY_PREFIX}:meta:i:{channel_id}'
-
-
 async def _tier_queue_keys(
     redis: Any, key_prefix: str,
 ) -> dict[int, str]:
@@ -165,25 +165,24 @@ async def _tier_queue_keys(
 
 
 async def _read_meta(
-    redis: Any, channel_ids: list[str],
-) -> list[list[Any]]:
-    '''``[subscriber_count, topic]`` for each id, one pipeline.
+    reader: ChannelStateReader, channel_ids: list[str],
+) -> list[dict[str, str | None] | None]:
+    '''``{subscriber_count, topic}`` for each id, one lookup.
 
-    A ``[None, None]`` row means the channel has no meta hash at all,
-    which is how an unknown count is distinguished from a stored 0.
+    A ``None`` row means the channel has no record at all, which is
+    how an unknown count is distinguished from a stored 0.
     '''
-    pipe = redis.pipeline()
-    for channel_id in channel_ids:
-        pipe.hmget(
-            _meta_key(channel_id), ['subscriber_count', 'topic'],
-        )
-    return await pipe.execute()
+    result: dict[str, dict[str, str | None] | None] = await reader.lookup(
+        channel_ids, ('subscriber_count', 'topic'),
+    )
+    return [result.get(channel_id) for channel_id in channel_ids]
 
 
 async def prune_queue(
     redis: Any,
     queue: RedisCreatorQueue,
     *,
+    reader: ChannelStateReader,
     threshold: int,
     apply: bool,
     include_unknown: bool = False,
@@ -196,6 +195,7 @@ async def prune_queue(
 
     :param redis: Dragonfly/Redis client (``decode_responses=True``).
     :param queue: the RSS ``RedisCreatorQueue`` used to park members.
+    :param reader: the channel state reader for the configured backend.
     :param threshold: subscriber count below which a channel goes to
         ``low_subs``; 0 disables the tool.
     :param apply: when False nothing is written.
@@ -227,8 +227,8 @@ async def prune_queue(
             )
             channel_ids: list[str] = [member for member, _ in page]
             if channel_ids:
-                rows: list[list[Any]] = await _read_meta(
-                    redis, channel_ids,
+                rows: list[dict[str, str | None] | None] = (
+                    await _read_meta(reader, channel_ids)
                 )
                 for channel_id, values in zip(channel_ids, rows):
                     if limit and report.scanned >= limit:
@@ -239,9 +239,12 @@ async def prune_queue(
                         report.by_tier.get(tier, 0) + 1
                     )
                     subscriber_count: int | None = parse_count(
-                        values[0],
+                        None if values is None
+                        else values.get('subscriber_count'),
                     )
-                    if _as_bool(values[1]):
+                    if values is not None and _as_bool(
+                        values.get('topic'),
+                    ):
                         report.topic_exempt += 1
                         report.kept += 1
                         continue
@@ -296,10 +299,14 @@ async def run(settings: PruneSettings) -> int:
         key_namespace=KEY_NAMESPACE,
     )
     redis: Any = queue.redis_client
+    reader: ChannelStateReader = channel_state_reader_from_settings(
+        ChannelScrapeQueueSettings(), redis,
+    )
     try:
         report, parked = await prune_queue(
             redis,
             queue,
+            reader=reader,
             threshold=settings.threshold,
             apply=settings.apply,
             include_unknown=settings.include_unknown,
@@ -335,6 +342,12 @@ def main() -> int:
         return 2
     try:
         return asyncio.run(run(settings))
+    except ChannelStateUnavailable as exc:
+        print(
+            f'Channel state unavailable: {exc}',
+            file=sys.stderr,
+        )
+        return 1
     except RedisError as exc:
         print(f'Redis error: {exc}', file=sys.stderr)
         return 1

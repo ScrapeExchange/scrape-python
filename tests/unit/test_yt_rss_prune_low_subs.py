@@ -14,6 +14,7 @@ try:
 except ImportError:
     HAS_FAKEREDIS = False
 
+from scrape_exchange.channel_state_reader import RedisChannelStateReader
 from scrape_exchange.creator_queue import RedisCreatorQueue
 from tools.yt_rss_prune_low_subs import prune_queue
 
@@ -63,7 +64,9 @@ class TestPruneLowSubs(unittest.IsolatedAsyncioTestCase):
     async def test_dry_run_counts_but_changes_nothing(self) -> None:
         await self._seed('UC_small', subscriber_count=3)
         report, parked = await prune_queue(
-            self.redis, self.queue, threshold=10, apply=False,
+            self.redis, self.queue,
+            reader=RedisChannelStateReader(self.redis),
+            threshold=10, apply=False,
         )
         self.assertEqual(report.scanned, 1)
         self.assertEqual(report.below_threshold, 1)
@@ -79,7 +82,9 @@ class TestPruneLowSubs(unittest.IsolatedAsyncioTestCase):
     async def test_apply_parks_below_threshold(self) -> None:
         await self._seed('UC_small', subscriber_count=3)
         report, _ = await prune_queue(
-            self.redis, self.queue, threshold=10, apply=True,
+            self.redis, self.queue,
+            reader=RedisChannelStateReader(self.redis),
+            threshold=10, apply=True,
         )
         self.assertEqual(report.parked, 1)
         self.assertIsNone(
@@ -99,7 +104,9 @@ class TestPruneLowSubs(unittest.IsolatedAsyncioTestCase):
         await self._seed('UC_big', subscriber_count=10)
         await self._seed('UC_huge', subscriber_count=5_000_000)
         report, _ = await prune_queue(
-            self.redis, self.queue, threshold=10, apply=True,
+            self.redis, self.queue,
+            reader=RedisChannelStateReader(self.redis),
+            threshold=10, apply=True,
         )
         self.assertEqual(report.parked, 0)
         self.assertEqual(report.kept, 2)
@@ -113,7 +120,9 @@ class TestPruneLowSubs(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_count_kept_by_default(self) -> None:
         await self._seed('UC_unknown')
         report, _ = await prune_queue(
-            self.redis, self.queue, threshold=10, apply=True,
+            self.redis, self.queue,
+            reader=RedisChannelStateReader(self.redis),
+            threshold=10, apply=True,
         )
         self.assertEqual(report.unknown, 1)
         self.assertEqual(report.parked, 0)
@@ -124,7 +133,9 @@ class TestPruneLowSubs(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_count_removed_when_requested(self) -> None:
         await self._seed('UC_unknown')
         report, _ = await prune_queue(
-            self.redis, self.queue, threshold=10, apply=True,
+            self.redis, self.queue,
+            reader=RedisChannelStateReader(self.redis),
+            threshold=10, apply=True,
             include_unknown=True,
         )
         self.assertEqual(report.parked, 1)
@@ -144,7 +155,9 @@ class TestPruneLowSubs(unittest.IsolatedAsyncioTestCase):
             'UC_topic', subscriber_count=2, topic=True,
         )
         report, _ = await prune_queue(
-            self.redis, self.queue, threshold=10, apply=True,
+            self.redis, self.queue,
+            reader=RedisChannelStateReader(self.redis),
+            threshold=10, apply=True,
         )
         self.assertEqual(report.topic_exempt, 1)
         self.assertEqual(report.parked, 0)
@@ -160,7 +173,9 @@ class TestPruneLowSubs(unittest.IsolatedAsyncioTestCase):
                 f'UC_{index}', subscriber_count=1,
             )
         report, parked = await prune_queue(
-            self.redis, self.queue, threshold=10, apply=False,
+            self.redis, self.queue,
+            reader=RedisChannelStateReader(self.redis),
+            threshold=10, apply=False,
             limit=2,
         )
         self.assertEqual(report.scanned, 2)
@@ -170,7 +185,9 @@ class TestPruneLowSubs(unittest.IsolatedAsyncioTestCase):
         await self._seed('UC_a', tier=1, subscriber_count=1)
         await self._seed('UC_b', tier=7, subscriber_count=1)
         report, parked = await prune_queue(
-            self.redis, self.queue, threshold=10, apply=True,
+            self.redis, self.queue,
+            reader=RedisChannelStateReader(self.redis),
+            threshold=10, apply=True,
         )
         self.assertEqual(report.scanned, 2)
         self.assertEqual(report.parked, 2)

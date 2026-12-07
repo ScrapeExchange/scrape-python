@@ -44,6 +44,15 @@ from scrape_exchange.content_claim import (
     NullContentClaim,
     RedisContentClaim,
 )
+from scrape_exchange.channel_scrape_queue import (
+    ChannelScrapeQueueSettings,
+)
+from scrape_exchange.channel_state_reader import (
+    ChannelStateReader,
+    ChannelStateUnavailable,
+    RedisChannelStateReader,
+    channel_state_reader_from_settings,
+)
 from scrape_exchange.creator_map import (
     CreatorMap,
     RedisCreatorMap,
@@ -298,10 +307,17 @@ def _classify_scrape_error(exc: BaseException) -> str:
         return 'upcoming'
     if isinstance(exc, YouTubeVideoUnavailableError):
         return 'unavailable'
-    if _is_bind_failure(exc):
-        return 'bind_failed'
     seen: set[int] = set()
     current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ChannelStateUnavailable):
+            return 'channel_state'
+        current = current.__cause__ or current.__context__
+    if _is_bind_failure(exc):
+        return 'bind_failed'
+    seen = set()
+    current = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if isinstance(current, httpx.TransportError):
@@ -314,6 +330,7 @@ def _classify_scrape_error(exc: BaseException) -> str:
 
 _TRANSIENT_REASONS: frozenset[str] = frozenset({
     'rate_limit', 'transient', 'bind_failed', 'bot_detection',
+    'channel_state',
 })
 _UNAVAILABLE_REASONS: frozenset[str] = frozenset({
     'unavailable',
@@ -329,6 +346,7 @@ async def _scrape_to_disk(
     creator_map_backend: CreatorMap | None = None,
     channel_context: VideoQueueChannelContext | None = None,
     redis: aioredis.Redis | None = None,
+    reader: ChannelStateReader | None = None,
     exchange_client: ExchangeClient | None = None,
     exchange_username: str | None = None,
     max_rate_limit_wait: float | None = None,
@@ -366,6 +384,7 @@ async def _scrape_to_disk(
                 creator_map_backend=creator_map_backend,
                 channel_context=channel_context,
                 redis=redis,
+                reader=reader,
                 exchange_client=exchange_client,
                 exchange_username=exchange_username,
                 max_rate_limit_wait=max_rate_limit_wait,
@@ -395,6 +414,7 @@ async def _scrape_attempt(
     creator_map_backend: CreatorMap | None,
     channel_context: VideoQueueChannelContext | None,
     redis: aioredis.Redis | None,
+    reader: ChannelStateReader | None,
     exchange_client: ExchangeClient | None,
     exchange_username: str | None,
     max_rate_limit_wait: float | None,
@@ -443,7 +463,7 @@ async def _scrape_attempt(
         settings.video_data_directory,
         output_prefix,
         marker_suffix=await _apply_video_privacy_limits(
-            video, settings=settings, redis=redis,
+            video, settings=settings, reader=reader,
         ),
     )
 
@@ -452,20 +472,22 @@ async def _apply_video_privacy_limits(
     video: YouTubeVideo,
     *,
     settings: 'VideoSettings',
-    redis: aioredis.Redis | None,
+    reader: ChannelStateReader | None,
 ) -> str:
     '''Decide how *video* is saved, from its channel's counts in the
-    channel scrape queue (never from yt-dlp-only fields, so InnerTube
+    channel state (never from yt-dlp-only fields, so InnerTube
     and yt-dlp scrapes are treated alike). Returns the marker suffix to
     save it with: ``.unknown_channel`` when the channel is not in the
     queue, ``.low_subs`` when it is tiny, ``''`` otherwise. Masks the
     description of a small channel's video in place.
 
     A topic channel's videos are always saved unmasked with no marker:
-    topic channels are exempt from the privacy limits.'''
+    topic channels are exempt from the privacy limits. A missing
+    reader keeps the old "no Redis client" behaviour: unknown channel.
+    '''
     record: ChannelPrivacyRecord | None = (
-        await lookup_channel_privacy(redis, video.channel_id)
-        if redis is not None else None
+        await lookup_channel_privacy(reader, video.channel_id)
+        if reader is not None else None
     )
     privacy: VideoPrivacyClass = video_privacy_class(record, settings)
     if privacy is VideoPrivacyClass.UNKNOWN_CHANNEL:
@@ -562,9 +584,14 @@ class _LowSubsVideoRecheck:
         index: LowSubsIndex,
         *,
         apply: bool,
+        reader: ChannelStateReader | None = None,
     ) -> None:
         self.video_dir: str = video_dir
         self.redis: aioredis.Redis = redis
+        self.reader: ChannelStateReader = (
+            reader if reader is not None
+            else RedisChannelStateReader(redis)
+        )
         self.settings: VideoSettings = settings
         self.index: LowSubsIndex = index
         self.apply: bool = apply
@@ -581,7 +608,7 @@ class _LowSubsVideoRecheck:
     ) -> ChannelPrivacyRecord | None:
         if channel_id not in self._records:
             self._records[channel_id] = await lookup_channel_privacy(
-                self.redis, channel_id,
+                self.reader, channel_id,
             )
         return self._records[channel_id]
 
@@ -617,8 +644,19 @@ class _LowSubsVideoRecheck:
         prefix: str
         video_id: str
         prefix, video_id = parts
+        try:
+            record: ChannelPrivacyRecord | None = await self._record(
+                channel_id,
+            )
+        except ChannelStateUnavailable:
+            logging.warning(
+                'low_subs recheck: channel state unavailable; '
+                'skipping this channel for this run',
+                extra={'channel_id': channel_id},
+            )
+            return True
         privacy: VideoPrivacyClass = video_privacy_class(
-            await self._record(channel_id), self.settings,
+            record, self.settings,
         )
         if privacy is VideoPrivacyClass.UNKNOWN_CHANNEL:
             self.summary.unknown_channel += 1
@@ -690,6 +728,7 @@ async def recheck_low_subs_videos(
     settings: 'VideoSettings',
     *,
     apply: bool,
+    reader: ChannelStateReader | None = None,
 ) -> VideoRecheckSummary:
     '''Release the ``.low_subs`` videos in *video_dir* whose channel is
     no longer tiny. In dry-run only the local index is written.'''
@@ -697,7 +736,7 @@ async def recheck_low_subs_videos(
         os.path.join(video_dir, LOW_SUBS_INDEX_FILENAME),
     )
     recheck: _LowSubsVideoRecheck = _LowSubsVideoRecheck(
-        video_dir, redis, settings, index, apply=apply,
+        video_dir, redis, settings, index, apply=apply, reader=reader,
     )
     try:
         recheck._released = await read_low_subs_released(redis)
@@ -752,9 +791,13 @@ async def _run_video_low_subs_recheck(settings: 'VideoSettings') -> int:
         decode_responses=True,
     )
     try:
+        reader: ChannelStateReader = channel_state_reader_from_settings(
+            ChannelScrapeQueueSettings(), redis,
+        )
         summary: VideoRecheckSummary = await recheck_low_subs_videos(
             settings.video_data_directory, redis, settings,
             apply=settings.recheck_apply,
+            reader=reader,
         )
     finally:
         await redis.aclose()
@@ -884,6 +927,7 @@ async def _scrape_one_queued(
     creator_map_backend: CreatorMap,
     channel_context: VideoQueueChannelContext | None = None,
     redis: aioredis.Redis | None = None,
+    reader: ChannelStateReader | None = None,
     upcoming_policy: UpcomingPolicy | None = None,
     exchange_client: ExchangeClient | None = None,
     exchange_username: str | None = None,
@@ -893,9 +937,11 @@ async def _scrape_one_queued(
     - Success: ``queue.complete(video_id)``, then the deferral
       counter is cleared.
     - Transient reasons (rate_limit / transient / bind_failed /
-      bot_detection) retry up to
+      bot_detection / channel_state) retry up to
       ``video_transient_max_attempts`` with ``bump_attempts``
-      between each; exhaustion marks FAILED.
+      between each; exhaustion marks FAILED, except channel_state,
+      which leaves the video to its lease because an outage of the
+      channel state says nothing about the video.
     - An upcoming reason goes through
       :func:`~scrape_exchange.youtube.upcoming.defer_upcoming`:
       the video joins the delayed set and is marked UNAVAILABLE with
@@ -982,6 +1028,7 @@ async def _scrape_one_queued(
                 creator_map_backend=creator_map_backend,
                 channel_context=channel_context,
                 redis=redis,
+                reader=reader,
                 exchange_client=exchange_client,
                 exchange_username=exchange_username,
                 max_rate_limit_wait=_max_rate_limit_wait(settings),
@@ -1070,6 +1117,17 @@ async def _scrape_one_queued(
                         settings
                         .video_transient_backoff_seconds,
                     )
+                elif reason == 'channel_state':
+                    # The video was not saved (nothing to classify or
+                    # upload) and the outage says nothing about it.
+                    # Leave it leased; the lease expires and the
+                    # queue hands it out again. Never mark FAILED.
+                    logging.warning(
+                        'Channel state unavailable; leaving the '
+                        'video to its lease',
+                        extra={'video_id': video_id},
+                    )
+                    return
                 continue
             if reason == 'upcoming':
                 await _defer_upcoming_or_give_up(
@@ -1203,6 +1261,7 @@ async def _queue_driven_loop(
     concurrency: int,
     creator_map_backend: CreatorMap,
     redis: aioredis.Redis | None = None,
+    reader: ChannelStateReader | None = None,
     exchange_client: ExchangeClient | None = None,
     exchange_username: str | None = None,
 ) -> None:
@@ -1281,6 +1340,7 @@ async def _queue_driven_loop(
                     creator_map_backend=creator_map_backend,
                     channel_context=entry.channel,
                     redis=redis,
+                    reader=reader,
                     upcoming_policy=upcoming_policy,
                     exchange_client=exchange_client,
                     exchange_username=exchange_username,
@@ -1868,6 +1928,9 @@ async def _run_worker(
         settings.redis_dsn,
         platform='youtube',
     )
+    channel_reader: ChannelStateReader = channel_state_reader_from_settings(
+        ChannelScrapeQueueSettings(), video_queue_redis,
+    )
     # ``claim`` and ``video_fm`` constructed above remain in place
     # for startup-side effects: the claim constructor seeds local
     # state when needed, and AssetFileManagement ensures the data
@@ -1901,6 +1964,7 @@ async def _run_worker(
             streaming_concurrency,
             creator_map_backend,
             video_queue_redis,
+            channel_reader,
             ctx.client,
             (
                 ctx.client.authenticated_username

@@ -127,6 +127,15 @@ from scrape_exchange.creator_queue import (
     TierConfig,
     parse_priority_queues,
 )
+from scrape_exchange.channel_scrape_queue import (
+    ChannelScrapeQueueSettings,
+)
+from scrape_exchange.channel_state_reader import (
+    ChannelStateReader,
+    ChannelStateUnavailable,
+    RedisChannelStateReader,
+    channel_state_reader_from_settings,
+)
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.video_queue_factory import make_video_scrape_queue
 from scrape_exchange.video_scrape_queue import (
@@ -240,12 +249,13 @@ METRIC_CHANNEL_MAP_SIZE: Gauge = Gauge(
 )
 # Where the subscriber count that sets a channel's RSS tier came from
 # after a successful poll: 'parsed' from the channel page, 'last_known'
-# from the channel scrape queue when the page shows no count, or
-# 'lowest_tier' when no count is known at all.
+# from the channel state when the page shows no count, 'lowest_tier'
+# when no count is known at all, or 'unavailable' when the channel
+# state could not be read (the channel keeps its current tier).
 METRIC_RSS_TIER_COUNT_SOURCE: Counter = Counter(
     'rss_tier_subscriber_count_source_total',
     'Source of the subscriber count used to set the RSS tier of a '
-    'polled channel: parsed, last_known or lowest_tier.',
+    'polled channel: parsed, last_known, lowest_tier or unavailable.',
     ['platform', 'scraper', 'source'],
 )
 
@@ -1324,10 +1334,12 @@ async def _circuit_gauge_reaper(
 
 async def _tier_subscriber_count(
     creator_queue: CreatorQueue, channel_id: str, sub_count: int | None,
-) -> int:
+    reader: ChannelStateReader | None = None,
+) -> int | None:
     '''
     The subscriber count that sets the RSS tier of a channel after a
-    successful poll.
+    successful poll, or ``None`` when the channel state could not be
+    read and the channel must keep its current tier.
 
     Many channels show no subscriber count on their page. Leaving such
     a channel in its tier would keep it in tier 1 forever, because a
@@ -1338,31 +1350,48 @@ async def _tier_subscriber_count(
     channel. Without one, return 0, which puts the channel in the
     lowest tier.
 
-    :param creator_queue: the RSS queue; only a Redis queue can look up
-        the channel scrape queue's counts
+    :param creator_queue: the RSS queue; with a Redis queue and no
+        explicit *reader*, its own client is used for the lookup
     :param channel_id: the YouTube channel ID
     :param sub_count: the count parsed from this poll, or None
-    :returns: the count to pass to ``update_tier``
+    :param reader: the channel state reader for the configured backend
+    :returns: the count to pass to ``update_tier``, or None when the
+        channel state is unavailable and the tier must not change
     '''
 
     source: str = 'parsed'
     count: int | None = sub_count
-    if count is None and isinstance(creator_queue, RedisCreatorQueue):
-        try:
-            counts: tuple[int | None, int | None] | None = (
-                await lookup_channel_counts(
-                    creator_queue.redis_client, channel_id,
+    if count is None:
+        active: ChannelStateReader | None = reader
+        if active is None and isinstance(
+            creator_queue, RedisCreatorQueue,
+        ):
+            active = RedisChannelStateReader(creator_queue.redis_client)
+        if active is not None:
+            try:
+                counts: tuple[int | None, int | None] | None = (
+                    await lookup_channel_counts(active, channel_id)
                 )
-            )
-        except Exception as exc:
-            logging.debug(
-                'Could not look up the last known subscriber count',
-                exc=exc, extra={'channel_id': channel_id},
-            )
-            counts = None
-        if counts is not None and counts[0] is not None:
-            count = counts[0]
-            source = 'last_known'
+            except ChannelStateUnavailable as exc:
+                logging.warning(
+                    'Channel state unavailable; keeping the current '
+                    'RSS tier',
+                    exc_info=exc, extra={'channel_id': channel_id},
+                )
+                METRIC_RSS_TIER_COUNT_SOURCE.labels(
+                    platform='youtube', scraper='rss_scraper',
+                    source='unavailable',
+                ).inc()
+                return None
+            except Exception as exc:
+                logging.debug(
+                    'Could not look up the last known subscriber count',
+                    exc=exc, extra={'channel_id': channel_id},
+                )
+                counts = None
+            if counts is not None and counts[0] is not None:
+                count = counts[0]
+                source = 'last_known'
     if count is None:
         count = 0
         source = 'lowest_tier'
@@ -1380,6 +1409,7 @@ async def process_channel(
     channel_validator: SchemaValidator,
     tier: int,
     video_queue: VideoScrapeQueue,
+    reader: ChannelStateReader | None = None,
 ) -> bool | None:
     '''
     Fetches the RSS feed for one channel and checks or stores each video.
@@ -1536,10 +1566,11 @@ async def process_channel(
             channel_id, rss_url, channel_handle, 1,
         )
         return False
-    await creator_queue.update_tier(
-        channel_id,
-        await _tier_subscriber_count(creator_queue, channel_id, sub_count),
+    tier_count: int | None = await _tier_subscriber_count(
+        creator_queue, channel_id, sub_count, reader,
     )
+    if tier_count is not None:
+        await creator_queue.update_tier(channel_id, tier_count)
 
     # Bind had_feed once; used by both error and success paths.
     had_feed: bool = await creator_queue.has_had_feed(channel_id)
@@ -2648,6 +2679,7 @@ async def _stream_processor(
     channel_validator: SchemaValidator,
     settings: RssSettings,
     video_queue: VideoScrapeQueue,
+    reader: ChannelStateReader | None = None,
 ) -> None:
     '''Single-channel streaming processor.
 
@@ -2706,6 +2738,7 @@ async def _stream_processor(
                     channel_validator,
                     claim_tier,
                     video_queue,
+                    reader,
                 )
             except Exception as exc:
                 result = exc
@@ -2767,6 +2800,7 @@ async def worker_loop(
     name_map_backend: NameMap,
     channel_validator: SchemaValidator,
     video_queue: VideoScrapeQueue,
+    reader: ChannelStateReader | None = None,
 ) -> None:
     '''
     Runs indefinitely, processing channels in priority order.
@@ -2901,6 +2935,7 @@ async def worker_loop(
                 channel_validator=channel_validator,
                 settings=settings,
                 video_queue=video_queue,
+                reader=reader,
             ),
         )
         for i in range(effective_concurrency)
@@ -2995,6 +3030,21 @@ async def _run_worker(
         settings=VideoScrapeQueueSettings(),
         component='youtube-rss-video-queue',
     )
+    # One reader for the process. The server backend always reads
+    # through channel-server; the redis backend only falls back to the
+    # channel state when the creator queue itself is Redis-backed,
+    # matching the RSS scraper's old behaviour.
+    channel_queue_settings: ChannelScrapeQueueSettings = (
+        ChannelScrapeQueueSettings()
+    )
+    channel_reader: ChannelStateReader | None = None
+    if (
+        channel_queue_settings.channel_queue_backend == 'server'
+        or isinstance(creator_queue, RedisCreatorQueue)
+    ):
+        channel_reader = channel_state_reader_from_settings(
+            channel_queue_settings, video_queue_redis,
+        )
     # One shared wrapper over the worker's pool: the per-channel
     # Redis existence pre-check must not open its own connection.
 
@@ -3046,6 +3096,7 @@ async def _run_worker(
         creator_map_backend, name_map_backend,
         channel_validator,
         video_queue,
+        channel_reader,
     )
 
 

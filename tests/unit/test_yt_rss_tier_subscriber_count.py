@@ -5,6 +5,7 @@ channels do not stay in tier 1 for good.'''
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from scrape_exchange.channel_state_reader import ChannelStateReader
 from scrape_exchange.creator_queue import (
     RedisCreatorQueue,
     TierConfig,
@@ -19,11 +20,16 @@ def _redis_queue() -> MagicMock:
     return queue
 
 
+def _reader() -> MagicMock:
+    return MagicMock(spec=ChannelStateReader)
+
+
 class TestTierSubscriberCount(unittest.IsolatedAsyncioTestCase):
     async def _count(
         self, queue: MagicMock, sub_count: int | None,
         lookup: AsyncMock | None = None,
-    ) -> tuple[int, str]:
+        reader: MagicMock | None = None,
+    ) -> tuple[int | None, str]:
         metric: MagicMock = MagicMock()
         lookup = lookup or AsyncMock(return_value=None)
         with (
@@ -32,27 +38,31 @@ class TestTierSubscriberCount(unittest.IsolatedAsyncioTestCase):
                 yt_rss_scrape, 'METRIC_RSS_TIER_COUNT_SOURCE', metric,
             ),
         ):
-            count: int = await yt_rss_scrape._tier_subscriber_count(
-                queue, 'UCX', sub_count,
+            count: int | None = await yt_rss_scrape._tier_subscriber_count(
+                queue, 'UCX', sub_count, reader,
             )
         return count, metric.labels.call_args.kwargs['source']
 
     async def test_parsed_count_is_used(self) -> None:
         lookup: AsyncMock = AsyncMock()
         self.assertEqual(
-            await self._count(_redis_queue(), 1_500_000, lookup),
+            await self._count(
+                _redis_queue(), 1_500_000, lookup, _reader(),
+            ),
             (1_500_000, 'parsed'),
         )
         lookup.assert_not_awaited()
 
     async def test_last_known_count_when_page_shows_none(self) -> None:
-        queue: MagicMock = _redis_queue()
+        reader: MagicMock = _reader()
         lookup: AsyncMock = AsyncMock(return_value=(2_000_000, None))
         self.assertEqual(
-            await self._count(queue, None, lookup),
+            await self._count(
+                _redis_queue(), None, lookup, reader,
+            ),
             (2_000_000, 'last_known'),
         )
-        lookup.assert_awaited_once_with(queue.redis_client, 'UCX')
+        lookup.assert_awaited_once_with(reader, 'UCX')
 
     async def test_lowest_tier_without_any_count(self) -> None:
         for lookup in (
@@ -61,7 +71,9 @@ class TestTierSubscriberCount(unittest.IsolatedAsyncioTestCase):
             AsyncMock(side_effect=ConnectionError('down')),
         ):
             self.assertEqual(
-                await self._count(_redis_queue(), None, lookup),
+                await self._count(
+                    _redis_queue(), None, lookup, _reader(),
+                ),
                 (0, 'lowest_tier'),
             )
 

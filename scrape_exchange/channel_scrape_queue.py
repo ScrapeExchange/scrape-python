@@ -15,7 +15,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import redis.asyncio as aioredis
 from redis.exceptions import WatchError
@@ -779,6 +779,28 @@ class ChannelScrapeQueueSettings(BaseSettings):
         env_file='.env',
         env_file_encoding='utf-8',
         extra='ignore',
+    )
+
+    channel_queue_backend: Literal['redis', 'server'] = Field(
+        default='redis',
+        description=(
+            'Where channel scrape state is stored. "redis" keeps it '
+            'in the Redis/Dragonfly keys the scraper has always used. '
+            '"server" reads and writes it through channel-server, the '
+            'dedicated channel state service. Set this on every '
+            'scraper and tool that reads or writes channel state, and '
+            'keep them on the same value.'
+        ),
+    )
+    channel_server_dsn: str | None = Field(
+        default=None,
+        description=(
+            'Address of channel-server, e.g. '
+            '"redis://localhost:6391/0". Only used when '
+            'CHANNEL_QUEUE_BACKEND is "server". Ask the operator for '
+            'the address of the channel state service; it is not the '
+            'same server as the main Redis/Dragonfly.'
+        ),
     )
 
     channel_priority_queues: str = Field(

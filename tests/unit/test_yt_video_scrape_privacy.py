@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis
 
+from scrape_exchange.channel_state_reader import RedisChannelStateReader
 from scrape_exchange.file_management import (
     AssetFileManagement,
     VIDEO_MIN_FILE_PREFIX,
@@ -90,6 +91,7 @@ class TestVideoPrivacy(unittest.IsolatedAsyncioTestCase):
                 proxy=None,
                 download_client=None,
                 redis=self.redis,
+                reader=RedisChannelStateReader(self.redis),
             )
 
     def _path(
