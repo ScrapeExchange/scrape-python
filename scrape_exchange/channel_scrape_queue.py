@@ -41,6 +41,11 @@ def low_subs_released_key() -> str:
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
+# Default SCAN page size for the member iterators. Redis falls back to
+# 10 per round trip without a COUNT hint, far too few for hashes with
+# millions of members.
+SCAN_PAGE_SIZE: int = 1000
+
 # Channel meta field set (to a unix timestamp) once a scrape has paged
 # every video, short and live broadcast of the channel to the end.
 # Until it is set, every re-scrape pages all tabs without stopping at
@@ -1075,9 +1080,10 @@ class ChannelScrapeQueue(ABC):
 
     @abstractmethod
     def iter_parked(
-        self, state: ChannelState,
+        self, state: ChannelState, *, page_size: int = SCAN_PAGE_SIZE,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        '''The ``(member, record)`` pairs parked in *state*.
+        '''The ``(member, record)`` pairs parked in *state*, fetched
+        *page_size* at a time.
 
         Moving members while the backend walks its pages could skip or
         repeat some of them, so every caller that moves members must
@@ -1098,10 +1104,10 @@ class ChannelScrapeQueue(ABC):
 
     @abstractmethod
     def iter_scheduled(
-        self, tier: int,
+        self, tier: int, *, page_size: int = SCAN_PAGE_SIZE,
     ) -> AsyncIterator[tuple[str, float]]:
         '''The ``(member, due)`` pairs in the scheduled queue of
-        *tier*.'''
+        *tier*, fetched *page_size* at a time.'''
 
     @abstractmethod
     async def update_parked_record(
@@ -2534,7 +2540,7 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         return self._tier_for_sub_count(sub_count)
 
     async def iter_parked(
-        self, state: ChannelState,
+        self, state: ChannelState, *, page_size: int = SCAN_PAGE_SIZE,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         '''Yield the ``(member, record)`` pairs parked in *state*,
         walking HSCAN pages lazily. A missing, non-JSON or non-object
@@ -2547,7 +2553,7 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         member: str
         raw: str | None
         async for member, raw in self._redis.hscan_iter(
-            self._k_state(state),
+            self._k_state(state), count=page_size,
         ):
             yield member, _parked_record(raw)
 
@@ -2586,14 +2592,15 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         return due[:n]
 
     async def iter_scheduled(
-        self, tier: int,
+        self, tier: int, *, page_size: int = SCAN_PAGE_SIZE,
     ) -> AsyncIterator[tuple[str, float]]:
         '''Yield the ``(member, due)`` pairs in *tier*'s scheduled
         sorted set, walking ZSCAN pages lazily.'''
         member: str
         score: float
         async for member, score in self._redis.zscan_iter(
-            self._k_scheduled(tier), score_cast_func=float,
+            self._k_scheduled(tier), count=page_size,
+            score_cast_func=float,
         ):
             yield member, float(score)
 

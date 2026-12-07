@@ -491,7 +491,7 @@ class ChannelQueueAuditor:
             member: str
             _due: float
             async for member, _due in self._queue.iter_scheduled(
-                tier,
+                tier, page_size=self._batch_size,
             ):
                 batch.append(member)
                 if len(batch) >= self._batch_size:
@@ -506,7 +506,9 @@ class ChannelQueueAuditor:
             parked_member: str
             _record: dict[str, Any]
             async for parked_member, _record in (
-                self._queue.iter_parked(state)
+                self._queue.iter_parked(
+                    state, page_size=self._batch_size,
+                )
             ):
                 batch.append(parked_member)
                 if len(batch) >= self._batch_size:
@@ -702,7 +704,9 @@ class ChannelQueueAuditor:
         batch: list[str] = []
         member: str
         record: dict[str, Any]
-        async for member, record in self._queue.iter_parked(state):
+        async for member, record in self._queue.iter_parked(
+            state, page_size=self._batch_size,
+        ):
             batch.extend(_extract_channel_ids([member]))
             if len(batch) >= self._batch_size:
                 inspected = (
@@ -1333,7 +1337,9 @@ class ChannelQueueAuditor:
         for tier in range(self._queue.num_tiers):
             member: str
             _due: float
-            async for member, _due in self._queue.iter_scheduled(tier):
+            async for member, _due in self._queue.iter_scheduled(
+                tier, page_size=self._batch_size,
+            ):
                 if member.startswith('i:') and _CHANNEL_ID_RE.match(
                     member[2:],
                 ):
@@ -1343,7 +1349,9 @@ class ChannelQueueAuditor:
             parked_member: str
             _record: dict[str, Any]
             async for parked_member, _record in (
-                self._queue.iter_parked(state)
+                self._queue.iter_parked(
+                    state, page_size=self._batch_size,
+                )
             ):
                 if parked_member.startswith('i:') and (
                     _CHANNEL_ID_RE.match(parked_member[2:])
@@ -1841,7 +1849,9 @@ class ChannelQueueRepairer:
         for tier in range(self._queue.num_tiers):
             member: str
             _due: float
-            async for member, _due in self._queue.iter_scheduled(tier):
+            async for member, _due in self._queue.iter_scheduled(
+                tier, page_size=self._batch_size,
+            ):
                 if member.startswith('i:') and _CHANNEL_ID_RE.match(
                     member[2:],
                 ):
@@ -1851,7 +1861,9 @@ class ChannelQueueRepairer:
             parked_member: str
             _record: dict[str, Any]
             async for parked_member, _record in (
-                self._queue.iter_parked(state)
+                self._queue.iter_parked(
+                    state, page_size=self._batch_size,
+                )
             ):
                 if parked_member.startswith('i:') and (
                     _CHANNEL_ID_RE.match(parked_member[2:])
@@ -2077,7 +2089,9 @@ class ChannelQueueRepairer:
         ):
             member: str
             record: dict[str, Any]
-            async for member, record in self._queue.iter_parked(state):
+            async for member, record in self._queue.iter_parked(
+                state, page_size=self._batch_size,
+            ):
                 if not member.startswith('i:'):
                     continue
                 channel_id: str = member[2:]

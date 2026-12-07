@@ -443,5 +443,31 @@ class TestAbcDeclaresInterface(unittest.TestCase):
         )
 
 
+
+class TestScanPageSize(_QueueInterfaceTestBase):
+    '''Without a COUNT hint Redis returns 10 entries per SCAN round
+    trip; the iterators must pass their page size.'''
+
+    async def test_iterators_pass_page_size(self) -> None:
+        calls: list[tuple[str, int | None]] = []
+        hscan_iter = self.redis.hscan_iter
+        zscan_iter = self.redis.zscan_iter
+
+        def spy_hscan(name: str, *args: Any, **kwargs: Any) -> Any:
+            calls.append(('hscan', kwargs.get('count')))
+            return hscan_iter(name, *args, **kwargs)
+
+        def spy_zscan(name: str, *args: Any, **kwargs: Any) -> Any:
+            calls.append(('zscan', kwargs.get('count')))
+            return zscan_iter(name, *args, **kwargs)
+
+        self.redis.hscan_iter = spy_hscan  # type: ignore[method-assign]
+        self.redis.zscan_iter = spy_zscan  # type: ignore[method-assign]
+        async for _ in self.queue.iter_parked(ChannelState.LOW_SUBS):
+            pass
+        async for _ in self.queue.iter_scheduled(0, page_size=250):
+            pass
+        self.assertEqual(calls, [('hscan', 1000), ('zscan', 250)])
+
 if __name__ == '__main__':
     unittest.main()

@@ -82,13 +82,15 @@ class FakeServerQueue:
         self.enqueue_calls: list[tuple[str, str]] = []
         self.set_meta_calls: list[tuple[str, dict[str, str]]] = []
 
-    async def iter_scheduled(self, tier: int):
+    async def iter_scheduled(self, tier: int, *, page_size: int = 1000):
         member: str
         due: float
         for member, due in list(self.scheduled[tier].items()):
             yield member, due
 
-    async def iter_parked(self, state: ChannelState):
+    async def iter_parked(
+        self, state: ChannelState, *, page_size: int = 1000,
+    ):
         member: str
         raw: str
         for member, raw in list(self.parked[state].items()):
