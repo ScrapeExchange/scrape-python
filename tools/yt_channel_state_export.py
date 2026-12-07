@@ -446,14 +446,41 @@ async def _meta_pass(
         )
 
 
+async def _tier_hash(
+    redis: Any, ids: Sequence[str],
+) -> list[int | None]:
+    '''The tier map value of each ID, ``None`` when it has none.'''
+    values: list[Any] = list(await redis.hmget(TIERS_KEY, list(ids)) or [])
+    tiers: list[int | None] = []
+    for index in range(len(ids)):
+        text: Any = values[index] if index < len(values) else None
+        if isinstance(text, str) and text.lstrip('-').isdigit():
+            tiers.append(int(text))
+        else:
+            tiers.append(None)
+    return tiers
+
+
+def _parked_map(
+    parked_blocks: list[list[Any]], index: int,
+) -> dict[str, str]:
+    parked: dict[str, str] = {}
+    for position, state in enumerate(TERMINAL_STATES):
+        block: list[Any] = parked_blocks[position]
+        if index < len(block) and block[index] is not None:
+            parked[state] = _text_or(block[index])
+    return parked
+
+
 async def _zset_pass(
     redis: Any, tier_count: int, batch_size: int,
+    now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> AsyncIterator[Batch]:
     '''Rows for scheduled zset members with no meta hash.
 
-    Members that also sit in an end-state hash are left to the terminal
-    pass, and a member found in more than one zset is emitted by its
-    lowest tier only, so each channel is emitted once.
+    A channel can be in a zset and an end-state hash with no meta hash;
+    its parked records are merged in like the meta pass merges them. A
+    channel in more than one zset is emitted by its lowest tier only.
     '''
     for tier in range(tier_count):
         ids: list[str] = []
@@ -464,83 +491,100 @@ async def _zset_pass(
             if text.startswith('i:'):
                 ids.append(text[2:])
             if len(ids) >= batch_size:
-                yield await _zset_batch(redis, ids, tier, tier_count)
+                yield await _zset_batch(
+                    redis, ids, tier, tier_count,
+                    now, tier_intervals, tier_cutoffs,
+                )
                 ids = []
         if ids:
-            yield await _zset_batch(redis, ids, tier, tier_count)
+            yield await _zset_batch(
+                redis, ids, tier, tier_count,
+                now, tier_intervals, tier_cutoffs,
+            )
 
 
 async def _zset_batch(
     redis: Any, ids: Sequence[str], tier: int, tier_count: int,
+    now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> Batch:
     has_meta: list[bool] = await _exists_meta(redis, ids)
     parked_blocks: list[list[Any]] = await _parked_blocks(redis, ids)
     zsets: list[dict[int, float]] = await _zset_scores(redis, ids, tier_count)
-    batch: Batch = Batch()
-    for index, channel_id in enumerate(ids):
-        if has_meta[index]:
-            continue
-        if min(zsets[index], default=tier) != tier:
-            continue
-        if any(
-            index < len(block) and block[index] is not None
+    tiers: list[int | None] = await _tier_hash(redis, ids)
+    keep: list[int] = [
+        index for index, channel_id in enumerate(ids)
+        if not has_meta[index]
+        and min(zsets[index], default=tier) == tier
+    ]
+    return _build_batch(
+        [ids[index] for index in keep],
+        [{} for _ in keep],
+        [tiers[index] for index in keep],
+        [
+            [block[index] for index in keep]
             for block in parked_blocks
-        ):
-            continue
-        row, conflicts = build_row(
-            f'i:{channel_id}', {}, {}, None, zsets[index], [], 0,
-        )
-        if row is not None:
-            batch.rows.append(row)
-            batch.conflicts[channel_id] = conflicts
-    return batch
+        ],
+        [zsets[index] for index in keep],
+        now=now, tier_intervals=tier_intervals, tier_cutoffs=tier_cutoffs,
+    )
 
 
 async def _terminal_pass(
     redis: Any, tier_count: int, batch_size: int,
+    now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> AsyncIterator[Batch]:
     '''Rows for end-state hash members with no meta hash and no
-    scheduled entry.'''
+    scheduled entry, emitted once at their lowest end state.'''
     for state in TERMINAL_STATES:
         members: list[str] = []
-        raw_records: list[str] = []
-        async for member, raw in redis.hscan_iter(
+        async for member, _raw in redis.hscan_iter(
             f'youtube:channel:{state}', count=SCAN_COUNT,
         ):
             text: str = _text_or(member)
-            raw_records.append(_text_or(raw))
             members.append(text[2:] if text.startswith('i:') else text)
             if len(members) >= batch_size:
                 yield await _terminal_batch(
-                    redis, state, members, raw_records, tier_count,
+                    redis, state, members, tier_count,
+                    now, tier_intervals, tier_cutoffs,
                 )
-                members, raw_records = [], []
+                members = []
         if members:
             yield await _terminal_batch(
-                redis, state, members, raw_records, tier_count,
+                redis, state, members, tier_count,
+                now, tier_intervals, tier_cutoffs,
             )
 
 
 async def _terminal_batch(
-    redis: Any, state: str, members: list[str], raw_records: list[str],
-    tier_count: int,
+    redis: Any, state: str, members: list[str], tier_count: int,
+    now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> Batch:
     has_meta: list[bool] = await _exists_meta(redis, members)
     zsets: list[dict[int, float]] = await _zset_scores(
         redis, members, tier_count,
     )
-    batch: Batch = Batch()
-    for index, channel_id in enumerate(members):
+    parked_blocks: list[list[Any]] = await _parked_blocks(redis, members)
+    tiers: list[int | None] = await _tier_hash(redis, members)
+    keep: list[int] = []
+    for index, _channel_id in enumerate(members):
         if has_meta[index] or zsets[index]:
             continue
-        row, conflicts = build_row(
-            f'i:{channel_id}', {}, {state: raw_records[index]}, None, {}, [],
-            0,
-        )
-        if row is not None:
-            batch.rows.append(row)
-            batch.conflicts[channel_id] = conflicts
-    return batch
+        # A channel parked in two hashes is one channel: emit it at the
+        # lowest end state and merge every parked record into the row.
+        if min(_parked_map(parked_blocks, index)) != state:
+            continue
+        keep.append(index)
+    return _build_batch(
+        [members[index] for index in keep],
+        [{} for _ in keep],
+        [tiers[index] for index in keep],
+        [
+            [block[index] for index in keep]
+            for block in parked_blocks
+        ],
+        [{} for _ in keep],
+        now=now, tier_intervals=tier_intervals, tier_cutoffs=tier_cutoffs,
+    )
 
 
 def _build_batch(
@@ -558,17 +602,15 @@ def _build_batch(
     already gathered.'''
     batch: Batch = Batch()
     for index, channel_id in enumerate(ids):
-        parked: dict[str, str] = {}
-        for position, state in enumerate(TERMINAL_STATES):
-            block: list[Any] = parked_blocks[position]
-            if index < len(block) and block[index] is not None:
-                parked[state] = _text_or(block[index])
+        parked: dict[str, str] = _parked_map(parked_blocks, index)
         tier_text: Any = (
             tier_values[index] if index < len(tier_values) else None
         )
         tier_hash: int | None = None
         if isinstance(tier_text, str) and tier_text.lstrip('-').isdigit():
             tier_hash = int(tier_text)
+        elif isinstance(tier_text, int):
+            tier_hash = tier_text
         row, conflicts = build_row(
             f'i:{channel_id}', metas[index], parked, tier_hash,
             zsets[index], list(tier_intervals or []), now,
@@ -682,9 +724,13 @@ async def _batches(
         redis, tier_count, batch_size, now, tier_intervals, tier_cutoffs,
     ):
         yield batch
-    async for batch in _zset_pass(redis, tier_count, batch_size):
+    async for batch in _zset_pass(
+        redis, tier_count, batch_size, now, tier_intervals, tier_cutoffs,
+    ):
         yield batch
-    async for batch in _terminal_pass(redis, tier_count, batch_size):
+    async for batch in _terminal_pass(
+        redis, tier_count, batch_size, now, tier_intervals, tier_cutoffs,
+    ):
         yield batch
 
 

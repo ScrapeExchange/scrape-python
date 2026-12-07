@@ -279,6 +279,92 @@ class StreamingExportTest(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(rows, {ID_A, ID_B})
 
+    async def _export_rows(self, redis: Any) -> dict[str, Any]:
+        settings = ChannelScrapeQueueSettings(
+            channel_priority_queues='7:100000,0:0',
+        )
+        server = MagicMock()
+        server.execute_command = AsyncMock()
+        report = await export.export(
+            settings, redis=redis, server=server, batch_size=10,
+        )
+        rows: dict[str, Any] = {}
+        for call in server.execute_command.await_args_list:
+            if call.args[0] != 'CHANNEL.IMPORT.BATCH':
+                continue
+            for raw in call.args[1:]:
+                row = json.loads(raw)
+                self.assertNotIn(row['id'], rows, 'duplicate row')
+                rows[row['id']] = row
+        self.assertEqual(len(rows), report['rows'])
+        return rows
+
+    async def test_zset_and_parked_without_meta_is_kept(self) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        await redis.hset('youtube:channel:tiers', ID_A, '1')
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:1', {MEMBER_A: 500.0},
+        )
+        await redis.hset(
+            'youtube:channel:low_subs', MEMBER_A,
+            json.dumps({'subscriber_count': 5, 'checked_at': 1_700}),
+        )
+        rows = await self._export_rows(redis)
+        self.assertEqual(list(rows), [ID_A])
+        row = rows[ID_A]
+        self.assertEqual(row['state'], 'low_subs')
+        self.assertEqual(row['tier'], 1)
+        # Only a scheduled row carries a due time.
+        self.assertIsNone(row['due'])
+        self.assertEqual(row['fields']['parked_subscriber_count'], '5')
+        self.assertEqual(row['fields']['checked_at'], '1700')
+
+    async def test_two_parked_hashes_make_one_row(self) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        await redis.hset(
+            'youtube:channel:hard_unavailable', MEMBER_A,
+            json.dumps({'subscriber_count': 0, 'note': 'gone'}),
+        )
+        await redis.hset(
+            'youtube:channel:low_subs', MEMBER_A,
+            json.dumps({'subscriber_count': 7, 'checked_at': 1_600}),
+        )
+        rows = await self._export_rows(redis)
+        self.assertEqual(list(rows), [ID_A])
+        row = rows[ID_A]
+        self.assertEqual(row['state'], 'hard_unavailable')
+        self.assertEqual(row['fields']['parked_subscriber_count'], '7')
+        self.assertEqual(row['fields']['checked_at'], '1600')
+        self.assertEqual(row['blobs']['note'], 'gone')
+
+    async def test_zset_only_and_parked_only_use_the_tier_map(self) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        # Two configured tiers; ID_A sits in both zsets and ID_B only in
+        # a parked hash, and both take their tier from the tier map.
+        await redis.hset(
+            'youtube:channel:tiers', mapping={ID_A: '1', ID_B: '0'},
+        )
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:0', {MEMBER_A: 700.0},
+        )
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:1', {MEMBER_A: 700.0},
+        )
+        await redis.hset(
+            'youtube:channel:low_subs', MEMBER_B,
+            json.dumps({'subscriber_count': 3}),
+        )
+        rows = await self._export_rows(redis)
+        self.assertEqual(sorted(rows), sorted([ID_A, ID_B]))
+        # Emitted once, at its lowest zset tier, with the map's tier.
+        self.assertEqual(rows[ID_A]['state'], 'scheduled')
+        self.assertEqual(rows[ID_A]['tier'], 1)
+        self.assertEqual(rows[ID_A]['due'], 700)
+        self.assertEqual(rows[ID_B]['tier'], 0)
+
     async def test_memory_stays_bounded(self) -> None:
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addCleanup(redis.aclose)
