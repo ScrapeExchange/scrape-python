@@ -540,7 +540,13 @@ stated; package `channel_server`, binary `channel-server`.
 > reads and Admin always run; soft caps = hard / 2 only drive merges.
 > `Request::kind()` is an exhaustive match. `Store::delta_bytes` is
 > kept per partition (O(partitions)), as admission reads it per
-> command.
+> command. 16: `ScanView` holds base, frozen and live `Arc`s per
+> partition; `Owner::dispatch` → `Reply::{Now, Scan(ScanJob)}`, scans
+> run on `spawn_blocking` and reply from there; REAPSOFT scans in the
+> background and applies on the owner; at most 4 scans run at once
+> (more → `-BUSY too many scans in progress`), since a held view makes
+> commits clone the partitions they touch; ITERSTATE without FIELDS
+> returns every present field; a 0 page size is an error.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
