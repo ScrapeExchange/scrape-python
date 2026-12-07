@@ -91,6 +91,48 @@ services:
         bind:
           create_host_path: false
 
+  # Disk-backed channel queue state (phase 2 of the channel queue
+  # design). Same image as backlog-server; the entrypoint selects the
+  # channel binary. Runs on one host only, with the same profile.
+  # Set CHANNEL_DATA_DIR_HOST in .env (default /mnt/backlog/channel);
+  # clients point CHANNEL_SERVER_DSN at redis://127.0.0.1:6391/0 and set
+  # CHANNEL_QUEUE_BACKEND=server. RESP listens on 6391 and /metrics on
+  # 9397, loopback only: like backlog-server this uses host networking,
+  # so no port mapping is needed and no password is required. Widen the
+  # listen addresses only together with CHANNEL_SERVER_PASSWORD.
+  channel-server:
+    image: ghcr.io/scrapeexchange/backlog-server:latest
+    build: ./backlog-server
+    profiles: ["backlog"]
+    container_name: channel-server
+    env_file: .env
+    entrypoint: ["channel-server"]
+    command:
+      - serve
+      - --data-dir
+      - /data
+      - --listen
+      - 127.0.0.1:6391
+      - --metrics-listen
+      - 127.0.0.1:9397
+      - --tiers
+      - ${CHANNEL_TIERS:-5}
+    user: "1002:1002"
+    network_mode: host
+    restart: unless-stopped
+    # Shutdown waits for a running partition merge and a checkpoint.
+    stop_grace_period: 15m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - type: bind
+        source: ${CHANNEL_DATA_DIR_HOST:-/mnt/backlog/channel}
+        target: /data
+        bind:
+          create_host_path: false
+
 # Uncomment the redis section to run a Redis server on your host
 #  redis:
 #    container_name: "redis"

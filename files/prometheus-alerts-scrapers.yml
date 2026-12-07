@@ -598,3 +598,54 @@ groups:
             `youtube:video:upcoming:count`, and the
             `video_upcoming_released_total` results `error` and
             `unknown`.
+
+  # The channel state server (phase 2) and the Dragonfly it replaces.
+  # The Dragonfly alert stays until the cleanup task (migration step 7)
+  # has removed the i: data; 80 GiB is the point where the remaining
+  # memory must come down or the host is re-sized.
+  - name: channel_server
+    interval: 30s
+    rules:
+
+      - alert: ChannelServerDragonflyMemoryHigh
+        expr: dragonfly_used_memory_bytes > 80 * 1024 * 1024 * 1024
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dragonfly still holds the channel state above 80 GiB"
+          description: >-
+            The channel queue state has not been cleaned out of
+            Dragonfly (migration step 7). Above 80 GiB there is no room
+            left for the video store's peak, so finish the cleanup or
+            re-size the host. Run tools/yt_channel_state_cleanup.py
+            after the 14-day rollback window.
+
+      - alert: ChannelServerDiskFreeLow
+        expr: channel_fs_free_bytes < 20 * 1024 * 1024 * 1024
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "channel-server free space below the reserve"
+          description: >-
+            Free space on the channel data filesystem is under 20 GiB.
+            Below its reserve the server refuses merges and snapshots,
+            so the delta and WAL fill until it refuses new work. Check
+            the snapshot/backup retention and the partition merge
+            metrics (channel_merge_skipped_total, reason="reserve").
+
+      - alert: ChannelServerBusyReplies
+        expr: increase(channel_busy_replies_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "channel-server is refusing work (back-pressure)"
+          description: >-
+            Commands were refused with -BUSY in the last 10 minutes:
+            the delta or WAL is at its cap and merges cannot keep up,
+            or disk free is below the reserve. Producers back off on
+            their own, but a sustained rate means channels are stuck.
+            Check channel_delta_bytes/channel_wal_bytes against their
+            caps, channel_fs_free_bytes, and channel_merge_failures_total.
