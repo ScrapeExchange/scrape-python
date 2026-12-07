@@ -1,7 +1,8 @@
 # Efficient and resumable channel queue imports
 
 Date: 2026-12-06
-Status: proposed; owner decisions recorded 2026-12-07
+Status: proposed; owner decisions recorded 2026-12-07; revised after
+Hermes design review round 1 (2026-12-07)
 
 ## Purpose
 
@@ -41,6 +42,15 @@ knowledge from incomplete state.
   being named `RedisExchangeChannelsSet`. It is not exact membership.
 - `main_async` creates one Redis connection. Batching, rather than a
   large concurrent task population, fits this existing configuration.
+- `main_async` calls each handler as `(ns, queue)`, so `cmd_add` always
+  receives `identity=None` and every handle goes to
+  `enqueue_unresolved`. The `identity.lookup_id_for_handle` branch is
+  dead code: `ChannelIdentityStore` has no such method. This design
+  does not wire an identity store into the CLI.
+- `redis_from_url` retries BUSY/LOADING for up to
+  `REDIS_SLOWDOWN_MAX_WAIT_SECONDS` (default 600 s), retries connection
+  setup, and leaves `socket_timeout=None`. One awaited call can block
+  for minutes without a caller-side bound.
 
 ## Goals and invariants
 
@@ -80,7 +90,9 @@ active worker has popped a channel from its scheduled set.
 - `rss:youtube:creators`;
 - `rss:youtube:suppressed`;
 - `rss:youtube:tiers`;
-- `youtube:channel_country`.
+- `youtube:channel_country`;
+- `youtube:channel_no_country` (negative country cache, hash);
+- `youtube:channels_with_category_counts` (a set: use `SISMEMBER`).
 
 Presence counts even when the stored value is empty. A channel can be
 RSS-known without ever having had a channel scrape; this policy
@@ -91,6 +103,13 @@ These are retained, queryable inventories, not a complete history of
 every observation. Reverse-only identity remnants, local files on
 other hosts, and deleted historical records are outside this policy.
 Do not silently expand the policy when another inventory is added.
+
+Neither scope checks `youtube:channel:queue:unresolved` or `h:` handle
+metadata. An ID imported here can therefore also be pending resolution
+under a handle. That converges without a duplicate schedule, because
+`promote_to_scheduled` uses `ZADD NX` on the `i:` member and does not
+overwrite existing metadata. The `queue` scope is exact for `i:`
+records, not for every alias of a channel.
 
 The exchange Bloom filter must not decide whether a channel is skipped:
 false positives would permanently discard genuinely new work. It also
@@ -126,9 +145,23 @@ cannot promise seek-based resume. Reject `--checkpoint`/`--resume` for
 stdin and compressed files in this version. A named input must be an
 immutable, seekable regular file containing UTF-8 text.
 
-New settings and option validation use a typed pydantic-settings model.
-Keep the existing argparse subcommand dispatch; adapt the new options
-into that model rather than migrating unrelated commands.
+Validate a `--file` input before reading any record. `fstat` the opened
+descriptor and require `S_ISREG`. Detect compression from the leading
+magic bytes, not the extension: gzip `1f 8b`, bzip2 `BZh`, xz
+`fd 37 7a 58 5a 00`, zstd `28 b5 2f fd`. Reject a compressed file with
+a message naming the format. Option and input-validation errors exit
+with status 2, matching the existing CLI's usage errors.
+
+`--known-scope inventories` requires `--ids-only`. Handle and JSON
+handle entries stay on the existing unresolved path, which cannot meet
+the inventory guarantee because the CLI resolves no handles.
+
+AGENTS.md asks for pydantic-settings for command-line arguments. The
+existing CLI parses every subcommand with argparse, and migrating it is
+out of scope. Argparse stays only for subcommand dispatch and raw
+option capture. All new options are parsed, defaulted and validated by
+a typed pydantic-settings model, which also reads the new environment
+variables. No new validation logic lives in argparse.
 
 Suggested defaults and enforced bounds:
 
@@ -165,11 +198,10 @@ mode. Do not retain a whole-file deduplication set. Deduplicate inside
 each batch only; backend admission handles duplicates across batches.
 
 The first implementation optimizes ID-only input. Handle-only and mixed
-JSON entries remain streamed through their existing resolution path,
-with atomic insert-only admission once their target member is known.
-An unresolved handle cannot satisfy the broader ID-inventory guarantee;
-reject such entries with `--known-scope inventories` unless it resolves
-to an ID. Do not make YouTube requests to resolve them during import.
+JSON entries remain streamed through their existing path. In this CLI
+that path always enqueues handles as unresolved (see Current behavior);
+it is not changed here. Do not make YouTube requests to resolve handles
+during import.
 
 ## Backend interface and atomic admission
 
@@ -177,19 +209,38 @@ Add a queue-owned `enqueue_new_many` interface taking validated IDs,
 source, priority and known scope. Return one bounded result per input
 ID, including the existing state when available for reporting.
 
-Implement it as a nontransactional Redis pipeline of registered Lua
-scripts, one short admission script per ID. This avoids a long-running
-Lua loop over thousands of IDs while replacing sequential client round
-trips with bounded pipeline exchanges. Use EVALSHA with ordinary NOSCRIPT
-recovery; never downgrade to a non-atomic Python check-and-write path.
+Each batch runs in two pipelined stages.
 
-Each script checks the applicable exact inventories and queue keys,
-then writes the initial scheduled metadata and scheduled member only
-when none exists. The check and admission execute without interleaving
-another Redis command. Validate key types before mutation. Redis script
-isolation is not rollback: a runtime error after writes may leave a
-partial effect. Inspect every pipeline reply and treat any error as
-unresolved work; never advance the checkpoint on it.
+1. **Inventory precheck** (`inventories` scope only). One pipeline of
+   `HEXISTS`/`SISMEMBER` calls per ID against the seven inventory keys.
+   IDs found are reported as `known_inventory` and leave the batch.
+   This precheck is not atomic with admission. A channel that an RSS
+   or metadata path records between the precheck and admission may be
+   admitted. That is acceptable: the queue checks below stay atomic, so
+   it cannot cause a duplicate schedule. Precheck replies that are
+   errors or have the wrong type fail the batch; they never count as
+   absence.
+2. **Atomic admission.** A nontransactional pipeline with one short
+   admission script per remaining ID. This avoids a long-running Lua
+   loop over thousands of IDs and replaces sequential round trips with
+   bounded pipeline exchanges. Never fall back to a non-atomic Python
+   check-and-write path.
+
+Register the admission script once with `redis.register_script` and
+call it with `client=pipe`, as `recount_listing` already does.
+`Pipeline.load_scripts` then sends `SCRIPT LOAD` before executing the
+pipeline. Do not queue raw `EVALSHA`: neither redis-py nor
+`BusyRetryPipeline` recovers a `NOSCRIPT` reply in the middle of a
+pipeline.
+
+Each script checks only the queue keys: the meta hash, every scheduled
+tier, every terminal-state hash and the tier map. It runs all `TYPE`
+checks before its first write. Then, if no record exists, it writes the
+scheduled member (`ZADD NX`) followed by the initial metadata, the same
+order `_ENQUEUE_NEW_LUA` uses. Check and admission run without another
+Redis command interleaving. Redis script isolation is not rollback, so
+inspect every pipeline reply. Treat any error as unresolved work and
+never advance the checkpoint on it.
 
 Use the existing initial state and scheduling rules: a genuinely new
 channel enters tier zero, due now, or score zero with `--priority`.
@@ -201,13 +252,17 @@ Prepare deterministic script arguments once per batch. Make required
 keys explicit, and document that this backend targets the current
 single Redis/Dragonfly database, not Redis Cluster cross-slot scripts.
 
-Replay must also handle a partially initialized record: any durable
-admission path must write queue membership before metadata can become
-a reason to skip permanently. Preflight all key types and use a tested,
-idempotent recovery path for an import-created partial admission. Do
-not auto-repair unrelated pre-existing orphan records. If recovery
-cannot distinguish the two, fail with a diagnostic and leave the batch
-uncheckpointed for explicit reconciliation.
+A partial admission is a scheduled member without metadata. It can
+only happen if the metadata write fails after the `ZADD`, for example
+on OOM, because all type checks run first. That state is benign and
+needs no import-specific recovery. When a worker pops the member,
+`_scrape_one_queued` reads the metadata as empty, and
+`get_scrape_progress` initializes the progress fields with `HSETNX`
+before scraping. On replay the admission script finds the member in its
+tier and reports it as `orphan`, not `new`; it does not rewrite it.
+Writing metadata first would be worse: metadata without membership is
+skipped as known and never scheduled. Do not auto-repair pre-existing
+orphan records.
 
 After admissions, call the existing batched `recount_listing` for all
 candidate members, including IDs reported known on replay. Recounting
@@ -237,10 +292,14 @@ environment dump. Checkpoints are local operator artifacts, not files
 to commit. Create them with owner-only permissions.
 
 Stat the opened file and require an unchanged identity on resume and
-before checkpoint updates. Sample digests help catch accidental file
-replacement; they are not a full-file integrity proof. The immutability
-requirement is explicit. Do not claim to detect arbitrary in-place
-changes that also preserve all recorded metadata and samples.
+before checkpoint updates. On resume, recompute and compare the sample
+digests before seeking. Require the stored offset to be 0 or to
+directly follow a `\n` byte in the file; otherwise reject the
+checkpoint as corrupt instead of parsing from the middle of a line.
+Sample digests help catch accidental file replacement; they are not a
+full-file integrity proof. The immutability requirement is explicit.
+Do not claim to detect arbitrary in-place changes that also preserve
+all recorded metadata and samples.
 
 Hold an exclusive lock on a stable sidecar lock file for the checkpoint
 throughout the run. Do not lock the checkpoint inode that is replaced
@@ -276,11 +335,23 @@ backups and persistence remain the queue backend's responsibility.
 
 ## Failure handling and operator output
 
-Retry only connection failures, timeouts and explicitly transient
-backend loading/busy errors. Use bounded backoff with jitter around
-1, 2 and 4 seconds. Do not retry invalid settings, authentication,
-permissions, wrong key types or malformed script replies as outages.
-On exhaustion, stop with the last acknowledged checkpoint untouched.
+Each retry class has one owner:
+
+- **BUSY/LOADING** (a Dragonfly reload): the shared client's
+  `BusyRetryPipeline`, unchanged. Replaying a pipeline is safe because
+  admission and recount are idempotent.
+- **Operation timeout**: the importer. It wraps each stage's pipeline
+  `execute()` in `asyncio.wait_for` with the configured backend
+  operation timeout. That bounds the shared client's internal waits
+  without changing `socket_timeout` for other callers. A timed-out
+  stage has an unknown outcome and is replayed.
+- **Connection errors and operation timeouts**: the importer retries
+  the whole stage up to the attempt limit, with jittered backoff of
+  about 1, 2 and 4 seconds.
+
+Do not retry invalid settings, authentication, permissions, wrong key
+types or malformed script replies as outages. On exhaustion, stop with
+the last acknowledged checkpoint untouched.
 
 On the first interrupt stop reading and attempt to finish and save
 the current bounded batch. If that cannot finish within the operation
@@ -290,9 +361,13 @@ replay is safe. Report an interrupted exit status.
 Print periodic progress to stderr: physical lines, acknowledged
 records, added, skipped by reason, invalid, retries, records/second,
 and the last committed line/byte position. Do not log each known ID.
-Preserve the existing stdout summary headings for existing callers;
-add fields rather than replacing their meaning. Unknown replay counts
-must be described honestly, not presented as exact insertion totals.
+Keep the existing stdout summary headings and define them as per-run
+counts. `added` means admissions acknowledged by a reply in this run.
+`skipped ... already known` includes IDs this run found existing,
+including ones a lost reply had already admitted on an earlier attempt
+or run. For `--checkpoint` runs, the summary also prints the
+cumulative counters from the checkpoint and states that `added` is a
+lower bound on insertions made by this import.
 
 Do not create a new metrics HTTP server for a short-lived CLI. Progress
 and the existing queue metrics provide visibility in this scope.
@@ -359,10 +434,24 @@ under `tests/integration`; exercise real Lua, not only mocked calls.
 - Listing counters agree with state after retry/concurrent worker work.
 - Redis key-type errors do not silently produce stranded work.
 - Import progress stays bounded even with millions of invalid lines.
+- Admission interleaved with `update_tier`, `mark` and
+  `promote_to_scheduled` on the same channel (integration, real Lua).
+- The admission script is loaded through the pipeline after
+  `SCRIPT FLUSH` (no `NOSCRIPT` failure).
+- A member without metadata reports `orphan` on replay and is
+  initialized and scraped by a worker pop.
+- A checkpoint offset that is not on a line boundary is rejected.
+- `channel_no_country` and `channels_with_category_counts` presence
+  skip under `inventories`; a wrong-type inventory key fails the batch.
+- `--known-scope inventories` without `--ids-only` exits 2; handle
+  input without it is still enqueued as unresolved.
+- Compressed (by magic bytes) and non-regular inputs are rejected.
+- An operation timeout bounds a stalled backend and the stage replays.
 
 Run a local benchmark against the old sequential path with all-known,
 all-new and mixed inputs. Compare records/second, backend request count,
-server command latency and incremental importer RSS. Use an isolated
+Redis commands per ID (precheck and script), server command latency and
+incremental importer RSS. Use an isolated
 backend; no production write/load test without owner approval. Target
 at least a fivefold throughput improvement for all-known input, and
 less than 5 MiB RSS growth when increasing input from one million to
