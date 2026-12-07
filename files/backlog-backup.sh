@@ -144,7 +144,8 @@ if [[ -n "${CHANNEL_BACKUP_TARGET:-}" ]]; then
                 exit 1
                 ;;
         esac
-        channel_local="$CHANNEL_DATA_DIR_HOST/${channel_snapshot#"$channel_server_dir"/}"
+        channel_relative="${channel_snapshot#"$channel_server_dir"/}"
+        channel_local="$CHANNEL_DATA_DIR_HOST/$channel_relative"
         trap '"${channel_remove[@]}" "$channel_snapshot" \
             || log "could not remove $channel_snapshot"' EXIT
         log "channel snapshot $channel_local"
