@@ -69,6 +69,27 @@ impl Default for ScheduleConfig {
 /// One entry as stored on disk: `(due, id, seq)`.
 type Entry3 = (u32, u128, u32);
 
+/// One schedule file captured by [`Schedule::stats_view`], with the
+/// byte length it had when the owner built the view. A scan reads at
+/// most that many bytes, so entries appended afterwards are ignored
+/// and the count is a point-in-time estimate.
+#[derive(Debug, Clone)]
+pub struct StatsFile {
+    /// The file's path.
+    pub path: PathBuf,
+    /// Whether it is a near segment or an hour file.
+    pub kind: FileKind,
+    /// Its length in bytes at capture time; 0 when it did not exist.
+    pub len: u64,
+}
+
+/// One tier's schedule files at one point in time.
+#[derive(Debug, Clone, Default)]
+pub struct TierStats {
+    /// The near segment followed by the hour files ahead of the cursor.
+    pub files: Vec<StatsFile>,
+}
+
 /// One tier's cursor, heap and open files.
 struct TierState {
     cursor: TierCursor,
@@ -374,6 +395,34 @@ impl Schedule {
         counts
     }
 
+    /// Capture, per tier, the near segment's path and current length
+    /// and those of every hour file ahead of the cursor. The owner
+    /// builds this without touching the files; [`read_stats_entries`]
+    /// reads each one up to the captured length on a blocking thread.
+    pub fn stats_view(&self) -> Vec<TierStats> {
+        let mut out: Vec<TierStats> = Vec::with_capacity(self.tiers.len());
+        for state in &self.tiers {
+            let mut files: Vec<StatsFile> =
+                vec![stats_file(&state.near_path, FileKind::SchedNear)];
+            if let Some(parent) = state.near_path.parent()
+                && let Ok(dir) = fs::read_dir(parent)
+            {
+                for entry in dir.flatten() {
+                    let path: PathBuf = entry.path();
+                    let Some(hour) = hour_file_hour(&path) else {
+                        continue;
+                    };
+                    if hour <= state.cursor.hour {
+                        continue;
+                    }
+                    files.push(stats_file(&path, FileKind::SchedHour));
+                }
+            }
+            out.push(TierStats { files });
+        }
+        out
+    }
+
     /// Rewrite each near segment with its live, still-wanted entries,
     /// fsync the hour files written since the last checkpoint, delete
     /// hour files behind the cursor and return the new cursors.
@@ -489,6 +538,31 @@ fn encode_file(kind: FileKind, entries: &[Entry3]) -> Vec<u8> {
     out
 }
 
+/// The path and current length of one schedule file, for
+/// [`Schedule::stats_view`]. A missing file captures length 0.
+fn stats_file(path: &Path, kind: FileKind) -> StatsFile {
+    let len: u64 = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    StatsFile {
+        path: path.to_path_buf(),
+        kind,
+        len,
+    }
+}
+
+/// Read a captured schedule file, at most the length it had when the
+/// view was built. A missing or unreadable file holds no entries; a
+/// torn trailing entry is ignored. A bad header yields no entries:
+/// `SCHEDSTATS` is an estimate and must not fail on a file that is
+/// being rewritten.
+pub fn read_stats_entries(file: &StatsFile) -> Vec<Entry3> {
+    let Ok(bytes) = fs::read(&file.path) else {
+        return Vec::new();
+    };
+    let limit: usize = usize::try_from(file.len).unwrap_or(usize::MAX);
+    let bytes: &[u8] = &bytes[..bytes.len().min(limit)];
+    decode_entries(bytes, file.kind).unwrap_or_default()
+}
+
 /// Read a schedule file. A missing file is empty; a bad header is an
 /// error; a torn final entry is ignored.
 fn read_entries(path: &Path, kind: FileKind) -> io::Result<Vec<Entry3>> {
@@ -499,6 +573,15 @@ fn read_entries(path: &Path, kind: FileKind) -> io::Result<Vec<Entry3>> {
         }
         Err(err) => return Err(err),
     };
+    decode_entries(&bytes, kind).map_err(|err| {
+        io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+    })
+}
+
+/// Decode a whole schedule file body. A short prefix that is zeros or
+/// the start of a header is an empty file; a torn final entry is
+/// ignored.
+fn decode_entries(bytes: &[u8], kind: FileKind) -> io::Result<Vec<Entry3>> {
     // Shorter than a header and either zeros or the start of a header:
     // a crash while the file was being created (the header is not
     // fsynced on creation); it holds no entries yet. Other short
@@ -509,18 +592,17 @@ fn read_entries(path: &Path, kind: FileKind) -> io::Result<Vec<Entry3>> {
             return Ok(Vec::new());
         }
     }
-    let header: Header = Header::decode(&bytes).map_err(|err| {
+    let header: Header = Header::decode(bytes).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{}: {err}", path.display()),
+            format!("schedule file: {err}"),
         )
     })?;
     if header.kind != kind {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "{}: header names {:?}, expected {kind:?}",
-                path.display(),
+                "schedule file header names {:?}, expected {kind:?}",
                 header.kind
             ),
         ));

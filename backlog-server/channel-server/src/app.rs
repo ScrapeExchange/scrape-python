@@ -15,14 +15,23 @@ use backlog_core::conn::{AppHandler, BoxFuture, ConnState};
 use backlog_core::resp::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::commands::{Request, error_reply};
+use crate::commands::{Reply, Request, error_reply};
+use crate::id::ChannelId;
 use crate::owner::Owner;
+use crate::scan::ScanOutcome;
 
 /// Queue depth for commands waiting on the owner task.
 const QUEUE_DEPTH: usize = 1_024;
 
 /// One command's argument vector and the channel its reply goes to.
 type Command = (Vec<Vec<u8>>, oneshot::Sender<Value>);
+
+/// A finished `REAPSOFT` scan waiting for the owner's commit phase.
+struct ReapDone {
+    due: Vec<ChannelId>,
+    now: u32,
+    reply: oneshot::Sender<Value>,
+}
 
 /// The shared handle the connection layer calls.
 pub struct ChannelApp {
@@ -36,6 +45,7 @@ pub fn spawn_owner(
     owner: Owner,
 ) -> (Arc<ChannelApp>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Command>(QUEUE_DEPTH);
+    let (scan_tx, mut scan_rx) = mpsc::channel::<ReapDone>(QUEUE_DEPTH);
     let info: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let cached: Arc<Mutex<String>> = Arc::clone(&info);
     let handle: tokio::task::JoinHandle<()> = tokio::spawn(async move {
@@ -44,17 +54,60 @@ pub fn spawn_owner(
         // The INFO section is rebuilt at most once per clock second:
         // building it walks the lease table.
         let mut snapshot_at: u32 = now_seconds();
-        while let Some((args, reply)) = rx.recv().await {
-            let now: u32 = now_seconds();
-            let value: Value = match Request::parse(&args) {
-                Ok(request) => owner.handle(request, now),
-                Err(text) => error_reply(text),
-            };
-            if now != snapshot_at {
-                set_snapshot(&cached, &owner);
-                snapshot_at = now;
+        loop {
+            tokio::select! {
+                incoming = rx.recv() => {
+                    let Some((args, reply)) = incoming else {
+                        break;
+                    };
+                    let now: u32 = now_seconds();
+                    match Request::parse(&args) {
+                        Ok(request) => match owner.dispatch(request, now) {
+                            Reply::Now(value) => {
+                                if now != snapshot_at {
+                                    set_snapshot(&cached, &owner);
+                                    snapshot_at = now;
+                                }
+                                let _ = reply.send(value);
+                            }
+                            Reply::Scan(job) => {
+                                let scan_tx = scan_tx.clone();
+                                // The owner loop moves straight on:
+                                // the scan runs on the blocking pool
+                                // and replies itself, or hands
+                                // REAPSOFT's due list back here.
+                                tokio::spawn(async move {
+                                    let outcome = tokio::task::spawn_blocking(
+                                        move || job.run_outcome(),
+                                    )
+                                    .await;
+                                    match outcome {
+                                        Ok(ScanOutcome::Reply(value)) => {
+                                            let _ = reply.send(value);
+                                        }
+                                        Ok(ScanOutcome::ReapDue { due, now }) => {
+                                            let done = ReapDone { due, now, reply };
+                                            let _ = scan_tx.send(done).await;
+                                        }
+                                        Err(err) => {
+                                            let _ = reply.send(error_reply(
+                                                format!("scan failed: {err}"),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                        },
+                        Err(text) => {
+                            let _ = reply.send(error_reply(text));
+                        }
+                    }
+                }
+                Some(done) = scan_rx.recv() => {
+                    let value: Value = owner.apply_reap(done.due, done.now);
+                    let _ = done.reply.send(value);
+                }
             }
-            let _ = reply.send(value);
         }
     });
     (Arc::new(ChannelApp { tx, info }), handle)

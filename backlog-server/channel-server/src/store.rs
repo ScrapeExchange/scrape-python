@@ -61,7 +61,7 @@ use crate::counts::Counts;
 use crate::id::{ChannelId, PARTITIONS};
 use crate::leases::Leases;
 use crate::manifest::{self, Manifest, PartitionRef, TierCursor};
-use crate::record::{Flags, RECORD_LEN, Record};
+use crate::record::{Flags, RECORD_LEN, Record, State};
 use crate::wal::{self, Entry, Wal, WalError};
 
 /// Bytes of a channel ID key in a delta map.
@@ -147,12 +147,150 @@ struct FrozenDelta {
     delta: Arc<BTreeMap<ChannelId, Channel>>,
 }
 
+/// A point-in-time, read-only view of the store for a background scan.
+///
+/// Every partition is captured as `Arc` clones of its base generation,
+/// its frozen delta (a merge in flight) and its live delta. The owner
+/// keeps writing through [`Arc::make_mut`], which copies only a
+/// partition a scan still holds, so a commit is never blocked by a
+/// scan; the scan keeps reading the generation it captured.
+pub struct ScanView {
+    bases: Vec<Arc<PartitionBase>>,
+    frozen: Vec<Option<Arc<BTreeMap<ChannelId, Channel>>>>,
+    live: Vec<Arc<BTreeMap<ChannelId, Channel>>>,
+}
+
+impl ScanView {
+    /// One channel with live > frozen > base precedence.
+    pub fn get(&self, id: ChannelId) -> Option<Channel> {
+        let p: usize = usize::from(id.partition());
+        if let Some(channel) = self.live[p].get(&id) {
+            return Some(channel.clone());
+        }
+        if let Some(frozen) = &self.frozen[p]
+            && let Some(channel) = frozen.get(&id)
+        {
+            return Some(channel.clone());
+        }
+        let (rec, blobs) = self.bases[p].get(id)?;
+        Some(Channel {
+            rec,
+            blobs: blobs.unwrap_or_default(),
+        })
+    }
+
+    /// Whether *id*'s record still warrants an entry `(due, seq)`.
+    pub fn is_live(&self, id: ChannelId, due: u32, seq: u32) -> bool {
+        match self.get(id) {
+            Some(channel) => {
+                channel.rec.state == State::Scheduled
+                    && channel.rec.flags.contains(Flags::HAS_NEXT_DUE)
+                    && channel.rec.next_due == due
+                    && channel.rec.sched_seq == seq
+            }
+            None => false,
+        }
+    }
+
+    /// The number of partitions in the view.
+    pub fn partitions(&self) -> usize {
+        self.bases.len()
+    }
+
+    /// Visit one partition's channels in ascending ID order, live over
+    /// frozen over base, each exactly once. With `after` set, only IDs
+    /// greater than it are visited. The visitor returns `false` to stop
+    /// the walk.
+    pub fn for_each_in_partition(
+        &self,
+        partition: usize,
+        after: Option<ChannelId>,
+        mut visit: impl FnMut(ChannelId, &Record, Option<&Blobs>) -> bool,
+    ) {
+        let Some(base) = self.bases.get(partition) else {
+            return;
+        };
+        let live: &Arc<BTreeMap<ChannelId, Channel>> = &self.live[partition];
+        let frozen: Option<&BTreeMap<ChannelId, Channel>> =
+            self.frozen[partition].as_deref();
+        let mut base_iter = base.iter().peekable();
+        let mut live_iter = live.iter().peekable();
+        let mut frozen_iter = frozen.map(|delta| delta.iter().peekable());
+        loop {
+            let base_next: Option<ChannelId> =
+                base_iter.peek().map(|(id, _)| *id);
+            let live_next: Option<ChannelId> =
+                live_iter.peek().map(|(id, _)| **id);
+            let frozen_next: Option<ChannelId> = frozen_iter
+                .as_mut()
+                .and_then(|iter| iter.peek().map(|(id, _)| **id));
+            let mut next: Option<ChannelId> = None;
+            for candidate in
+                [base_next, live_next, frozen_next].into_iter().flatten()
+            {
+                next = Some(match next {
+                    Some(current) => current.min(candidate),
+                    None => candidate,
+                });
+            }
+            let Some(id) = next else {
+                return;
+            };
+            let base_record: Option<Record> = if base_next == Some(id) {
+                base_iter.next().map(|(_, rec)| rec)
+            } else {
+                None
+            };
+            let live_channel: Option<&Channel> = if live_next == Some(id) {
+                live_iter.next().map(|(_, channel)| channel)
+            } else {
+                None
+            };
+            let frozen_channel: Option<&Channel> = if frozen_next == Some(id) {
+                frozen_iter
+                    .as_mut()
+                    .and_then(|iter| iter.next())
+                    .map(|(_, channel)| channel)
+            } else {
+                None
+            };
+            if after.is_some_and(|after| id <= after) {
+                continue;
+            }
+            let keep_going: bool = if let Some(channel) = live_channel {
+                visit(id, &channel.rec, channel_blobs(channel))
+            } else if let Some(channel) = frozen_channel {
+                visit(id, &channel.rec, channel_blobs(channel))
+            } else {
+                let rec: Record =
+                    base_record.expect("the base iterator yields readable IDs");
+                if rec.flags.contains(Flags::HAS_BLOBS) {
+                    let (_, blobs) = base
+                        .get(id)
+                        .expect("the base iterator yields readable IDs");
+                    visit(id, &rec, blobs.as_ref())
+                } else {
+                    visit(id, &rec, None)
+                }
+            };
+            if !keep_going {
+                return;
+            }
+        }
+    }
+}
+
+/// The blob entry to expose for a delta channel, or `None` when empty.
+fn channel_blobs(channel: &Channel) -> Option<&Blobs> {
+    (!channel.blobs.is_empty()).then_some(&channel.blobs)
+}
+
 /// The channel store. One owner task owns it; nothing else writes.
 pub struct Store {
     dir: PathBuf,
     wal: Wal,
     manifest: Manifest,
-    bases: Vec<PartitionBase>,
+    bases: Vec<Arc<PartitionBase>>,
     live: Vec<Arc<BTreeMap<ChannelId, Channel>>>,
     frozen: Vec<Option<FrozenDelta>>,
     /// Estimated bytes of each partition's live delta, kept up to date
@@ -183,12 +321,14 @@ impl Store {
         };
         remove_unpublished(dir, &manifest)?;
 
-        let mut bases: Vec<PartitionBase> = Vec::with_capacity(PARTITIONS);
+        let mut bases: Vec<Arc<PartitionBase>> = Vec::with_capacity(PARTITIONS);
         for p in 0..PARTITIONS {
             let partition: u8 =
                 u8::try_from(p).expect("a partition number fits in u8");
             let generation: u64 = manifest.partitions[p].generation;
-            bases.push(PartitionBase::open(dir, partition, generation)?);
+            bases.push(Arc::new(PartitionBase::open(
+                dir, partition, generation,
+            )?));
         }
         let mut counts: Counts = Counts::default();
         for base in &bases {
@@ -386,45 +526,23 @@ impl Store {
         self.live_bytes[p] = self.live_bytes[p] + added - removed;
     }
 
-    /// Visit every channel as the reader sees it: base generation
-    /// entries with the frozen and live deltas applied on top, in
-    /// partition/ID order. Each channel is visited exactly once.
+    /// A point-in-time view for a background scan: `Arc` clones only,
+    /// so it is cheap and the owner keeps accepting commits while the
+    /// scan runs.
     ///
-    /// This walks the owner task inline. Task 16 moves the scans onto
-    /// a `ScanView` clone of the per-partition `Arc`s and a blocking
-    /// thread; until then only the `REAPSOFT` scan uses it.
-    pub(crate) fn for_each_record(
-        &self,
-        mut visit: impl FnMut(ChannelId, Record),
-    ) {
-        for p in 0..PARTITIONS {
-            let base: &PartitionBase = &self.bases[p];
-            let live: &Arc<BTreeMap<ChannelId, Channel>> = &self.live[p];
-            let frozen: Option<&Arc<BTreeMap<ChannelId, Channel>>> =
-                self.frozen[p].as_ref().map(|delta| &delta.delta);
-            for (id, rec) in base.iter() {
-                if let Some(channel) = live.get(&id) {
-                    visit(id, channel.rec);
-                } else if let Some(delta) = frozen
-                    && let Some(channel) = delta.get(&id)
-                {
-                    visit(id, channel.rec);
-                } else {
-                    visit(id, rec);
-                }
-            }
-            for (&id, channel) in live.iter() {
-                if base.get(id).is_none() {
-                    visit(id, channel.rec);
-                }
-            }
-            if let Some(delta) = frozen {
-                for (&id, channel) in delta.iter() {
-                    if base.get(id).is_none() && !live.contains_key(&id) {
-                        visit(id, channel.rec);
-                    }
-                }
-            }
+    /// A partition being merged is read as base plus frozen delta plus
+    /// live delta; a later [`Store::publish`] swaps the store's base
+    /// but leaves this view on the generation it captured (the old mmap
+    /// stays readable after the files are unlinked).
+    pub fn scan_view(&self) -> ScanView {
+        ScanView {
+            bases: self.bases.clone(),
+            frozen: self
+                .frozen
+                .iter()
+                .map(|delta| delta.as_ref().map(|frozen| frozen.delta.clone()))
+                .collect(),
+            live: self.live.clone(),
         }
     }
 
@@ -494,7 +612,7 @@ impl Store {
             wal_cut: done.wal_cut,
         };
         manifest::write(&self.dir, &self.manifest)?;
-        self.bases[slot] = done.base;
+        self.bases[slot] = Arc::new(done.base);
         self.frozen[slot] = None;
         self.frozen_bytes[slot] = 0;
         if old != 0 && !self.pinned_generations.contains(&(done.partition, old))
@@ -1258,5 +1376,104 @@ mod tests {
         let store: Store = Store::open(d.path(), &cfg()).unwrap();
         assert!(store.delta_bytes() > 0);
         assert_eq!(store.delta_bytes(), store.delta_bytes_recount());
+    }
+
+    #[test]
+    fn scan_view_sees_frozen_delta() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let (frozen_id, other_id, p) = same_partition_pair();
+        store.commit(vec![put(frozen_id, 1, 10)]).unwrap();
+        store.commit(vec![put(other_id, 2, 20)]).unwrap();
+
+        let job: MergeJob = store.freeze(p).unwrap();
+        let view: ScanView = store.scan_view();
+        assert_eq!(view.get(frozen_id).unwrap().rec.tier, 1);
+        assert_eq!(view.get(other_id).unwrap().rec.tier, 2);
+
+        // A commit after the view was taken updates the store but not
+        // this view, which still reads the frozen generation.
+        store.commit(vec![put(frozen_id, 7, 70)]).unwrap();
+        assert_eq!(view.get(frozen_id).unwrap().rec.tier, 1);
+        assert_eq!(store.get(frozen_id).unwrap().rec.tier, 7);
+
+        let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+        store.publish(done).unwrap();
+        assert_eq!(view.get(frozen_id).unwrap().rec.tier, 1);
+    }
+
+    #[test]
+    fn scan_view_iterates_in_id_order() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        // Three IDs in one partition, split across a frozen delta and
+        // a live delta after the freeze.
+        let p: u8 = ChannelId(10).partition();
+        let mut members: Vec<ChannelId> = (0u128..)
+            .map(ChannelId)
+            .filter(|id| id.partition() == p)
+            .take(3)
+            .collect();
+        members.sort();
+        let base_id: ChannelId = members[0];
+        let frozen_id: ChannelId = members[1];
+        let live_id: ChannelId = members[2];
+        store.commit(vec![put(base_id, 1, 10)]).unwrap();
+        store.commit(vec![put(frozen_id, 2, 20)]).unwrap();
+        let job: MergeJob = store.freeze(p).unwrap();
+        store.commit(vec![put(live_id, 3, 30)]).unwrap();
+        let view: ScanView = store.scan_view();
+
+        let mut ids: Vec<ChannelId> = Vec::new();
+        view.for_each_in_partition(usize::from(p), None, |id, _rec, _| {
+            ids.push(id);
+            true
+        });
+        let mut expected: Vec<ChannelId> = vec![base_id, frozen_id, live_id];
+        expected.sort();
+        assert_eq!(ids, expected);
+        // The frozen view still sees the pre-freeze record.
+        assert_eq!(view.get(frozen_id).unwrap().rec.tier, 2);
+        drop(job);
+    }
+
+    #[test]
+    fn scan_does_not_block_commit() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let first: ChannelId = ChannelId(1);
+        let second: ChannelId = (2u128..)
+            .map(ChannelId)
+            .find(|id| id.partition() != first.partition())
+            .unwrap();
+        store.commit(vec![put(first, 1, 10)]).unwrap();
+        store.commit(vec![put(second, 1, 10)]).unwrap();
+
+        let view: ScanView = store.scan_view();
+        let touched: usize = usize::from(first.partition());
+        let other: usize = usize::from(second.partition());
+        let other_before = Arc::as_ptr(&store.live[other]);
+        let touched_before = Arc::as_ptr(&store.live[touched]);
+        let view_before = Arc::as_ptr(&view.live[touched]);
+
+        store.commit(vec![put(first, 2, 20)]).unwrap();
+
+        assert_eq!(
+            Arc::as_ptr(&store.live[other]),
+            other_before,
+            "a commit copied an untouched partition"
+        );
+        assert_ne!(
+            Arc::as_ptr(&store.live[touched]),
+            touched_before,
+            "the scan's partition was not copied on write"
+        );
+        assert_eq!(
+            Arc::as_ptr(&view.live[touched]),
+            view_before,
+            "the view's captured map changed"
+        );
+        assert_eq!(view.get(first).unwrap().rec.tier, 1);
+        assert_eq!(store.get(first).unwrap().rec.tier, 2);
     }
 }

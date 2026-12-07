@@ -24,16 +24,20 @@ pub mod ops_terminal;
 pub mod ops_tier;
 pub mod owner;
 pub mod record;
+pub mod scan;
 pub mod schedule;
 pub mod store;
 pub mod wal;
 
 pub use app::{ChannelApp, spawn_owner};
 pub use backpressure::{Admission, Caps, CommandKind, admit, over_soft};
-pub use commands::{EnqueueMode, Request, SourceSpec};
+pub use commands::{EnqueueMode, Reply, Request, SourceSpec};
 pub use leases::{LeaseToken, Leases, requeue_expired};
 pub use ops_tier::UpdateTierArgs;
 pub use owner::{DEFAULT_LEASE_SECONDS, Owner, OwnerConfig};
+pub use scan::{Cursor, MetaField, ScanJob, ScanOutcome, glob_match};
 pub use schedule::{NEAR_HEAP_CAP, Schedule, ScheduleConfig};
 
-pub use store::{Channel, MergeDone, MergeJob, Store, StoreConfig, StoreError};
+pub use store::{
+    Channel, MergeDone, MergeJob, ScanView, Store, StoreConfig, StoreError,
+};

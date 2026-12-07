@@ -27,6 +27,7 @@ use crate::record::{
     self, DERIVED_FIELDS, FIELD_MAP, Flags, ForceMode, ForceSource,
     RESERVED_FIELDS, Record, Source, State,
 };
+use crate::scan::{Cursor, MetaField, ScanJob, ScanOutcome};
 use crate::store::{Channel, StoreError};
 use crate::wal::Entry;
 
@@ -168,6 +169,29 @@ pub enum Request {
         state: State,
         extras: Vec<(String, String)>,
     },
+    /// `CHANNEL.ITERSTATE <state> <cursor> <count> [TIER <n>]`
+    /// ` [CHECKED_BEFORE <ts>] [FIELDS f...]`
+    IterState {
+        state: State,
+        cursor: Cursor,
+        count: usize,
+        tier: Option<u8>,
+        checked_before: Option<u32>,
+        fields: Vec<String>,
+    },
+    /// `CHANNEL.TOPSTATE <state> <n> <checked_before>`
+    TopState {
+        state: State,
+        n: usize,
+        checked_before: u32,
+    },
+    /// `CHANNEL.SEARCHMETA <field> <glob> <cursor> <count>`
+    SearchMeta {
+        field: MetaField,
+        glob: String,
+        cursor: Cursor,
+        count: usize,
+    },
 }
 
 impl Request {
@@ -206,6 +230,9 @@ impl Request {
             "CHANNEL.REAPSOFT" => parse_no_args(rest, Request::ReapSoft),
             "CHANNEL.NOTFOUNDCONFIRMED" => parse_notfound(rest),
             "CHANNEL.UPDATEPARKED" => parse_updateparked(rest),
+            "CHANNEL.ITERSTATE" => parse_iterstate(rest),
+            "CHANNEL.TOPSTATE" => parse_topstate(rest),
+            "CHANNEL.SEARCHMETA" => parse_searchmeta(rest),
             _ => Err(format!("unknown command {name}")),
         }
     }
@@ -682,6 +709,88 @@ fn parse_updateparked(args: &[Vec<u8>]) -> Result<Request, String> {
     })
 }
 
+fn parse_iterstate(args: &[Vec<u8>]) -> Result<Request, String> {
+    if args.len() < 3 {
+        return Err("CHANNEL.ITERSTATE expects <state> <cursor> <count> ..."
+            .to_string());
+    }
+    let state: State = parse_state(&args[0], "state")?;
+    let cursor: Cursor = Cursor::parse(text(&args[1], "cursor")?)?;
+    let count: usize = parse_usize(&args[2], "count")?;
+    let mut tier: Option<u8> = None;
+    let mut checked_before: Option<u32> = None;
+    let mut fields: Vec<String> = Vec::new();
+    let mut index: usize = 3;
+    while index < args.len() {
+        let option: &str = text(&args[index], "option")?;
+        index += 1;
+        match option.to_ascii_uppercase().as_str() {
+            "TIER" => {
+                let value: &[u8] = args
+                    .get(index)
+                    .ok_or_else(|| "TIER needs a number".to_string())?;
+                tier = Some(parse_u8(value, "tier")?);
+                index += 1;
+            }
+            "CHECKED_BEFORE" => {
+                let value: &[u8] = args.get(index).ok_or_else(|| {
+                    "CHECKED_BEFORE needs a timestamp".to_string()
+                })?;
+                checked_before = Some(parse_u32(value, "checked_before")?);
+                index += 1;
+            }
+            "FIELDS" => {
+                if index >= args.len() {
+                    return Err(
+                        "FIELDS needs at least one field name".to_string()
+                    );
+                }
+                while index < args.len() {
+                    fields.push(text(&args[index], "field name")?.to_string());
+                    index += 1;
+                }
+            }
+            other => {
+                return Err(format!("unknown ITERSTATE option {other}"));
+            }
+        }
+    }
+    Ok(Request::IterState {
+        state,
+        cursor,
+        count,
+        tier,
+        checked_before,
+        fields,
+    })
+}
+
+fn parse_topstate(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 3, "CHANNEL.TOPSTATE")?;
+    Ok(Request::TopState {
+        state: parse_state(&args[0], "state")?,
+        n: parse_usize(&args[1], "n")?,
+        checked_before: parse_u32(&args[2], "checked_before")?,
+    })
+}
+
+fn parse_searchmeta(args: &[Vec<u8>]) -> Result<Request, String> {
+    arity(args, 4, "CHANNEL.SEARCHMETA")?;
+    let name: &str = text(&args[0], "field")?;
+    let field: MetaField = MetaField::from_name(name).ok_or_else(|| {
+        format!(
+            "bad search field {name:?}: expected handle, channel_id \
+             or name"
+        )
+    })?;
+    Ok(Request::SearchMeta {
+        field,
+        glob: text(&args[1], "glob")?.to_string(),
+        cursor: Cursor::parse(text(&args[2], "cursor")?)?,
+        count: parse_usize(&args[3], "count")?,
+    })
+}
+
 fn parse_u32(arg: &[u8], what: &str) -> Result<u32, String> {
     let value: &str = text(arg, what)?;
     value
@@ -701,7 +810,7 @@ pub(crate) fn commit_error(err: StoreError) -> Value {
     resp_error(err)
 }
 
-fn bulk(text: &str) -> Value {
+pub(crate) fn bulk(text: &str) -> Value {
     Value::Bulk(Some(text.as_bytes().to_vec()))
 }
 
@@ -770,9 +879,33 @@ fn record_has_field(rec: &Record, name: &str) -> bool {
     }
 }
 
+/// What [`Owner::dispatch`] hands back to the caller.
+pub enum Reply {
+    /// The reply is ready.
+    Now(Value),
+    /// Run this scan off the owner task and reply when it finishes.
+    Scan(ScanJob),
+}
+
 impl Owner {
     /// Execute one parsed command at server time *now*.
+    ///
+    /// Scans run inline here, both phases of `REAPSOFT` included; the
+    /// server loop uses [`Owner::dispatch`] to move them off the owner.
     pub fn handle(&mut self, req: Request, now: u32) -> Value {
+        match self.dispatch(req, now) {
+            Reply::Now(value) => value,
+            Reply::Scan(job) => match job.run_outcome() {
+                ScanOutcome::Reply(value) => value,
+                ScanOutcome::ReapDue { due, now } => self.apply_reap(due, now),
+            },
+        }
+    }
+
+    /// Admit one parsed command and either run it or build the scan job
+    /// that will run it on a blocking thread. Admission is decided
+    /// once, here, when the command arrives.
+    pub fn dispatch(&mut self, req: Request, now: u32) -> Reply {
         let kind: CommandKind = req.kind();
         let caps: Caps = self.config().caps;
         let admission: Admission = admit(
@@ -783,11 +916,66 @@ impl Owner {
         );
         if admission == Admission::Refuse {
             self.busy_replies = self.busy_replies.saturating_add(1);
-            return match kind {
+            return Reply::Now(match kind {
                 CommandKind::Pop => pop_retry_reply(caps.retry_after_seconds),
                 _ => busy_reply(),
-            };
+            });
         }
+        match req {
+            Request::SchedStats => {
+                let view = self.store.scan_view();
+                let stats = self.schedule.stats_view();
+                let leased = self.leases.leased_by_tier();
+                let tiers = usize::from(self.config().tiers);
+                Reply::Scan(ScanJob::sched_stats(view, stats, leased, tiers))
+            }
+            Request::ReapSoft => {
+                Reply::Scan(ScanJob::reap_soft(self.store.scan_view(), now))
+            }
+            Request::IterState {
+                state,
+                cursor,
+                count,
+                tier,
+                checked_before,
+                fields,
+            } => Reply::Scan(ScanJob::iter_state(
+                self.store.scan_view(),
+                state,
+                cursor,
+                count,
+                tier,
+                checked_before,
+                fields,
+            )),
+            Request::TopState {
+                state,
+                n,
+                checked_before,
+            } => Reply::Scan(ScanJob::top_state(
+                self.store.scan_view(),
+                state,
+                n,
+                checked_before,
+            )),
+            Request::SearchMeta {
+                field,
+                glob,
+                cursor,
+                count,
+            } => Reply::Scan(ScanJob::search_meta(
+                self.store.scan_view(),
+                field,
+                glob,
+                cursor,
+                count,
+            )),
+            other => Reply::Now(self.execute(other, now)),
+        }
+    }
+
+    /// Run one non-scan command at server time *now*.
+    fn execute(&mut self, req: Request, now: u32) -> Value {
         match req {
             Request::Enqueue {
                 id,
@@ -809,7 +997,6 @@ impl Owner {
             Request::MGetMeta { fields, ids } => self.mgetmeta(&fields, &ids),
             Request::Counts => self.counts_reply(),
             Request::Info => self.info_reply(),
-            Request::SchedStats => self.schedstats_reply(),
             Request::UpdateTier(args) => self.update_tier(args, now),
             Request::Progress { id, existing } => self.progress(id, existing),
             Request::RetryMissing {
@@ -873,7 +1060,6 @@ impl Owner {
                 retry_seconds,
                 now,
             ),
-            Request::ReapSoft => self.reap_soft(now),
             Request::NotFoundConfirmed {
                 id,
                 last_error,
@@ -888,6 +1074,13 @@ impl Owner {
             ),
             Request::UpdateParked { id, state, extras } => {
                 self.update_parked(id, state, &extras)
+            }
+            Request::SchedStats
+            | Request::ReapSoft
+            | Request::IterState { .. }
+            | Request::TopState { .. }
+            | Request::SearchMeta { .. } => {
+                unreachable!("scan commands are dispatched as ScanJob")
             }
         }
     }
@@ -1466,40 +1659,6 @@ impl Owner {
             (meta_key("busy_replies"), int_value(self.busy_replies())),
         ]
     }
-
-    fn schedstats_reply(&self) -> Value {
-        // TODO(Task 16): run this scan over a `ScanView` on a blocking
-        // thread (`spawn_blocking`) instead of inline on the owner.
-        let Owner {
-            store,
-            schedule,
-            leases,
-            ..
-        } = self;
-        let mut live = |id: ChannelId, _tier: u8, due: u32, seq: u32| {
-            record_is_live(store, id, due, seq)
-        };
-        let live_counts: Vec<u64> = schedule.live_entries(&mut live);
-        let leased: Vec<u64> = leases.leased_by_tier();
-        let mut pairs: Vec<(Value, Value)> = Vec::new();
-        for tier in 0..usize::from(self.config().tiers) {
-            let live_count: u64 = live_counts.get(tier).copied().unwrap_or(0);
-            let held: u64 = leased.get(tier).copied().unwrap_or(0);
-            pairs.push((
-                meta_key(&format!("tier:{tier}:live")),
-                int_value(live_count),
-            ));
-            pairs.push((
-                meta_key(&format!("tier:{tier}:leased")),
-                int_value(held),
-            ));
-            pairs.push((
-                meta_key(&format!("tier:{tier}:queued")),
-                int_value(live_count.saturating_sub(held)),
-            ));
-        }
-        Value::Map(pairs)
-    }
 }
 
 /// Every state, in `State` discriminant order.
@@ -1520,11 +1679,11 @@ const ALL_STATES: [State; 14] = [
     State::Moved,
 ];
 
-fn int_value(value: u64) -> Value {
+pub(crate) fn int_value(value: u64) -> Value {
     Value::Int(i64::try_from(value).unwrap_or(i64::MAX))
 }
 
-fn meta_key(name: &str) -> Value {
+pub(crate) fn meta_key(name: &str) -> Value {
     Value::Bulk(Some(name.as_bytes().to_vec()))
 }
 
@@ -1534,7 +1693,7 @@ pub(crate) fn ok_reply() -> Value {
 
 /// The read view of one field: the record's value, or the `source`
 /// label when the record's source is `other`, or a blob.
-fn read_view(channel: &Channel, name: &str) -> Option<String> {
+pub(crate) fn read_view(channel: &Channel, name: &str) -> Option<String> {
     if name == "source" {
         if channel.rec.source == Source::Other
             && let Some(label) = channel.blobs.get(BlobField::SourceLabel)

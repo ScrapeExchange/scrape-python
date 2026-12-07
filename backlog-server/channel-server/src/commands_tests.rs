@@ -3039,3 +3039,493 @@ fn mark_keeps_meta_counters_unmark_clears_unavailable() {
     assert_eq!(rec.state, State::Scheduled);
     assert_eq!(rec.unavailable_attempts, 0);
 }
+
+// --- Task 16: background scans -------------------------------------
+
+fn page_of(reply: &Value) -> (String, Vec<Value>) {
+    let Value::Array(Some(parts)) = reply else {
+        panic!("not a paged reply: {reply:?}");
+    };
+    let cursor: String = text_of(&parts[0]).expect("cursor is text");
+    let Value::Array(Some(items)) = &parts[1] else {
+        panic!("page items are not an array: {reply:?}");
+    };
+    (cursor, items.clone())
+}
+
+fn page_ids(items: &[Value]) -> Vec<ChannelId> {
+    items
+        .iter()
+        .map(|item| {
+            let Value::Array(Some(pair)) = item else {
+                panic!("page item is not an array: {item:?}");
+            };
+            ChannelId::parse(&text_of(&pair[0]).expect("id is text"))
+                .expect("id parses")
+        })
+        .collect()
+}
+
+fn item_fields(item: &Value) -> std::collections::BTreeMap<String, String> {
+    let Value::Array(Some(pair)) = item else {
+        panic!("page item is not an array: {item:?}");
+    };
+    let Value::Map(pairs) = &pair[1] else {
+        panic!("item fields are not a map: {item:?}");
+    };
+    pairs
+        .iter()
+        .map(|(key, value)| {
+            (
+                text_of(key).expect("field name"),
+                text_of(value).expect("field value"),
+            )
+        })
+        .collect()
+}
+
+fn low_subs() -> Record {
+    Record {
+        state: State::LowSubs,
+        ..Record::default()
+    }
+}
+
+fn iter_state_request(cursor: &str, count: usize) -> Request {
+    Request::IterState {
+        state: State::LowSubs,
+        cursor: crate::scan::Cursor::parse(cursor).expect("cursor"),
+        count,
+        tier: None,
+        checked_before: None,
+        fields: Vec::new(),
+    }
+}
+
+#[test]
+fn iterstate_pages_cover_all_once() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let total: u128 = 100_000;
+    let mut entries: Vec<Entry> = Vec::new();
+    for n in 1..=total {
+        entries.push(Entry::Put {
+            id: ChannelId(n),
+            rec: low_subs(),
+        });
+    }
+    for chunk in entries.chunks(10_000) {
+        owner.store.commit(chunk.to_vec()).expect("seed parked");
+    }
+
+    let mut seen: std::collections::BTreeSet<ChannelId> =
+        std::collections::BTreeSet::new();
+    let mut cursor: crate::scan::Cursor = crate::scan::Cursor::Start;
+    let mut pages: usize = 0;
+    loop {
+        let reply: Value = owner.handle(
+            Request::IterState {
+                state: State::LowSubs,
+                cursor: cursor.clone(),
+                count: 1_000,
+                tier: None,
+                checked_before: None,
+                fields: Vec::new(),
+            },
+            NOW,
+        );
+        let (next, items) = page_of(&reply);
+        for id in page_ids(&items) {
+            assert!(seen.insert(id), "{id} returned twice");
+        }
+        pages += 1;
+        if next == "0" {
+            break;
+        }
+        cursor = crate::scan::Cursor::parse(&next).expect("cursor");
+    }
+    assert_eq!(pages, 100);
+    assert_eq!(seen.len(), total as usize);
+
+    // A second walk where new records are committed between pages:
+    // every record present for the whole walk is still seen once.
+    let mut seen: std::collections::BTreeSet<ChannelId> =
+        std::collections::BTreeSet::new();
+    let mut cursor = "0".to_string();
+    let mut page: u128 = 0;
+    loop {
+        let reply: Value =
+            owner.handle(iter_state_request(&cursor, 1_000), NOW);
+        let (next, items) = page_of(&reply);
+        for id in page_ids(&items) {
+            assert!(seen.insert(id), "{id} returned twice");
+        }
+        let extra: Vec<Entry> = (0..100u128)
+            .map(|n| Entry::Put {
+                id: ChannelId(200_000 + page * 100 + n),
+                rec: low_subs(),
+            })
+            .collect();
+        owner.store.commit(extra).expect("commit between pages");
+        page += 1;
+        if next == "0" {
+            break;
+        }
+        cursor = next;
+    }
+    for n in 1..=total {
+        assert!(seen.contains(&ChannelId(n)), "channel {n} was skipped");
+    }
+}
+
+#[test]
+fn iterstate_checked_before_filters() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    for (n, checked_at) in [(1u128, 0u32), (2, 50), (3, 150)] {
+        put(
+            &mut owner,
+            ChannelId(n),
+            Record {
+                checked_at,
+                ..low_subs()
+            },
+        );
+    }
+    let reply: Value = owner.handle(
+        Request::IterState {
+            state: State::LowSubs,
+            cursor: crate::scan::Cursor::Start,
+            count: 100,
+            tier: None,
+            checked_before: Some(100),
+            fields: Vec::new(),
+        },
+        NOW,
+    );
+    let (_, items) = page_of(&reply);
+    let mut got: Vec<ChannelId> = page_ids(&items);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![ChannelId(1), ChannelId(2)],
+        "absent and older checked_at must be kept, recent ones dropped"
+    );
+}
+
+#[test]
+fn iterstate_fields_include_next_due() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(7_001);
+    put(
+        &mut owner,
+        id,
+        Record {
+            state: State::LowSubs,
+            tier: 1,
+            next_due: 4_242,
+            ..Record::default()
+        },
+    );
+    owner
+        .store
+        .commit(vec![Entry::Blob {
+            id,
+            field: BlobField::Handle,
+            value: Some("someHandle".to_string()),
+        }])
+        .unwrap();
+    let reply: Value = owner.handle(
+        Request::IterState {
+            state: State::LowSubs,
+            cursor: crate::scan::Cursor::Start,
+            count: 10,
+            tier: None,
+            checked_before: None,
+            fields: vec![
+                "next_due".to_string(),
+                "tier".to_string(),
+                "handle".to_string(),
+                "not_a_field".to_string(),
+            ],
+        },
+        NOW,
+    );
+    let (_, items) = page_of(&reply);
+    assert_eq!(items.len(), 1);
+    let fields: std::collections::BTreeMap<String, String> =
+        item_fields(&items[0]);
+    assert_eq!(fields.get("next_due"), Some(&"4242".to_string()));
+    assert_eq!(fields.get("tier"), Some(&"1".to_string()));
+    assert_eq!(fields.get("handle"), Some(&"someHandle".to_string()));
+    assert!(!fields.contains_key("not_a_field"));
+}
+
+#[test]
+fn iterstate_tier_filter() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    for (n, tier) in [(1u128, 0u8), (2, 1), (3, 0)] {
+        put(&mut owner, ChannelId(n), Record { tier, ..low_subs() });
+    }
+    let reply: Value = owner.handle(
+        Request::IterState {
+            state: State::LowSubs,
+            cursor: crate::scan::Cursor::Start,
+            count: 100,
+            tier: Some(1),
+            checked_before: None,
+            fields: Vec::new(),
+        },
+        NOW,
+    );
+    let (_, items) = page_of(&reply);
+    assert_eq!(page_ids(&items), vec![ChannelId(2)]);
+}
+
+#[test]
+fn topstate_order() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let seed: [(u128, u32, Option<u32>); 7] = [
+        (101, 0, Some(5)),
+        (102, 0, Some(10)),
+        (103, 0, None),
+        (104, 10, Some(50)),
+        (105, 200, Some(999)),
+        (106, 10, Some(10)),
+        (107, 10, Some(10)),
+    ];
+    for (n, checked_at, subs) in seed {
+        put(
+            &mut owner,
+            ChannelId(n),
+            Record {
+                state: State::LowSubs,
+                checked_at,
+                meta_subs: Opt32::from_option(subs),
+                ..Record::default()
+            },
+        );
+    }
+    let reply: Value = owner.handle(
+        Request::TopState {
+            state: State::LowSubs,
+            n: 10,
+            checked_before: 100,
+        },
+        NOW,
+    );
+    let Value::Array(Some(items)) = &reply else {
+        panic!("TOPSTATE is not an array: {reply:?}");
+    };
+    assert_eq!(
+        page_ids(items),
+        vec![
+            ChannelId(102),
+            ChannelId(101),
+            ChannelId(103),
+            ChannelId(104),
+            ChannelId(106),
+            ChannelId(107),
+        ]
+    );
+
+    // A bounded heap: n=3 keeps only the three best.
+    let reply: Value = owner.handle(
+        Request::TopState {
+            state: State::LowSubs,
+            n: 3,
+            checked_before: 100,
+        },
+        NOW,
+    );
+    let Value::Array(Some(items)) = &reply else {
+        panic!("TOPSTATE is not an array: {reply:?}");
+    };
+    assert_eq!(
+        page_ids(items),
+        vec![ChannelId(102), ChannelId(101), ChannelId(103)]
+    );
+}
+
+#[test]
+fn searchmeta_glob_on_handle() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let seed: [(u128, &str); 3] =
+        [(201, "Alpha"), (202, "alpine"), (203, "beta")];
+    for (n, handle) in seed {
+        let id: ChannelId = ChannelId(n);
+        put(&mut owner, id, low_subs());
+        owner
+            .store
+            .commit(vec![Entry::Blob {
+                id,
+                field: BlobField::Handle,
+                value: Some(handle.to_string()),
+            }])
+            .unwrap();
+    }
+    let reply: Value = owner.handle(
+        Request::SearchMeta {
+            field: crate::scan::MetaField::Handle,
+            glob: "a*".to_string(),
+            cursor: crate::scan::Cursor::Start,
+            count: 100,
+        },
+        NOW,
+    );
+    let (cursor, items) = page_of(&reply);
+    assert_eq!(cursor, "0");
+    let ids: Vec<ChannelId> = items
+        .iter()
+        .map(|item| {
+            ChannelId::parse(&text_of(item).expect("id is text"))
+                .expect("id parses")
+        })
+        .collect();
+    assert_eq!(ids, vec![ChannelId(202)]);
+
+    // count caps *records examined*, so a page can be empty while the
+    // walk continues.
+    let reply: Value = owner.handle(
+        Request::SearchMeta {
+            field: crate::scan::MetaField::Handle,
+            glob: "a*".to_string(),
+            cursor: crate::scan::Cursor::Start,
+            count: 1,
+        },
+        NOW,
+    );
+    let (cursor, items) = page_of(&reply);
+    assert!(items.is_empty());
+    assert_ne!(cursor, "0", "the walk must resume after one record");
+}
+
+#[test]
+fn schedstats_counts_match_inline() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner_with_tiers(d.path(), 2);
+    let ids: [ChannelId; 5] = [
+        ChannelId(301),
+        ChannelId(302),
+        ChannelId(303),
+        ChannelId(304),
+        ChannelId(305),
+    ];
+    for (index, id) in ids.iter().enumerate() {
+        let tier: u8 = u8::try_from(index % 2).unwrap();
+        owner.handle(enqueue_scheduled(*id, tier), NOW);
+    }
+    // Future hour files: far-future entries live in `sched/<tier>/`.
+    let far: u32 = NOW + 2 * 3_600;
+    owner.schedule.add(0, ChannelId(306), far, 1, NOW).unwrap();
+    owner.schedule.add(1, ChannelId(307), far, 1, NOW).unwrap();
+
+    let expected: Vec<u64> = {
+        let Owner {
+            store, schedule, ..
+        } = &mut owner;
+        let mut live = |id: ChannelId, _tier: u8, due: u32, seq: u32| {
+            crate::owner::record_is_live(store, id, due, seq)
+        };
+        schedule.live_entries(&mut live)
+    };
+    let reply: Value = owner.handle(Request::SchedStats, NOW);
+    for (tier, want) in expected.iter().enumerate() {
+        assert_eq!(
+            map_int(&reply, &format!("tier:{tier}:live")),
+            i64::try_from(*want).unwrap(),
+            "tier {tier} live mismatch"
+        );
+    }
+}
+
+#[test]
+fn reapsoft_two_phase_rechecks() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(401);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    owner.handle(
+        Request::MarkSoft {
+            id,
+            last_error: None,
+            hard_threshold: 10,
+            retry_seconds: 0,
+        },
+        NOW,
+    );
+
+    let job: crate::scan::ScanJob = match owner.dispatch(Request::ReapSoft, NOW)
+    {
+        Reply::Scan(job) => job,
+        Reply::Now(value) => panic!("REAPSOFT ran inline: {value:?}"),
+    };
+    let due: Vec<ChannelId> = match job.run_outcome() {
+        crate::scan::ScanOutcome::ReapDue { due, .. } => due,
+        crate::scan::ScanOutcome::Reply(value) => {
+            panic!("REAPSOFT scan produced a reply: {value:?}")
+        }
+    };
+    assert_eq!(due, vec![id]);
+
+    // The channel leaves `soft_unavailable` between the scan and the
+    // apply phase: the re-check must leave it alone.
+    assert_eq!(
+        owner.handle(mark_request(id, State::NotFound), NOW),
+        ok_reply()
+    );
+    let reaped: Value = owner.apply_reap(due, NOW);
+    assert_eq!(reaped, Value::Int(0));
+    assert_eq!(record(&owner, id).state, State::NotFound);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_not_blocked_during_scan() {
+    use backlog_core::conn::{AppHandler, ConnState};
+
+    const RECORDS: u128 = 1_000_000;
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let mut entries: Vec<Entry> = Vec::with_capacity(RECORDS as usize);
+    for n in 0..RECORDS {
+        entries.push(Entry::Put {
+            id: ChannelId(n + 1),
+            rec: Record::default(),
+        });
+    }
+    for chunk in entries.chunks(10_000) {
+        owner.store.commit(chunk.to_vec()).expect("seed records");
+    }
+    let poppable: ChannelId = ChannelId(5_000_000);
+    owner.handle(enqueue_scheduled(poppable, 0), NOW);
+
+    let (app, handle) = crate::app::spawn_owner(owner);
+    let scan_app = std::sync::Arc::clone(&app);
+    let scan_args: Vec<Vec<u8>> =
+        arg_vec(&["CHANNEL.ITERSTATE", "low_subs", "0", "1"]);
+    let scan = tokio::spawn(async move {
+        let mut conn: ConnState = ConnState::default();
+        scan_app.call(&scan_args, &mut conn).await
+    });
+    // Give the scan time to start on the blocking pool.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let mut conn: ConnState = ConnState::default();
+    let pop_args: Vec<Vec<u8>> = arg_vec(&["CHANNEL.POP", "1", "0"]);
+    let started: std::time::Instant = std::time::Instant::now();
+    let reply: Value = app.call(&pop_args, &mut conn).await;
+    let elapsed: std::time::Duration = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "POP took {elapsed:?} while a scan was running"
+    );
+    assert_eq!(granted(&reply).len(), 1);
+
+    let _ = scan.await.expect("scan task panicked");
+    drop(app);
+    handle.await.unwrap();
+}

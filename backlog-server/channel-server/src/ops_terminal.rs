@@ -584,11 +584,16 @@ impl Owner {
         }
     }
 
-    /// `CHANNEL.REAPSOFT`: every `soft_unavailable` channel whose
-    /// `next_retry` is due moves back to `scheduled` at due now in its
-    /// stored tier. Returns the number reaped.
-    pub(crate) fn reap_soft(&mut self, now: u32) -> Value {
-        let due: Vec<ChannelId> = self.soft_due(now);
+    /// `CHANNEL.REAPSOFT` phase two: apply a scan's due list. Every
+    /// channel is re-read and re-checked, so one marked, unmarked or
+    /// rescheduled between the scan and this commit is left alone.
+    /// Commits at most [`REAP_GROUP_CHANNELS`] per group and returns
+    /// the number reaped.
+    pub(crate) fn apply_reap(
+        &mut self,
+        due: Vec<ChannelId>,
+        now: u32,
+    ) -> Value {
         let mut reaped: i64 = 0;
         let mut batch: Vec<(ChannelId, Record, u8, u32, u32)> = Vec::new();
         for id in due {
@@ -649,22 +654,6 @@ impl Owner {
                 Ok(i64::try_from(batch.len()).unwrap_or(i64::MAX))
             }
         }
-    }
-
-    /// The `REAPSOFT` scan: every `soft_unavailable` channel with
-    /// `next_retry <= now`.
-    ///
-    /// TODO(Task 16): move this scan onto `ScanView` and run it on
-    /// `spawn_blocking`; today it walks the store's partitions and
-    /// delta inline on the owner task.
-    fn soft_due(&self, now: u32) -> Vec<ChannelId> {
-        let mut due: Vec<ChannelId> = Vec::new();
-        self.store.for_each_record(|id, rec| {
-            if rec.state == State::SoftUnavailable && rec.next_retry <= now {
-                due.push(id);
-            }
-        });
-        due
     }
 
     /// `CHANNEL.UPDATEPARKED`: merge the extra fields into a parked

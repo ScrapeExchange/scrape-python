@@ -159,7 +159,10 @@ impl Request {
             | Request::MGetMeta { .. }
             | Request::Counts
             | Request::Info
-            | Request::SchedStats => CommandKind::Read,
+            | Request::SchedStats
+            | Request::IterState { .. }
+            | Request::TopState { .. }
+            | Request::SearchMeta { .. } => CommandKind::Read,
         }
     }
 }
