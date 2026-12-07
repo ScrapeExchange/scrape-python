@@ -546,7 +546,14 @@ stated; package `channel_server`, binary `channel-server`.
 > background and applies on the owner; at most 4 scans run at once
 > (more → `-BUSY too many scans in progress`), since a held view makes
 > commits clone the partitions they touch; ITERSTATE without FIELDS
-> returns every present field; a 0 page size is an error.
+> returns every present field; a 0 page size is an error. 17: group
+> commit = `Store` `SyncMode::Deferred` + `sync_pending`; the owner
+> drains up to 256 commands, holds every reply and scan until one
+> fsync, and aborts the process if that fsync fails. `--listen` /
+> `--metrics-listen` (default loopback; non-loopback needs
+> `CHANNEL_SERVER_PASSWORD`) replace `--port` / `--metrics-port`;
+> `--tiers` (default 5) is reported in INFO. A failed merge
+> `unfreeze`s and retries.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
