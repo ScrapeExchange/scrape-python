@@ -516,7 +516,11 @@ stated; package `channel_server`, binary `channel-server`.
 > write its `Sched` WAL entry in the same group as the record (else a
 > power loss orphans the channel); tier arguments are validated
 > before anything is written, and a stored out-of-range tier is
-> scheduled in tier 0.
+> scheduled in tier 0. 12b (owner decision): `SETMETA`/`DELMETA` on a
+> channel with no record reply `0` and write nothing (the server keeps
+> no stateless records). `Owner` caches `imported_at` at open: Task
+> 18's `IMPORT.END` must update it. The INFO section is rebuilt at most
+> once a second.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
