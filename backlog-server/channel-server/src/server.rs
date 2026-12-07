@@ -27,7 +27,7 @@ const LEASE_TICK: Duration = Duration::from_secs(10);
 
 /// A started server.
 pub struct Running {
-    /// RESP listener address (`127.0.0.1:<port>`).
+    /// RESP listener address.
     pub addr: SocketAddr,
     /// Metrics listener address.
     pub metrics_addr: SocketAddr,
@@ -127,11 +127,11 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
     let (app, owner): (Arc<ChannelApp>, OwnerTask) =
         spawn_owner_with(owner, rt);
 
-    let bind = SocketAddr::from(([127, 0, 0, 1], cfg.port));
+    let bind: SocketAddr = cfg.listen;
     let listener: TcpListener = TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
-    let metrics_bind = SocketAddr::from(([127, 0, 0, 1], cfg.metrics_port));
+    let metrics_bind: SocketAddr = cfg.metrics_listen;
     let mlistener: TcpListener = TcpListener::bind(metrics_bind)
         .await
         .with_context(|| format!("binding {metrics_bind}"))?;
@@ -211,10 +211,10 @@ mod tests {
 
     fn test_cfg(dir: &Path) -> ServeConfig {
         let mut cfg: ServeConfig = crate::config::tests::test_config(&[
-            "--port",
-            "0",
-            "--metrics-port",
-            "0",
+            "--listen",
+            "127.0.0.1:0",
+            "--metrics-listen",
+            "127.0.0.1:0",
             "--merge-interval",
             "1",
             "--checkpoint-interval",
@@ -473,21 +473,28 @@ mod tests {
             )
             .await;
         }
-        let before: String = wait_metrics(
-            r.metrics_addr,
-            |body| !body.contains("channel_delta_bytes 0"),
-            "a non-empty delta",
-        )
-        .await;
-        let before: u64 = metric_value(&before, "channel_wal_bytes");
-        let after: String = wait_metrics(
+        // With 1-byte segments the first ENQUEUE's group is alone in
+        // the segment named for LSN 1. Reading a "before" WAL size
+        // would race the 1 s merge/checkpoint ticks, so assert on that
+        // segment instead: it exists until the merges publish and the
+        // checkpoint truncates the WAL below their cut.
+        let first_segment: std::path::PathBuf =
+            d.path().join("wal").join(format!("{:020}.log", 1));
+        wait_metrics(
             r.metrics_addr,
             |body| body.contains("channel_delta_bytes 0"),
             "the merges to publish",
         )
         .await;
-        let after: u64 = metric_value(&after, "channel_wal_bytes");
-        assert!(after < before, "WAL did not shrink: {before} -> {after}");
+        let deadline: Instant = Instant::now() + Duration::from_secs(10);
+        while first_segment.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the WAL was not truncated: {} still exists",
+                first_segment.display()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         drop(s);
         r.shutdown().await.unwrap();
 
@@ -606,15 +613,5 @@ mod tests {
         );
         drop(s);
         r.shutdown().await.unwrap();
-    }
-
-    /// The value of a `name value` line in a metrics body.
-    fn metric_value(body: &str, name: &str) -> u64 {
-        for line in body.lines() {
-            if let Some(rest) = line.strip_prefix(&format!("{name} ")) {
-                return rest.trim().parse().unwrap_or(0);
-            }
-        }
-        0
     }
 }

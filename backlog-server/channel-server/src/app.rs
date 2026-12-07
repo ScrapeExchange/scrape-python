@@ -257,8 +257,7 @@ pub fn spawn_owner_with(
                     let now: u32 = now_seconds();
                     let mut ready: Vec<(oneshot::Sender<Value>, Value)> =
                         Vec::with_capacity(size);
-                    let mut scans_ready: Vec<(oneshot::Sender<Value>, ScanJob)> =
-                        Vec::new();
+                    let mut scans_ready: Vec<ScanReady> = Vec::new();
                     for (args, reply) in batch {
                         match Request::parse(&args) {
                             Ok(request) => match owner.dispatch(request, now) {
@@ -420,6 +419,9 @@ pub fn spawn_owner_with(
         OwnerTask { join: handle },
     )
 }
+
+/// A scan whose reply waits for the batch's fsync.
+type ScanReady = (oneshot::Sender<Value>, ScanJob);
 
 /// One fsync failure: the process must not acknowledge anything and
 /// must not keep RAM ahead of disk. The WAL replay on restart is the

@@ -1,6 +1,7 @@
 //! `serve` settings, from the command line or `CHANNEL_SERVER_*` env
 //! vars, in the style of the video server's config.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -11,10 +12,12 @@ use crate::backpressure::{
     DEFAULT_RETRY_AFTER_SECONDS, DEFAULT_WAL_HARD_BYTES,
 };
 
-/// Default RESP port.
-pub const DEFAULT_PORT: u16 = 6391;
-/// Default metrics port.
-pub const DEFAULT_METRICS_PORT: u16 = 9397;
+/// Default RESP listen address (loopback, as the video server; set
+/// `CHANNEL_SERVER_LISTEN=0.0.0.0:6391` with a password to serve other
+/// hosts or a published container port).
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:6391";
+/// Default metrics listen address.
+pub const DEFAULT_METRICS_LISTEN: &str = "127.0.0.1:9397";
 /// Default number of schedule tiers (the Python tier spec has five).
 pub const DEFAULT_TIERS: u8 = 5;
 /// Default lease timeout in seconds.
@@ -37,17 +40,18 @@ pub struct ServeConfig {
     /// Directory holding the store.
     #[arg(long, env = "CHANNEL_SERVER_DATA_DIR")]
     pub data_dir: PathBuf,
-    /// Port for RESP clients (bound on loopback).
-    #[arg(long, env = "CHANNEL_SERVER_PORT", default_value_t = DEFAULT_PORT)]
-    pub port: u16,
-    /// Port for the Prometheus /metrics endpoint.
+    /// Address for RESP clients.
+    #[arg(long, env = "CHANNEL_SERVER_LISTEN", default_value = DEFAULT_LISTEN)]
+    pub listen: SocketAddr,
+    /// Address for the Prometheus /metrics endpoint.
     #[arg(
         long,
-        env = "CHANNEL_SERVER_METRICS_PORT",
-        default_value_t = DEFAULT_METRICS_PORT
+        env = "CHANNEL_SERVER_METRICS_LISTEN",
+        default_value = DEFAULT_METRICS_LISTEN
     )]
-    pub metrics_port: u16,
-    /// Password clients AUTH with. Optional.
+    pub metrics_listen: SocketAddr,
+    /// Password clients AUTH with. Required unless listening on
+    /// loopback.
     #[arg(long, env = "CHANNEL_SERVER_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
     /// Number of schedule tiers.
@@ -187,6 +191,12 @@ impl ServeConfig {
         if self.max_connections == 0 {
             bail!("CHANNEL_SERVER_MAX_CONNECTIONS must be positive");
         }
+        if !self.listen.ip().is_loopback() && self.password.is_none() {
+            bail!(
+                "CHANNEL_SERVER_PASSWORD is required when listening on {}",
+                self.listen
+            );
+        }
         Ok(())
     }
 }
@@ -211,8 +221,8 @@ pub(crate) mod tests {
     #[test]
     fn defaults_match_the_plan() {
         let c: ServeConfig = test_config(&[]);
-        assert_eq!(c.port, 6391);
-        assert_eq!(c.metrics_port, 9397);
+        assert_eq!(c.listen, "127.0.0.1:6391".parse().unwrap());
+        assert_eq!(c.metrics_listen, "127.0.0.1:9397".parse().unwrap());
         assert_eq!(c.tiers, 5);
         assert_eq!(c.lease_timeout, 1_800);
         assert_eq!(c.delta_cap, 2 * 1024 * 1024 * 1024);
@@ -227,6 +237,15 @@ pub(crate) mod tests {
         assert_eq!(caps.delta_soft, caps.delta_hard / 2);
         assert_eq!(caps.wal_soft, caps.wal_hard / 2);
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn public_listen_needs_password() {
+        let open: ServeConfig = test_config(&["--listen", "0.0.0.0:6391"]);
+        assert!(open.validate().is_err());
+        let locked: ServeConfig =
+            test_config(&["--listen", "0.0.0.0:6391", "--password", "pw"]);
+        locked.validate().unwrap();
     }
 
     #[test]
