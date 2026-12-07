@@ -63,6 +63,9 @@ struct Args {
     /// Use the store as it is instead of importing.
     #[arg(long)]
     skip_import: bool,
+    /// The p99 the run must stay under, in milliseconds.
+    #[arg(long, default_value_t = 5.0)]
+    p99_ms: f64,
 }
 
 // ── RESP client ─────────────────────────────────────────────────────
@@ -123,7 +126,12 @@ impl Client {
             stream: BufReader::new(socket),
         };
         if let Some(password) = password {
-            client.call(&["AUTH", password]).await?;
+            let reply: Reply = client.call(&["AUTH", password]).await?;
+            if let Some(error) = reply.error() {
+                return Err(std::io::Error::other(format!(
+                    "AUTH failed: {error}"
+                )));
+            }
         }
         Ok(client)
     }
@@ -327,6 +335,19 @@ struct Ops {
     updatetier: u64,
     getmeta: u64,
     setmeta: u64,
+    /// Errors per command, in the order pop, getmeta, setmeta,
+    /// updatetier.
+    errors: [u64; 4],
+}
+
+/// The index of *command* in [`Ops::errors`].
+fn command_slot(command: &str) -> usize {
+    match command {
+        "pop" => 0,
+        "getmeta" => 1,
+        "setmeta" => 2,
+        _ => 3,
+    }
 }
 
 struct Sample {
@@ -334,7 +355,11 @@ struct Sample {
     updatetier: Vec<u32>,
     getmeta: Vec<u32>,
     setmeta: Vec<u32>,
+    errors: Vec<String>,
 }
+
+/// Most error messages kept per worker; the rest are only counted.
+const ERRORS_KEPT: usize = 5;
 
 impl Sample {
     fn new() -> Self {
@@ -343,6 +368,7 @@ impl Sample {
             updatetier: Vec::new(),
             getmeta: Vec::new(),
             setmeta: Vec::new(),
+            errors: Vec::new(),
         }
     }
 
@@ -351,6 +377,20 @@ impl Sample {
         self.updatetier.extend(other.updatetier);
         self.getmeta.extend(other.getmeta);
         self.setmeta.extend(other.setmeta);
+        self.errors.extend(other.errors);
+    }
+
+    /// An `-ERR` or `-BUSY` reply is a failed operation, not a slow
+    /// one: count it and keep the first few messages.
+    fn failed(&mut self, ops: &mut Ops, command: &str, reply: &Reply) -> bool {
+        let Some(error) = reply.error() else {
+            return false;
+        };
+        ops.errors[command_slot(command)] += 1;
+        if self.errors.len() < ERRORS_KEPT {
+            self.errors.push(format!("{command}: {error}"));
+        }
+        true
     }
 }
 
@@ -365,27 +405,29 @@ async fn run_worker(
     let step: Duration = Duration::from_nanos(1_000_000_000 / per_worker);
     let mut ops: Ops = Ops::default();
     let mut sample: Sample = Sample::new();
-    // The channel this worker holds: popped (leased), completed, then
-    // read and updated before the next pop.
+    // The channel this worker holds: popped (leased), read and moved
+    // while it still holds the lease, then completed - the scraper's
+    // order.
     let mut current: Option<(String, u8)> = None;
     let mut leased: bool = false;
     let mut next: tokio::time::Instant = tokio::time::Instant::now();
     let mut counter: u64 = worker as u64;
     let stop: tokio::time::Instant = tokio::time::Instant::from_std(deadline);
     while tokio::time::Instant::now() < stop {
+        // Latency is measured from the instant the operation was due,
+        // so a worker that falls behind shows its lateness instead of
+        // hiding it behind the scheduled sleep.
+        let scheduled: std::time::Instant = next.into_std();
         tokio::time::sleep_until(next).await;
         next += step;
-        let started: std::time::Instant = std::time::Instant::now();
         match counter % 4 {
             0 => {
                 if leased && current.is_some() {
-                    // The held channel is still leased: read it instead
-                    // of popping a second one and leaking the lease.
                     let (id, _) = current.clone().unwrap();
-                    let _reply: Reply =
+                    let reply: Reply =
                         client.call(&["CHANNEL.GETMETA", &id]).await?;
-                    ops.getmeta += 1;
-                    sample.getmeta.push(started.elapsed().as_micros() as u32);
+                    sample.failed(&mut ops, "getmeta", &reply);
+                    sample.getmeta.push(scheduled.elapsed().as_micros() as u32);
                 } else {
                     let tiers: String = (0..args.tiers)
                         .map(|tier| tier.to_string())
@@ -398,6 +440,7 @@ async fn run_worker(
                             &tiers,
                         ])
                         .await?;
+                    sample.failed(&mut ops, "pop", &reply);
                     for item in
                         reply.items().get(1).map(|r| r.items()).unwrap_or(&[])
                     {
@@ -409,13 +452,39 @@ async fn run_worker(
                             leased = true;
                         }
                     }
+                    sample.pop.push(scheduled.elapsed().as_micros() as u32);
                     ops.pop += 1;
-                    sample.pop.push(started.elapsed().as_micros() as u32);
                 }
             }
             1 => {
+                if let Some((id, _)) = current.clone() {
+                    let reply: Reply =
+                        client.call(&["CHANNEL.GETMETA", &id]).await?;
+                    sample.failed(&mut ops, "getmeta", &reply);
+                    sample.getmeta.push(scheduled.elapsed().as_micros() as u32);
+                    ops.getmeta += 1;
+                }
+            }
+            2 => {
+                if let Some((id, _)) = current.clone() {
+                    let resume: String =
+                        format!("{{\"videos\":\"token-{counter}\"}}");
+                    let reply: Reply = client
+                        .call(&[
+                            "CHANNEL.SETMETA",
+                            &id,
+                            "listing_resume",
+                            &resume,
+                        ])
+                        .await?;
+                    sample.failed(&mut ops, "setmeta", &reply);
+                    sample.setmeta.push(scheduled.elapsed().as_micros() as u32);
+                    ops.setmeta += 1;
+                }
+            }
+            _ => {
                 if let Some((id, tier)) = current.clone() {
-                    let _reply: Reply = client
+                    let reply: Reply = client
                         .call(&[
                             "CHANNEL.UPDATETIER",
                             &id,
@@ -433,35 +502,12 @@ async fn run_worker(
                             "0",
                         ])
                         .await?;
-                    leased = false;
-                    ops.updatetier += 1;
+                    sample.failed(&mut ops, "updatetier", &reply);
                     sample
                         .updatetier
-                        .push(started.elapsed().as_micros() as u32);
-                }
-            }
-            2 => {
-                if let Some((id, _)) = current.clone() {
-                    let _reply: Reply =
-                        client.call(&["CHANNEL.GETMETA", &id]).await?;
-                    ops.getmeta += 1;
-                    sample.getmeta.push(started.elapsed().as_micros() as u32);
-                }
-            }
-            _ => {
-                if let Some((id, _)) = current.clone() {
-                    let resume: String =
-                        format!("{{\"videos\":\"token-{counter}\"}}");
-                    let _reply: Reply = client
-                        .call(&[
-                            "CHANNEL.SETMETA",
-                            &id,
-                            "listing_resume",
-                            &resume,
-                        ])
-                        .await?;
-                    ops.setmeta += 1;
-                    sample.setmeta.push(started.elapsed().as_micros() as u32);
+                        .push(scheduled.elapsed().as_micros() as u32);
+                    leased = false;
+                    ops.updatetier += 1;
                 }
             }
         }
@@ -470,7 +516,7 @@ async fn run_worker(
     // End the lease of anything still in hand, so the store is usable
     // for the next run instead of waiting out the lease timeout.
     if leased && let Some((id, tier)) = current {
-        let _reply: Reply = client
+        let reply: Reply = client
             .call(&[
                 "CHANNEL.UPDATETIER",
                 &id,
@@ -488,6 +534,7 @@ async fn run_worker(
                 "0",
             ])
             .await?;
+        sample.failed(&mut ops, "updatetier", &reply);
     }
     Ok((ops, sample))
 }
@@ -499,6 +546,10 @@ fn percentile(values: &mut [u32], percent: f64) -> f64 {
     values.sort_unstable();
     let index: usize = ((values.len() as f64 - 1.0) * percent).round() as usize;
     f64::from(values[index]) / 1000.0
+}
+
+fn number(fields: &HashMap<String, String>, key: &str) -> Option<u64> {
+    fields.get(key).and_then(|value| value.parse().ok())
 }
 
 // ── Report ──────────────────────────────────────────────────────────
@@ -532,6 +583,9 @@ async fn main() -> std::io::Result<()> {
         total.updatetier += ops.updatetier;
         total.getmeta += ops.getmeta;
         total.setmeta += ops.setmeta;
+        for (slot, count) in total.errors.iter_mut().zip(ops.errors) {
+            *slot += count;
+        }
         sample.merge(part);
     }
     let elapsed: f64 = started.elapsed().as_secs_f64();
@@ -542,30 +596,44 @@ async fn main() -> std::io::Result<()> {
         "run: {ops_total} ops in {elapsed:.1}s ({:.0} ops/s)",
         ops_total as f64 / elapsed.max(0.001)
     );
-    println!(
-        "pop        n={:<8} p50={:>6.2}ms p99={:>6.2}ms",
-        total.pop,
-        percentile(&mut sample.pop, 0.50),
-        percentile(&mut sample.pop, 0.99)
-    );
-    println!(
-        "updatetier n={:<8} p50={:>6.2}ms p99={:>6.2}ms",
-        total.updatetier,
-        percentile(&mut sample.updatetier, 0.50),
-        percentile(&mut sample.updatetier, 0.99)
-    );
-    println!(
-        "getmeta    n={:<8} p50={:>6.2}ms p99={:>6.2}ms",
-        total.getmeta,
-        percentile(&mut sample.getmeta, 0.50),
-        percentile(&mut sample.getmeta, 0.99)
-    );
-    println!(
-        "setmeta    n={:<8} p50={:>6.2}ms p99={:>6.2}ms",
-        total.setmeta,
-        percentile(&mut sample.setmeta, 0.50),
-        percentile(&mut sample.setmeta, 0.99)
-    );
+    let mut all: Vec<u32> = sample
+        .pop
+        .iter()
+        .chain(&sample.updatetier)
+        .chain(&sample.getmeta)
+        .chain(&sample.setmeta)
+        .copied()
+        .collect();
+    let p99_all: f64 = percentile(&mut all, 0.99);
+    for (name, count, errors, values) in [
+        ("pop", total.pop, total.errors[0], &mut sample.pop),
+        (
+            "getmeta",
+            total.getmeta,
+            total.errors[1],
+            &mut sample.getmeta,
+        ),
+        (
+            "setmeta",
+            total.setmeta,
+            total.errors[2],
+            &mut sample.setmeta,
+        ),
+        (
+            "updatetier",
+            total.updatetier,
+            total.errors[3],
+            &mut sample.updatetier,
+        ),
+    ] {
+        println!(
+            "{name:<10} n={:<8} err={:<6} p50={:>6.2}ms p99={:>6.2}ms",
+            count,
+            errors,
+            percentile(values, 0.50),
+            percentile(values, 0.99)
+        );
+    }
     println!(
         "delta: {} of {} (before {}), WAL: {} of {}",
         after.get("delta_bytes").cloned().unwrap_or_default(),
@@ -574,18 +642,71 @@ async fn main() -> std::io::Result<()> {
         after.get("wal_bytes").cloned().unwrap_or_default(),
         after.get("wal_cap").cloned().unwrap_or_default(),
     );
-    let mut histogram: [u64; 256] = [0; 256];
-    for index in 0..args.channels {
-        histogram[usize::from(partition(id_value(index)))] += 1;
+    let delta_ok: bool =
+        match (number(&after, "delta_bytes"), number(&after, "delta_cap")) {
+            (Some(bytes), Some(cap)) => bytes < cap,
+            _ => false,
+        };
+    let wal_ok: bool =
+        match (number(&after, "wal_bytes"), number(&after, "wal_cap")) {
+            (Some(bytes), Some(cap)) => bytes < cap,
+            _ => false,
+        };
+    let p99_ok: bool = ops_total > 0 && p99_all < args.p99_ms;
+    let errors_total: u64 = total.errors.iter().sum();
+    let errors_ok: bool = errors_total == 0;
+    let mut checks: Vec<(&str, bool, String)> = vec![
+        (
+            "errors",
+            errors_ok,
+            format!(
+                "{}{}",
+                errors_total,
+                if sample.errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", sample.errors.join("; "))
+                }
+            ),
+        ),
+        (
+            "p99",
+            p99_ok,
+            format!("{p99_all:.2} ms against {:.2} ms", args.p99_ms),
+        ),
+        (
+            "delta under its cap",
+            delta_ok,
+            format!(
+                "{} of {}",
+                after.get("delta_bytes").cloned().unwrap_or_default(),
+                after.get("delta_cap").cloned().unwrap_or_default()
+            ),
+        ),
+        (
+            "WAL under its cap",
+            wal_ok,
+            format!(
+                "{} of {}",
+                after.get("wal_bytes").cloned().unwrap_or_default(),
+                after.get("wal_cap").cloned().unwrap_or_default()
+            ),
+        ),
+    ];
+    let mut failures: usize = 0;
+    for (name, ok, detail) in checks.iter_mut() {
+        println!(
+            "check {name}: {} ({detail})",
+            if *ok { "PASS" } else { "FAIL" }
+        );
+        if !*ok {
+            failures += 1;
+        }
     }
-    let expected: f64 = args.channels as f64 / 256.0;
-    let max: u64 = *histogram.iter().max().unwrap_or(&0);
-    let min: u64 = *histogram.iter().min().unwrap_or(&0);
-    println!(
-        "partitions: max/expected {:.2}, min/expected {:.2}",
-        max as f64 / expected,
-        min as f64 / expected
-    );
+    println!("RESULT: {}", if failures == 0 { "PASS" } else { "FAIL" });
+    if failures > 0 {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -619,6 +740,21 @@ mod tests {
                 assert!(ALPHABET.contains(byte), "{id}");
             }
         }
+    }
+
+    #[test]
+    fn error_replies_are_counted_per_command() {
+        let mut ops: Ops = Ops::default();
+        let mut sample: Sample = Sample::new();
+        let busy: Reply = Reply::Error("BUSY store full".to_string());
+        assert!(sample.failed(&mut ops, "pop", &busy));
+        assert!(sample.failed(&mut ops, "pop", &busy));
+        assert!(sample.failed(&mut ops, "setmeta", &busy));
+        let ok: Reply = Reply::Simple("OK".to_string());
+        assert!(!sample.failed(&mut ops, "getmeta", &ok));
+        assert_eq!(ops.errors, [2, 0, 1, 0]);
+        assert_eq!(sample.errors.len(), 3);
+        assert!(sample.errors[0].contains("BUSY store full"));
     }
 
     #[test]
