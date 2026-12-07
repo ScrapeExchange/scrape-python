@@ -580,6 +580,13 @@ stated; package `channel_server`, binary `channel-server`.
 > Redis-only repair modes raise; the server path of `_schedule_channel`
 > is `enqueue_scheduled` + `set_meta(reconciled_at, reconcile_reason)`.
 > `iter_parked` / `iter_scheduled` take `page_size` (default 1000).
+> 22: the server reader validates ids client-side with
+> `ChannelId::parse`'s rule (MGETMETA rejects a whole batch on one bad
+> id) and sends at most 500 per command; after `channel_state` retries
+> run out the video scraper calls the new
+> `VideoScrapeQueue.return_to_queue` (Redis re-adds the in-flight
+> video; backlog-server lets the lease expire), never `mark(FAILED)`;
+> the RSS scraper keeps the channel's tier on `ChannelStateUnavailable`.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
