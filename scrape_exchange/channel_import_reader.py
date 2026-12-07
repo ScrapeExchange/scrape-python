@@ -3,8 +3,9 @@
 Yields one InputRecord per line and groups them into Batch objects.
 '''
 
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import BinaryIO, Callable, Iterable, Iterator, Literal
+from typing import BinaryIO, Literal
 
 from scrape_exchange.youtube.youtube_channel import YouTubeChannel
 
