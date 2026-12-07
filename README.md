@@ -145,9 +145,11 @@ RESP and `/metrics` listen on `CHANNEL_SERVER_LISTEN` and
 scrapers and Prometheus on other hosts can reach them. Host networking is
 used like the video server, so the ports are the listen addresses and no
 port mapping is needed. The server refuses a non-loopback listen without
-`CHANNEL_SERVER_PASSWORD`; point every client DSN at it with the same
-password. The data directory is mounted at `/data` and owned by uid 1002,
-like the video store.
+`CHANNEL_SERVER_PASSWORD`; an empty value counts as unset, so the server
+either refuses to start or runs open on loopback, never with an empty
+password. Point every client DSN at it with the same password. The data
+directory is mounted at `/data` and owned by uid 1002, like the video
+store.
 
 Nightly backup: set `CHANNEL_BACKUP_TARGET` (and `CHANNEL_DATA_DIR_HOST`)
 next to the video store's variables and `files/backlog-backup.sh` also
