@@ -534,6 +534,13 @@ stated; package `channel_server`, binary `channel-server`.
 > `last_not_found`) survive it, and `UNMARK`/`FORCE` clear
 > `unavailable_attempts` as their Lua does. `REAPSOFT` = read-only
 > `soft_due` scan (inline until Task 16) + commits of ≤ 1,000 channels.
+> 15 (caps, decided): full when delta ≥ 2 GiB or WAL ≥ 4 GiB; at full
+> NewWork gets `-BUSY store full` and POP `[30, []]`; Finish runs
+> from the reserve up to hard × 1.1, then every write is refused;
+> reads and Admin always run; soft caps = hard / 2 only drive merges.
+> `Request::kind()` is an exhaustive match. `Store::delta_bytes` is
+> kept per partition (O(partitions)), as admission reads it per
+> command.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
