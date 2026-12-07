@@ -17,7 +17,7 @@ Sources of field names:
 * the field arguments of the Lua scripts in that module.
 
 The scan is textual, so it cannot resolve a dict built at run time
-(``**fields``); those names are written literally somewhere else. A
+(``**fields``); such names are listed in ``RUNTIME_FIELDS``. A
 name it finds that is not a channel meta field is listed in
 ``SKIP_FIELDS`` with a comment.
 '''
@@ -43,6 +43,16 @@ SKIP_FIELDS: frozenset[str] = frozenset({
     # Written only to h: handle meta, which the design keeps in Redis;
     # an i: channel record has no such field (record.rs, top comment).
     'resolve_attempts',
+})
+
+# Names written only through dicts built at run time and passed as
+# ``set_meta(member, **fields)``, which the scan cannot resolve.
+RUNTIME_FIELDS: frozenset[str] = frozenset({
+    # tools/yt_channel_scrape.py:_count_meta and
+    # scrape_exchange/youtube/low_subs_recheck.py:_count_fields.
+    'subscriber_count',
+    'topic',
+    'view_count',
 })
 
 LUA_CALL_RE: re.Pattern[str] = re.compile(
@@ -411,6 +421,7 @@ def collect() -> tuple[list[str], list[str]]:
                 tree, {**constants, **module_constants},
             )
             fields |= _mark_extra_fields(tree)
+    fields |= RUNTIME_FIELDS
     fields -= SKIP_FIELDS
 
     record_text: str = RECORD_RS.read_text(encoding='utf-8')

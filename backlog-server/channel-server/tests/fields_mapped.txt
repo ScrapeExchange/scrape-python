@@ -29,3 +29,4 @@ ts
 unavailable_attempts
 video_count
 video_ids_enumerated_at
+view_count
