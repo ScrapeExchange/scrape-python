@@ -383,7 +383,7 @@ async def _zset_scores(
 
 
 async def _exists_meta(redis: Any, ids: Sequence[str]) -> list[bool]:
-    pipe = redis.pipeline(transaction=False)
+    pipe: Any = redis.pipeline(transaction=False)
     for channel_id in ids:
         pipe.exists(f'{META_KEY_PREFIX}i:{channel_id}')
     return [bool(value) for value in await pipe.execute()]
@@ -394,7 +394,7 @@ async def _parked_blocks(
 ) -> list[list[Any]]:
     '''For each end state, the raw record of each ID (``None`` if
     absent), one pipeline.'''
-    pipe = redis.pipeline(transaction=False)
+    pipe: Any = redis.pipeline(transaction=False)
     for state in TERMINAL_STATES:
         pipe.hmget(
             f'youtube:channel:{state}',
@@ -408,7 +408,7 @@ async def _meta_batch(
     now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> Batch:
     '''Rows for IDs whose meta hash exists.'''
-    pipe = redis.pipeline(transaction=False)
+    pipe: Any = redis.pipeline(transaction=False)
     for channel_id in ids:
         pipe.hgetall(f'{META_KEY_PREFIX}i:{channel_id}')
     pipe.hmget(TIERS_KEY, list(ids))
@@ -614,7 +614,7 @@ class Tally:
             ):
                 tier: int = int(row['tier'])
                 self.expected[f'tier:{tier}'] += 1
-                bucket = self.breakdown.setdefault(tier, {
+                bucket: dict[str, int] = self.breakdown.setdefault(tier, {
                     'in_zset': 0, 'no_zset': 0, 'zset_only': 0,
                 })
                 if 'zset_only' in conflicts:
@@ -702,7 +702,7 @@ async def export(
     Each batch is sent as it is built, so peak memory is one batch plus
     the counters and samples, not the whole store.
     '''
-    tiers = parse_channel_priority_queues(
+    tiers: list[Any] = parse_channel_priority_queues(
         settings.channel_priority_queues,
     )
     intervals: list[int] = [tier.interval_seconds for tier in tiers]
@@ -750,11 +750,11 @@ def main() -> int:
     queue_settings: ChannelScrapeQueueSettings = (
         ChannelScrapeQueueSettings()
     )
-    redis = redis_from_url(
+    redis: Any = redis_from_url(
         settings.redis_dsn, component='youtube-channel-export',
         decode_responses=True,
     )
-    server = redis_from_url(
+    server: Any = redis_from_url(
         settings.channel_server_dsn, component='youtube-channel-state',
         decode_responses=True, connect_retry=False,
     )

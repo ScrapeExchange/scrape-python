@@ -258,11 +258,11 @@ def main() -> int:
         _stamp(settings.cutover_at)
         if settings.cutover_at is not None else None
     )
-    redis = redis_from_url(
+    redis: Any = redis_from_url(
         settings.redis_dsn, component='youtube-channel-cleanup',
         decode_responses=True,
     )
-    server = redis_from_url(
+    server: Any = redis_from_url(
         settings.channel_server_dsn, component='youtube-channel-cleanup',
         decode_responses=True, connect_retry=False,
     )

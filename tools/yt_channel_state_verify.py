@@ -115,7 +115,7 @@ def _pairs(reply: Any) -> dict[str, Any]:
     pairs: dict[str, Any] = {}
     items: list[Any] = list(reply or [])
     for index in range(0, len(items) - 1, 2):
-        key = items[index]
+        key: Any = items[index]
         pairs[str(key)] = items[index + 1]
     return pairs
 
@@ -273,7 +273,9 @@ async def pop_release_sample_per_tier(
     problems: list[str] = []
     sampled: int = 0
     for tier in range(tiers):
-        popped = await _pop_tier(server, tier, batch)
+        popped: list[tuple[str, int, int]] = await _pop_tier(
+        server, tier, batch,
+    )
         for channel_id, got_tier, token in popped:
             sampled += 1
             try:
@@ -480,7 +482,7 @@ def main() -> int:
     report: dict[str, Any] = json.loads(
         settings.report.read_text(encoding='utf-8'),
     )
-    server = redis_from_url(
+    server: Any = redis_from_url(
         settings.channel_server_dsn, component='youtube-channel-verify',
         decode_responses=True, connect_retry=False,
     )
