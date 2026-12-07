@@ -216,7 +216,7 @@ async def prune_queue(
     report.queue_keys = list(tier_keys.values())
     # park_low_subs() -> exclude() drops the member from every key in
     # _key_queues, which only populate() normally fills.
-    queue._key_queues = list(tier_keys.values())
+    queue.use_queue_keys(list(tier_keys.values()))
 
     stop: bool = False
     for tier, key in tier_keys.items():

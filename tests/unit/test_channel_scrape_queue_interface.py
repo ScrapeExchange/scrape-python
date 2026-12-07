@@ -159,6 +159,165 @@ class TestIterScheduled(_QueueInterfaceTestBase):
         ])
 
 
+class TestPublicRedisHelpers(_QueueInterfaceTestBase):
+
+    async def test_num_tiers_matches_configured_tiers(self) -> None:
+        self.assertGreater(self.queue.num_tiers, 0)
+        self.assertEqual(
+            self.queue.num_tiers,
+            len(self.queue._tiers),
+        )
+
+    async def test_key_accessors(self) -> None:
+        self.assertEqual(
+            self.queue.scheduled_tier_key(2),
+            self.queue._k_scheduled(2),
+        )
+        self.assertEqual(
+            self.queue.scheduled_tier_keys(),
+            self.queue._k_all_scheduled(),
+        )
+        self.assertEqual(
+            self.queue.state_key(ChannelState.LOW_SUBS),
+            self.queue._k_state(ChannelState.LOW_SUBS),
+        )
+        self.assertEqual(
+            self.queue.unresolved_key(),
+            self.queue._k_unresolved(),
+        )
+
+    async def test_iter_key_members_yields_zset_and_hash(self) -> None:
+        await self.redis.zadd(
+            self.queue.scheduled_tier_key(0),
+            {'i:UCa': 100.5, 'i:UCb': 200.0},
+        )
+        await self.redis.hset(
+            self.queue.state_key(ChannelState.LOW_SUBS),
+            'i:UCc',
+            '',
+        )
+        zset: list[tuple[str, float | None]] = [
+            (member, score)
+            async for member, score in self.queue.iter_key_members(
+                self.queue.scheduled_tier_key(0),
+                'zset',
+                batch_size=10,
+            )
+        ]
+        self.assertEqual(sorted(zset), [
+            ('i:UCa', 100.5), ('i:UCb', 200.0),
+        ])
+        hashed: list[tuple[str, float | None]] = [
+            (member, score)
+            async for member, score in self.queue.iter_key_members(
+                self.queue.state_key(ChannelState.LOW_SUBS),
+                'hash',
+                batch_size=10,
+            )
+        ]
+        self.assertEqual(hashed, [('i:UCc', None)])
+
+    async def test_clear_all_keys_leaves_other_namespaces(self) -> None:
+        await self.redis.zadd(
+            self.queue.scheduled_tier_key(0), {'i:UCa': 1.0},
+        )
+        await self.redis.hset('rss:youtube:creators', 'UCa', 'a')
+        await self.queue.clear_all_keys()
+        self.assertFalse(await self.redis.exists(
+            self.queue.scheduled_tier_key(0),
+        ))
+        self.assertTrue(await self.redis.exists(
+            'rss:youtube:creators',
+        ))
+
+    async def test_scan_scheduled_tier_keys_sorted(self) -> None:
+        await self.redis.zadd(
+            self.queue.scheduled_tier_key(2), {'i:UCa': 1.0},
+        )
+        await self.redis.zadd(
+            self.queue.scheduled_tier_key(0), {'i:UCb': 1.0},
+        )
+        found: list[tuple[int, str]] = (
+            await self.queue.scan_scheduled_tier_keys(batch_size=10)
+        )
+        self.assertEqual(found, [
+            (0, self.queue.scheduled_tier_key(0)),
+            (2, self.queue.scheduled_tier_key(2)),
+        ])
+
+    async def test_backfill_scheduled_batch_dry_run_writes_nothing(
+        self,
+    ) -> None:
+        await self.queue.enqueue_scheduled(
+            'UCknown000000000000000000',
+            source='test',
+        )
+        added: int
+        known: int
+        added, known = await self.queue.backfill_scheduled_batch(
+            ['UCknown000000000000000000', 'UCnew00000000000000000000'],
+            [0, 1],
+            source='rss',
+            dry_run=True,
+        )
+        self.assertEqual((added, known), (1, 1))
+        self.assertFalse(await self.redis.exists(
+            self.queue._k_meta('i:UCnew00000000000000000000'),
+        ))
+
+    async def test_backfill_scheduled_batch_writes_tier_and_meta(
+        self,
+    ) -> None:
+        added: int
+        known: int
+        added, known = await self.queue.backfill_scheduled_batch(
+            ['UCnew00000000000000000000'],
+            [1],
+            source='rss',
+            dry_run=False,
+        )
+        self.assertEqual((added, known), (1, 0))
+        member: str = 'i:UCnew00000000000000000000'
+        self.assertEqual(
+            await self.redis.zscore(
+                self.queue.scheduled_tier_key(1), member,
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            await self.redis.hget(
+                self.queue._k_tiers(), 'UCnew00000000000000000000',
+            ),
+            '1',
+        )
+        meta: dict[str, str] = await self.queue.get_meta(member)
+        self.assertEqual(meta['state'], 'scheduled')
+        self.assertEqual(meta['source'], 'rss')
+
+    async def test_move_scheduled_member_preserves_score(self) -> None:
+        member: str = 'i:UCa'
+        await self.redis.zadd(
+            self.queue.scheduled_tier_key(2), {member: 123.5},
+        )
+        moved: float | None = await self.queue.move_scheduled_member(
+            2, 1, tier_field='UCa', new_tier=1, member=member,
+        )
+        self.assertEqual(moved, 123.5)
+        self.assertIsNone(await self.redis.zscore(
+            self.queue.scheduled_tier_key(2), member,
+        ))
+        self.assertEqual(
+            await self.redis.zscore(
+                self.queue.scheduled_tier_key(1), member,
+            ),
+            123.5,
+        )
+        self.assertEqual(
+            await self.redis.hget(self.queue._k_tiers(), 'UCa'),
+            '1',
+        )
+
+
 class TestAbcDeclaresInterface(unittest.TestCase):
 
     def test_abc_declares_interface(self) -> None:
@@ -180,6 +339,13 @@ class TestAbcDeclaresInterface(unittest.TestCase):
                 f'{name} is not abstract',
             )
         self.assertEqual(RedisChannelScrapeQueue.backend, 'redis')
+        self.assertIsInstance(
+            ChannelScrapeQueue.__dict__['num_tiers'], property,
+        )
+        self.assertTrue(
+            ChannelScrapeQueue.__dict__['num_tiers'].fget
+            .__isabstractmethod__,
+        )
 
 
 if __name__ == '__main__':

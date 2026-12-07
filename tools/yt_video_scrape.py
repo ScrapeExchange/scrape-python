@@ -86,7 +86,10 @@ from scrape_exchange.youtube.video_age import (
     mark_too_old,
     raise_if_too_old,
 )
-from scrape_exchange.youtube.low_subs_recheck import LOW_SUBS_RELEASED_KEY
+from scrape_exchange.youtube.low_subs_recheck import (
+    forget_low_subs_released,
+    read_low_subs_released,
+)
 from scrape_exchange.youtube.privacy import (
     ChannelPrivacyRecord,
     VideoPrivacyClass,
@@ -678,7 +681,7 @@ class _LowSubsVideoRecheck:
             for name in self.index.files_for_channel(channel_id):
                 ok = await self.handle(name, channel_id) and ok
             if self.apply and ok:
-                await self.redis.srem(LOW_SUBS_RELEASED_KEY, channel_id)
+                await forget_low_subs_released(self.redis, channel_id)
 
 
 async def recheck_low_subs_videos(
@@ -697,9 +700,7 @@ async def recheck_low_subs_videos(
         video_dir, redis, settings, index, apply=apply,
     )
     try:
-        recheck._released = set(
-            await redis.smembers(LOW_SUBS_RELEASED_KEY),
-        )
+        recheck._released = await read_low_subs_released(redis)
         index.start_scan()
         batch: list[str] = []
         directory: str

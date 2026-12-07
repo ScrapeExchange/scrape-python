@@ -5,8 +5,9 @@ A channel below ``CHANNEL_MIN_SUBSCRIBERS`` is parked in the terminal
 ``low_subs`` state and its files are kept on disk with the ``.low_subs``
 suffix. Channels grow, so the re-check fetches their current counts and
 moves the ones that are no longer tiny back into their regular tier.
-Channels it moves are added to :data:`LOW_SUBS_RELEASED_KEY`, where the
-video scraper's re-check mode picks them up to release their videos.
+Channels it moves are added to the queue's ``low_subs_released`` set,
+where the video scraper's re-check mode picks them up to release their
+videos.
 '''
 
 import asyncio
@@ -16,8 +17,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ..channel_scrape_queue import LOW_SUBS_RELEASED_KEY
-from ..channel_scrape_queue import ChannelState, RedisChannelScrapeQueue
+import redis.asyncio as aioredis
+
+from ..channel_scrape_queue import (
+    ChannelState,
+    RedisChannelScrapeQueue,
+    low_subs_released_key,
+)
 from .privacy import ChannelSize, classify_for_settings, parse_count
 from .settings import YouTubeScraperSettings
 from .youtube_channel import YouTubeChannel
@@ -25,19 +31,33 @@ from .youtube_channel import YouTubeChannel
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 __all__ = [
-    'LOW_SUBS_RELEASED_KEY',
     'BrowseResult',
     'LowSubsEntry',
     'RecheckAction',
     'RecheckSummary',
     'decide',
     'effective_count',
+    'forget_low_subs_released',
     'parse_low_subs_entries',
+    'read_low_subs_released',
     'recheck_low_subs_channels',
     'select_due',
 ]
 
 SECONDS_PER_DAY: float = 86400.0
+
+
+async def read_low_subs_released(redis: aioredis.Redis) -> set[str]:
+    '''The channel IDs the channel pass moved out of ``low_subs``.'''
+    raw: set[str] = await redis.smembers(low_subs_released_key())
+    return set(raw)
+
+
+async def forget_low_subs_released(
+    redis: aioredis.Redis, channel_id: str,
+) -> None:
+    '''Drop *channel_id* from the ``low_subs`` release set.'''
+    await redis.srem(low_subs_released_key(), channel_id)
 
 
 @dataclass
@@ -164,14 +184,14 @@ class RecheckSummary:
     topic: int = 0
     still_tiny: int = 0
     failed: int = 0
-    skipped_recent: int = 0
+    not_due: int = 0
 
     def line(self, apply: bool) -> str:
         return (
             f'recheck-low-subs: checked={self.checked} '
             f'requeued={self.requeued} topic={self.topic} '
             f'still_tiny={self.still_tiny} failed={self.failed} '
-            f'skipped_recent={self.skipped_recent} '
+            f'not_due={self.not_due} '
             f'dry_run={str(not apply).lower()}'
         )
 
@@ -281,18 +301,23 @@ async def recheck_low_subs_channels(
     '''Re-check the channels parked in ``low_subs`` that are due, and
     in *apply* mode move those that are no longer tiny back into their
     tier. In dry-run nothing is written.'''
-    entries: list[LowSubsEntry] = parse_low_subs_entries([
-        (member, record)
-        async for member, record in queue.iter_parked(
-            ChannelState.LOW_SUBS,
-        )
-    ])
-    due: list[LowSubsEntry]
-    summary: RecheckSummary = RecheckSummary()
-    due, summary.skipped_recent = select_due(
-        entries, now=now, recheck_after_days=recheck_after_days,
-        limit=limit,
+    if limit is not None:
+        n: int = limit
+    else:
+        counts: dict[ChannelState, int] = await queue.count_by_state()
+        n = counts.get(ChannelState.LOW_SUBS, 0)
+    pairs: list[tuple[str, dict[str, Any]]] = await queue.top_parked(
+        ChannelState.LOW_SUBS,
+        n,
+        checked_before=(
+            now - recheck_after_days * SECONDS_PER_DAY
+        ),
     )
+    entries: list[LowSubsEntry] = parse_low_subs_entries(pairs)
+    due: list[LowSubsEntry] = entries
+    summary: RecheckSummary = RecheckSummary()
+    if limit is None:
+        summary.not_due = max(n - len(entries), 0)
     semaphore: asyncio.Semaphore = asyncio.Semaphore(max(concurrency, 1))
 
     async def run(entry: LowSubsEntry) -> None:

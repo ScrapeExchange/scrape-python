@@ -1560,6 +1560,11 @@ class RedisCreatorQueue(CreatorQueue):
         self._claim_script: Any = None
         self._schedule_script: Any = None
 
+    def use_queue_keys(self, keys: list[str]) -> None:
+        '''Use *keys* as the tier queues for operations that must drop
+        a member from every queue without a preceding ``populate()``.'''
+        self._key_queues = list(keys)
+
     def _orphan_recovery_lock_key(self) -> str:
         return f'{self._key_prefix}:orphan_recovery_lock'
 

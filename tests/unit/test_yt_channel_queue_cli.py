@@ -96,6 +96,12 @@ class TestDispatcherStub(
         redis.aclose.assert_awaited_once()
 
 
+def _redis_of(queue: object) -> object:
+    '''The Redis client behind *queue*, for tests that drive a real
+    queue; mocked queues get whatever attribute the mock returns.'''
+    return getattr(queue, '_redis', None)
+
+
 class TestRetierCommand(
     unittest.IsolatedAsyncioTestCase,
 ):
@@ -167,7 +173,7 @@ class TestRetierCommand(
             patch('sys.stdout', out),
             patch('sys.stderr', err),
         ):
-            rc: int = await cmd_retier(ns, self.queue)
+            rc: int = await cmd_retier(ns, self.queue, self.redis)
 
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), '')
@@ -229,7 +235,7 @@ class TestRetierCommand(
             patch('sys.stdout', StringIO()),
             patch('sys.stderr', err),
         ):
-            rc: int = await cmd_retier(ns, self.queue)
+            rc: int = await cmd_retier(ns, self.queue, self.redis)
 
         self.assertEqual(rc, 0)
         setup_client.assert_not_awaited()
@@ -281,7 +287,7 @@ class TestRetierCommand(
             patch('sys.stdout', out),
             patch('sys.stderr', err),
         ):
-            rc: int = await cmd_retier(ns, self.queue)
+            rc: int = await cmd_retier(ns, self.queue, self.redis)
 
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), '')
@@ -338,7 +344,7 @@ class TestRetierCommand(
             patch('sys.stdout', out),
             patch('sys.stderr', err),
         ):
-            rc: int = await cmd_retier(ns, self.queue)
+            rc: int = await cmd_retier(ns, self.queue, self.redis)
 
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), '')
@@ -404,7 +410,7 @@ class TestRetierCommand(
             patch('sys.stdout', out),
             patch('sys.stderr', err),
         ):
-            rc: int = await cmd_retier(ns, self.queue)
+            rc: int = await cmd_retier(ns, self.queue, self.redis)
 
         self.assertEqual(rc, 0)
         self.assertIsNone(
@@ -469,7 +475,7 @@ class TestRetierCommand(
             patch('sys.stdout', out),
             patch('sys.stderr', err),
         ):
-            rc: int = await cmd_retier(ns, self.queue)
+            rc: int = await cmd_retier(ns, self.queue, self.redis)
 
         self.assertEqual(rc, 0)
         self.assertIsNone(
@@ -544,7 +550,7 @@ class TestRetierCommand(
             patch('sys.stdout', out),
             patch('sys.stderr', err),
         ):
-            rc: int = await cmd_retier(ns, self.queue)
+            rc: int = await cmd_retier(ns, self.queue, self.redis)
 
         self.assertEqual(rc, 0)
         self.assertEqual(out.getvalue(), '')
@@ -623,7 +629,7 @@ class TestCountCommand(
         )
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_count(ns, queue)
+            rc: int = await cmd_count(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         self.assertIn('45', out.getvalue())
 
@@ -638,7 +644,7 @@ class TestCountCommand(
         )
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_count(ns, queue)
+            rc: int = await cmd_count(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         self.assertIn('12', out.getvalue())
 
@@ -654,7 +660,7 @@ class TestCountCommand(
         )
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_count(ns, queue)
+            rc: int = await cmd_count(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         self.assertIn('50', out.getvalue())
 
@@ -675,7 +681,7 @@ class TestStatsCommand(
         out = StringIO()
         with patch('sys.stdout', out):
             rc: int = await cmd_stats(
-                argparse.Namespace(), queue,
+                argparse.Namespace(), queue, _redis_of(queue),
             )
         self.assertEqual(rc, 0)
         for s in ChannelState:
@@ -699,7 +705,7 @@ class TestShowCommand(
         ns = argparse.Namespace(key='@foo')
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_show(ns, queue)
+            rc: int = await cmd_show(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         self.assertIn('handle', out.getvalue())
         self.assertIn('scheduled', out.getvalue())
@@ -717,7 +723,7 @@ class TestShowCommand(
         ns = argparse.Namespace(key='@foo')
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_show(ns, queue)
+            rc: int = await cmd_show(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         self.assertIn(
             'created_at            1970-01-01 00:00:00 UTC',
@@ -733,7 +739,7 @@ class TestShowCommand(
         queue.get_meta.return_value = {}
         from tools.yt_channel_queue import cmd_show
         ns = argparse.Namespace(key='@nope')
-        rc: int = await cmd_show(ns, queue)
+        rc: int = await cmd_show(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 1)
 
 
@@ -764,7 +770,7 @@ class TestSearchCommand(
         )
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_search(ns, queue)
+            rc: int = await cmd_search(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         self.assertIn(
             'LinusTechTips', out.getvalue(),
@@ -789,7 +795,7 @@ class TestSearchCommand(
         )
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_search(ns, queue)
+            rc: int = await cmd_search(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         queue.search_meta.assert_awaited_once()
         kwargs = queue.search_meta.await_args.kwargs
@@ -815,7 +821,7 @@ class TestAddCommand(
             priority=False, source='cli',
         )
         rc: int = await cmd_add(
-            ns, queue, identity=identity,
+            ns, queue, _redis_of(queue), identity=identity,
         )
         self.assertEqual(rc, 0)
         queue.enqueue_scheduled.assert_awaited_once_with(
@@ -839,7 +845,7 @@ class TestAddCommand(
             priority=False, source='cli',
         )
         rc: int = await cmd_add(
-            ns, queue, identity=identity,
+            ns, queue, _redis_of(queue), identity=identity,
         )
         self.assertEqual(rc, 0)
         queue.enqueue_scheduled.assert_awaited_once_with(
@@ -860,7 +866,7 @@ class TestAddCommand(
             priority=True, source='cli',
         )
         rc: int = await cmd_add(
-            ns, queue, identity=identity,
+            ns, queue, _redis_of(queue), identity=identity,
         )
         self.assertEqual(rc, 0)
         queue.enqueue_unresolved.assert_awaited_once_with(
@@ -879,7 +885,7 @@ class TestRemoveCommand(
         ns = argparse.Namespace(
             keys=['@foo'], note='operator request',
         )
-        rc: int = await cmd_remove(ns, queue)
+        rc: int = await cmd_remove(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         queue.mark.assert_awaited_once()
         kwargs = queue.mark.await_args.kwargs
@@ -906,7 +912,7 @@ class TestMarkUnmarkCommands(
             note='manually reviewed',
             hard=False,
         )
-        rc: int = await cmd_mark(ns, queue)
+        rc: int = await cmd_mark(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         queue.mark.assert_awaited_once()
         kwargs = queue.mark.await_args.kwargs
@@ -929,7 +935,7 @@ class TestMarkUnmarkCommands(
             note=None,
             hard=True,
         )
-        rc: int = await cmd_mark(ns, queue)
+        rc: int = await cmd_mark(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         kwargs = queue.mark.await_args.kwargs
         self.assertEqual(
@@ -963,7 +969,7 @@ class TestMarkUnmarkCommands(
             '@bar\n'
         )
         with patch('sys.stdin', stdin):
-            rc: int = await cmd_mark(ns, queue)
+            rc: int = await cmd_mark(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         calls = queue.mark.await_args_list
         self.assertEqual(len(calls), 3)
@@ -993,7 +999,7 @@ class TestMarkUnmarkCommands(
             key='@foo', state='bogus_state',
             note=None, hard=False,
         )
-        rc: int = await cmd_mark(ns, queue)
+        rc: int = await cmd_mark(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 2)
         queue.mark.assert_not_called()
 
@@ -1014,7 +1020,7 @@ class TestMarkUnmarkCommands(
             key='UCXuqSBlHAE6Xw-yeJA0Tunw',
             to=None,
         )
-        rc: int = await cmd_unmark(ns, queue)
+        rc: int = await cmd_unmark(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         queue.unmark.assert_awaited_once_with(
             'i:UCXuqSBlHAE6Xw-yeJA0Tunw',
@@ -1039,7 +1045,7 @@ class TestRescrapeCommand(
             keys=['UCXuqSBlHAE6Xw-yeJA0Tunw'],
             mode='default',
         )
-        rc: int = await cmd_rescrape(ns, queue)
+        rc: int = await cmd_rescrape(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         queue.force_rescrape.assert_awaited_once_with(
             'i:UCXuqSBlHAE6Xw-yeJA0Tunw',
@@ -1061,7 +1067,7 @@ class TestRescrapeCommand(
             keys=['UCXuqSBlHAE6Xw-yeJA0Tunw'],
             mode='full',
         )
-        rc: int = await cmd_rescrape(ns, queue)
+        rc: int = await cmd_rescrape(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         queue.force_rescrape.assert_awaited_once_with(
             'i:UCXuqSBlHAE6Xw-yeJA0Tunw',
@@ -1083,7 +1089,7 @@ class TestRescrapeCommand(
             keys=['@veritasium'],
             mode='metadata',
         )
-        rc: int = await cmd_rescrape(ns, queue)
+        rc: int = await cmd_rescrape(ns, queue, _redis_of(queue))
         self.assertEqual(rc, 0)
         queue.force_rescrape.assert_awaited_once_with(
             'h:veritasium',
@@ -1103,7 +1109,7 @@ class TestRescrapeCommand(
             keys=['UCnone0000000000000000000'],
             mode='default',
         )
-        rc: int = await cmd_rescrape(ns, queue)
+        rc: int = await cmd_rescrape(ns, queue, _redis_of(queue))
         # Code 0 is fine for skip-with-warning; the
         # important thing is no queue mutation happened.
         self.assertEqual(rc, 0)
@@ -1125,7 +1131,7 @@ class TestRescrapeCommand(
                 '\n'
             ),
         ):
-            rc: int = await cmd_rescrape(ns, queue)
+            rc: int = await cmd_rescrape(ns, queue, _redis_of(queue))
 
         self.assertEqual(rc, 0)
         self.assertEqual(queue.force_rescrape.await_count, 2)
@@ -1156,7 +1162,7 @@ class TestRescrapeCommand(
         )
 
         with patch('sys.stdin', StringIO('@veritasium\n')):
-            rc: int = await cmd_rescrape(ns, queue)
+            rc: int = await cmd_rescrape(ns, queue, _redis_of(queue))
 
         self.assertEqual(rc, 0)
         self.assertEqual(queue.force_rescrape.await_count, 3)
@@ -1225,6 +1231,7 @@ class TestIngestSentinelsCommand(
             queue: AsyncMock = AsyncMock()
             result: int = await cmd_ingest_sentinels(
                 argparse.Namespace(directory=tmp), queue,
+                _redis_of(queue),
             )
             self.assertEqual(result, 0)
             self.assertEqual(queue.mark.await_count, 2)
@@ -1251,7 +1258,7 @@ class TestIngestSentinelsCommand(
             )
             ns = argparse.Namespace(directory=td)
             rc: int = await cmd_ingest_sentinels(
-                ns, queue,
+                ns, queue, _redis_of(queue),
             )
             self.assertEqual(rc, 0)
             self.assertEqual(
@@ -1289,7 +1296,7 @@ class TestIngestSentinelsCommand(
             )
             ns = argparse.Namespace(directory=td)
             rc: int = await cmd_ingest_sentinels(
-                ns, queue,
+                ns, queue, _redis_of(queue),
             )
             self.assertEqual(rc, 0)
             queue.mark.assert_awaited_once()
@@ -1354,7 +1361,7 @@ class TestImportCommand(
                 file=path, replace=False, merge=True,
             )
             rc: int = await cmd_import(
-                ns, queue, identity=identity,
+                ns, queue, _redis_of(queue), identity=identity,
             )
             self.assertEqual(rc, 0)
             # 'known' resolves → enqueue_scheduled
@@ -1411,7 +1418,7 @@ class TestImportSkipsKnown(
         out = StringIO()
         with patch('sys.stdout', out):
             rc: int = await cmd_import(
-                ns, self.queue, identity=identity,
+                ns, self.queue, self.redis, identity=identity,
             )
         self.assertEqual(rc, 0)
         return out.getvalue()
@@ -1561,7 +1568,7 @@ class TestAddSkipsKnown(
         )
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_add(ns, self.queue)
+            rc: int = await cmd_add(ns, self.queue, self.redis)
         self.assertEqual(rc, 0)
         return out.getvalue()
 
@@ -1690,7 +1697,7 @@ class TestBackfillRssCommand(
             'tools.yt_channel_queue.YtChannelQueueSettings',
             return_value=settings,
         ):
-            rc: int = await cmd_backfill_rss(ns, queue)
+            rc: int = await cmd_backfill_rss(ns, queue, _redis_of(queue))
 
         self.assertEqual(rc, 0)
         for cid, (_rss_tier, channel_tier) in (
@@ -1761,7 +1768,7 @@ class TestBackfillRssCommand(
             'tools.yt_channel_queue.YtChannelQueueSettings',
             return_value=settings,
         ):
-            rc: int = await cmd_backfill_rss(ns, queue)
+            rc: int = await cmd_backfill_rss(ns, queue, _redis_of(queue))
 
         self.assertEqual(rc, 0)
         self.assertEqual(
@@ -1783,14 +1790,7 @@ class TestBackfillRssCommand(
         from tools.yt_channel_queue import cmd_backfill_rss
 
         queue = AsyncMock()
-        queue._tiers = [object()]
-        queue._k_scheduled = (
-            lambda tier: f'youtube:channel:queue:scheduled:{tier}'
-        )
-        queue._k_state = (
-            lambda state: f'youtube:channel:{state.value}'
-        )
-        queue._tier_for_sub_count = lambda count: 0
+        queue.tier_for_sub_count = lambda count: 0
         queue._redis.hscan = AsyncMock(return_value=(
             0,
             {
@@ -1804,16 +1804,10 @@ class TestBackfillRssCommand(
             '1', 0.0, None,
             '2', None, 0.0,
         ])
-        presence_pipe = MagicMock()
-        group_size = 1 + len(ChannelState.terminal_states())
-        presence_pipe.execute = AsyncMock(return_value=(
-            [None] * group_size
-            + ['0'] + [0] * (group_size - 1)
-        ))
-        queue._redis.pipeline = MagicMock(side_effect=[
-            tier_pipe,
-            presence_pipe,
-        ])
+        queue._redis.pipeline = MagicMock(return_value=tier_pipe)
+        queue.backfill_scheduled_batch = AsyncMock(
+            return_value=(1, 1),
+        )
 
         ns = argparse.Namespace(
             batch_size=2,
@@ -1824,22 +1818,24 @@ class TestBackfillRssCommand(
         settings = SimpleNamespace(
             rss_priority_queues='1:1000000,24:0',
         )
+        out = StringIO()
         with patch(
             'tools.yt_channel_queue.YtChannelQueueSettings',
             return_value=settings,
-        ):
-            rc: int = await cmd_backfill_rss(ns, queue)
+        ), patch('sys.stdout', out):
+            rc: int = await cmd_backfill_rss(
+                ns, queue, _redis_of(queue),
+            )
 
         self.assertEqual(rc, 0)
         self.assertEqual(tier_pipe.zscore.call_count, 4)
-        self.assertEqual(presence_pipe.zscore.call_count, 2)
-        self.assertEqual(
-            presence_pipe.hexists.call_count,
-            2 * len(ChannelState.terminal_states()),
+        queue.backfill_scheduled_batch.assert_awaited_once_with(
+            ['UCa0000000000000000000ab', 'UCb0000000000000000000cd'],
+            [0, 0],
+            source='rss_backfill',
+            dry_run=True,
         )
-        tier_pipe.execute.assert_awaited_once()
-        presence_pipe.execute.assert_awaited_once()
-        queue._redis.eval.assert_not_called()
+        self.assertIn('added=1 already_known=1', out.getvalue())
 
     async def test_backfill_rss_executes_lua_batch(
         self,
@@ -1847,15 +1843,7 @@ class TestBackfillRssCommand(
         from tools.yt_channel_queue import cmd_backfill_rss
 
         queue = AsyncMock()
-        queue._tiers = [object(), object()]
-        queue._k_tiers = lambda: 'youtube:channel:tiers'
-        queue._k_scheduled = (
-            lambda tier: f'youtube:channel:queue:scheduled:{tier}'
-        )
-        queue._k_state = (
-            lambda state: f'youtube:channel:{state.value}'
-        )
-        queue._tier_for_sub_count = (
+        queue.tier_for_sub_count = (
             lambda count: 0 if count >= 1_000_000 else 1
         )
         queue._redis.hscan = AsyncMock(return_value=(
@@ -1865,7 +1853,6 @@ class TestBackfillRssCommand(
                 'UCb0000000000000000000cd': 'B',
             },
         ))
-        queue._redis.eval = AsyncMock(return_value=[2, 0])
         tier_pipe = MagicMock()
         tier_pipe.execute = AsyncMock(return_value=[
             '1', 0.0, None,
@@ -1873,6 +1860,9 @@ class TestBackfillRssCommand(
         ])
         queue._redis.pipeline = MagicMock(
             return_value=tier_pipe,
+        )
+        queue.backfill_scheduled_batch = AsyncMock(
+            return_value=(2, 0),
         )
 
         ns = argparse.Namespace(
@@ -1888,24 +1878,19 @@ class TestBackfillRssCommand(
             'tools.yt_channel_queue.YtChannelQueueSettings',
             return_value=settings,
         ):
-            rc: int = await cmd_backfill_rss(ns, queue)
+            rc: int = await cmd_backfill_rss(
+                ns, queue, _redis_of(queue),
+            )
 
         self.assertEqual(rc, 0)
-        queue._redis.eval.assert_awaited_once()
-        args = queue._redis.eval.await_args.args
-        self.assertEqual(args[2], 'youtube:channel:tiers')
+        queue.backfill_scheduled_batch.assert_awaited_once()
+        args = queue.backfill_scheduled_batch.await_args
         self.assertEqual(
-            args[3],
-            'youtube:channel:queue:scheduled:0',
+            args.args[0],
+            ['UCa0000000000000000000ab', 'UCb0000000000000000000cd'],
         )
-        self.assertEqual(
-            args[4],
-            'youtube:channel:queue:scheduled:1',
-        )
-        self.assertIn('UCa0000000000000000000ab', args)
-        self.assertIn('UCb0000000000000000000cd', args)
-        self.assertIn('0', args)
-        self.assertIn('1', args)
+        self.assertEqual(args.args[1], [0, 1])
+        self.assertFalse(args.kwargs['dry_run'])
 
     async def test_replace_clears_keys_first(
         self,
@@ -1934,7 +1919,7 @@ class TestBackfillRssCommand(
                 file=path, replace=True, merge=False,
             )
             rc: int = await cmd_import(
-                ns, queue, identity=identity,
+                ns, queue, _redis_of(queue), identity=identity,
             )
             self.assertEqual(rc, 0)
         finally:
@@ -1967,7 +1952,7 @@ class TestBackfillRssCommand(
                 file=path, replace=False, merge=True,
             )
             rc: int = await cmd_import(
-                ns, queue, identity=identity,
+                ns, queue, _redis_of(queue), identity=identity,
             )
             self.assertEqual(rc, 0)
             self.assertEqual(
@@ -2005,7 +1990,7 @@ class TestBackfillRssCommand(
                 file=path, replace=False, merge=True,
             )
             rc: int = await cmd_import(
-                ns, queue, identity=identity,
+                ns, queue, _redis_of(queue), identity=identity,
             )
             self.assertEqual(rc, 0)
             queue.enqueue_scheduled.assert_not_called()
@@ -2044,7 +2029,7 @@ class TestBackfillRssCommand(
                 file=path, replace=False, merge=True,
             )
             rc: int = await cmd_import(
-                ns, queue, identity=identity,
+                ns, queue, _redis_of(queue), identity=identity,
             )
             self.assertEqual(rc, 0)
             queue.enqueue_scheduled.assert_not_called()
@@ -2099,7 +2084,7 @@ class TestReconcileCommand(
         buf: io.StringIO = io.StringIO()
         with patch('sys.stdout', buf):
             rc: int = await cmd_reconcile(
-                self._ns(), self.queue,
+                self._ns(), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         # Plain-text mode mentions the drift class names
@@ -2114,7 +2099,7 @@ class TestReconcileCommand(
         buf: io.StringIO = io.StringIO()
         with patch('sys.stdout', buf):
             rc: int = await cmd_reconcile(
-                self._ns(json=True), self.queue,
+                self._ns(json=True), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         payload: dict = json_mod.loads(buf.getvalue())
@@ -2132,7 +2117,7 @@ class TestReconcileCommand(
         buf: io.StringIO = io.StringIO()
         with patch('sys.stdout', buf):
             await cmd_reconcile(
-                self._ns(json=True), self.queue,
+                self._ns(json=True), self.queue, self.redis,
             )
         payload: dict = json_mod.loads(buf.getvalue())
         self.assertEqual(
@@ -2157,7 +2142,7 @@ class TestReconcileCommand(
                     repair='rss-missing',
                     due_now=True,
                 ),
-                self.queue,
+                self.queue, self.redis,
             )
         payload: dict = json_mod.loads(buf.getvalue())
         self.assertFalse(payload['dry_run'])
@@ -2186,7 +2171,7 @@ class TestReconcileCommand(
             new=AsyncMock(),
         ) as scan, patch('sys.stdout', buf):
             rc: int = await cmd_reconcile(
-                self._ns(repair='rss-missing'), self.queue,
+                self._ns(repair='rss-missing'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         scan.assert_not_awaited()
@@ -2204,7 +2189,7 @@ class TestReconcileCommand(
         with patch('sys.stdout', buf):
             await cmd_reconcile(
                 self._ns(repair='rss-missing', json=True),
-                self.queue,
+                self.queue, self.redis,
             )
         payload: dict = json_mod.loads(buf.getvalue())
         self.assertFalse(payload['dry_run'])
@@ -2221,7 +2206,7 @@ class TestReconcileCommand(
                 self._ns(
                     repair='rss-missing', json=True, report=True,
                 ),
-                self.queue,
+                self.queue, self.redis,
             )
         payload: dict = json_mod.loads(buf.getvalue())
         self.assertEqual(payload['repaired']['rss-missing'], 1)
@@ -2238,7 +2223,7 @@ class TestReconcileCommand(
         await self._seed_rss_only_creator()
         buf: io.StringIO = io.StringIO()
         with patch('sys.stdout', buf):
-            await cmd_reconcile(self._ns(json=True), self.queue)
+            await cmd_reconcile(self._ns(json=True), self.queue, self.redis)
         payload: dict = json_mod.loads(buf.getvalue())
         self.assertTrue(payload['dry_run'])
         self.assertEqual(
@@ -2268,7 +2253,7 @@ class TestReconcileCommand(
         with patch('sys.stdout', io.StringIO()):
             await cmd_reconcile(
                 self._ns(repair='rss-seed'),
-                self.queue,
+                self.queue, self.redis,
             )
         label: str | None = await self.redis.hget(
             'rss:youtube:creators',
@@ -2303,7 +2288,7 @@ class TestReconcileCommand(
         with patch('sys.stdout', io.StringIO()):
             await cmd_reconcile(
                 self._ns(repair='rss-seed'),
-                self.queue,
+                self.queue, self.redis,
             )
         self.assertTrue(
             await self.redis.sismember(
@@ -2340,7 +2325,7 @@ class TestReconcileCommand(
         with patch('sys.stdout', io.StringIO()):
             await cmd_reconcile(
                 self._ns(repair='rss-suppress'),
-                self.queue,
+                self.queue, self.redis,
             )
         self.assertFalse(
             await self.redis.hexists(
@@ -2382,7 +2367,7 @@ class TestReconcileCommand(
         with patch('sys.stdout', io.StringIO()):
             await cmd_reconcile(
                 self._ns(repair='tier-placement'),
-                self.queue,
+                self.queue, self.redis,
             )
         self.assertIsNone(
             await self.redis.zscore(
@@ -2405,7 +2390,7 @@ class TestReconcileCommand(
         with patch('sys.stderr', buf):
             rc: int = await cmd_reconcile(
                 self._ns(repair='rss-missing', watch=True),
-                self.queue,
+                self.queue, self.redis,
             )
         self.assertEqual(rc, 2)
         self.assertIn('--watch cannot be combined', buf.getvalue())
@@ -2459,7 +2444,7 @@ class TestExportCommand(
             'sys.stderr', err,
         ):
             rc: int = await cmd_export(
-                self._ns('nonsense_state'), self.queue,
+                self._ns('nonsense_state'), self.queue, self.redis,
             )
         self.assertEqual(rc, 2)
         self.assertIn('unknown state', err.getvalue())
@@ -2485,7 +2470,7 @@ class TestExportCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export(
-                self._ns('not_found'), self.queue,
+                self._ns('not_found'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2541,7 +2526,7 @@ class TestExportCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export(
-                self._ns('scheduled'), self.queue,
+                self._ns('scheduled'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2570,7 +2555,7 @@ class TestExportCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export(
-                self._ns('scheduled', tier=1), self.queue,
+                self._ns('scheduled', tier=1), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2600,7 +2585,7 @@ class TestExportCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export(
-                self._ns('pending_resolution'), self.queue,
+                self._ns('pending_resolution'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2623,7 +2608,7 @@ class TestExportCommand(
         ):
             rc: int = await cmd_export(
                 self._ns('not_found', limit=2),
-                self.queue,
+                self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2637,7 +2622,7 @@ class TestExportCommand(
             'sys.stderr', err,
         ):
             rc: int = await cmd_export(
-                self._ns('not_found', tier=0), self.queue,
+                self._ns('not_found', tier=0), self.queue, self.redis,
             )
         self.assertEqual(rc, 2)
         self.assertIn(
@@ -2654,7 +2639,7 @@ class TestExportCommand(
         ):
             rc: int = await cmd_export(
                 self._ns('scheduled', tier=999),
-                self.queue,
+                self.queue, self.redis,
             )
         self.assertEqual(rc, 2)
         self.assertIn('--tier must be in', err.getvalue())
@@ -2675,7 +2660,7 @@ class TestExportCommand(
                     self._ns(
                         'not_found', output=path,
                     ),
-                    self.queue,
+                    self.queue, self.redis,
                 )
             self.assertEqual(rc, 0)
             with open(path, encoding='utf-8') as fh:
@@ -2742,7 +2727,7 @@ class TestExportRssCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export_rss(
-                self._ns('creators'), self.queue,
+                self._ns('creators'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2776,7 +2761,7 @@ class TestExportRssCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export_rss(
-                self._ns('suppressed'), self.queue,
+                self._ns('suppressed'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2805,7 +2790,7 @@ class TestExportRssCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export_rss(
-                self._ns('suppressed'), self.queue,
+                self._ns('suppressed'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2828,7 +2813,7 @@ class TestExportRssCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export_rss(
-                self._ns('tiers'), self.queue,
+                self._ns('tiers'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2859,7 +2844,7 @@ class TestExportRssCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export_rss(
-                self._ns('queue'), self.queue,
+                self._ns('queue'), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2886,7 +2871,7 @@ class TestExportRssCommand(
             'sys.stderr', StringIO(),
         ):
             rc: int = await cmd_export_rss(
-                self._ns('queue', tier=3), self.queue,
+                self._ns('queue', tier=3), self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2906,7 +2891,7 @@ class TestExportRssCommand(
         ):
             rc: int = await cmd_export_rss(
                 self._ns('creators', tier=0),
-                self.queue,
+                self.queue, self.redis,
             )
         self.assertEqual(rc, 2)
         self.assertIn(
@@ -2926,7 +2911,7 @@ class TestExportRssCommand(
         ):
             rc: int = await cmd_export_rss(
                 self._ns('creators', limit=2),
-                self.queue,
+                self.queue, self.redis,
             )
         self.assertEqual(rc, 0)
         rows: list[dict] = self._parse_jsonl(buf.getvalue())
@@ -2989,7 +2974,7 @@ class TestAddClassificationReport(
         from tools.yt_channel_queue import cmd_add
         buf: StringIO = StringIO()
         with patch('sys.stdout', buf):
-            rc: int = await cmd_add(ns, self.queue)
+            rc: int = await cmd_add(ns, self.queue, self.redis)
         self.assertEqual(rc, 0)
         out: str = buf.getvalue()
         self.assertIn('added 4 input(s):', out)
@@ -3027,7 +3012,7 @@ class TestAddClassificationReport(
         from tools.yt_channel_queue import cmd_add
         buf: StringIO = StringIO()
         with patch('sys.stdout', buf):
-            await cmd_add(ns, self.queue)
+            await cmd_add(ns, self.queue, self.redis)
         out: str = buf.getvalue()
         sched_idx: int = out.find('scheduled')
         nf_idx: int = out.find('not_found')
@@ -3048,7 +3033,7 @@ class TestAddClassificationReport(
         from tools.yt_channel_queue import cmd_add
         buf: StringIO = StringIO()
         with patch('sys.stdout', buf):
-            await cmd_add(ns, self.queue)
+            await cmd_add(ns, self.queue, self.redis)
         out: str = buf.getvalue()
         self.assertIn('new', out)
         self.assertNotIn('not_found', out)
@@ -3110,7 +3095,7 @@ class TestImportClassificationReport(
             from tools.yt_channel_queue import cmd_import
             buf: StringIO = StringIO()
             with patch('sys.stdout', buf):
-                rc: int = await cmd_import(ns, self.queue)
+                rc: int = await cmd_import(ns, self.queue, self.redis)
             self.assertEqual(rc, 0)
             out: str = buf.getvalue()
             self.assertIn('imported:', out)
@@ -3150,7 +3135,9 @@ class TestExportChannelHandleEnrichment(
         with patch('sys.stdout', buf), patch(
             'sys.stderr', StringIO(),
         ):
-            rc: int = await cmd_export(self._ns(state), self.queue)
+            rc: int = await cmd_export(
+                self._ns(state), self.queue, self.redis,
+            )
         self.assertEqual(rc, 0)
         return [
             json.loads(line)
@@ -3282,7 +3269,7 @@ class TestRequeueTopic(unittest.IsolatedAsyncioTestCase):
         from tools.yt_channel_queue import cmd_requeue_topic
         out = StringIO()
         with patch('sys.stdout', out):
-            rc: int = await cmd_requeue_topic(ns, self.queue)
+            rc: int = await cmd_requeue_topic(ns, self.queue, self.redis)
         self.assertEqual(rc, 0)
         return out.getvalue()
 
@@ -3491,7 +3478,7 @@ class TestRequeueTopic(unittest.IsolatedAsyncioTestCase):
             patch('sys.stdout', StringIO()),
             patch('sys.stderr', StringIO()),
         ):
-            rc: int = await cmd_retier(ns, self.queue)
+            rc: int = await cmd_retier(ns, self.queue, self.redis)
         self.assertEqual(rc, 0)
         # Five subscribers would otherwise be the zero-subscriber
         # catch-all (tier 5); a topic channel stays in tier 4.
