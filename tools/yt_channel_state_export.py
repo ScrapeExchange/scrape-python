@@ -103,6 +103,12 @@ SCAN_COUNT: int = 1000
 STATE_NAMES: frozenset[str] = frozenset(
     state.value for state in ChannelState
 )
+#: End states, in a stable order; their hashes hold the parked records.
+TERMINAL_STATES: tuple[str, ...] = tuple(
+    sorted(state.value for state in ChannelState.terminal_states())
+)
+#: Rows kept for the verify tool's field and privacy samples.
+SAMPLE_ROWS: int = 10_000
 
 
 class ChannelIdError(ValueError):
@@ -345,13 +351,15 @@ def validate_row(row: dict[str, Any]) -> None:
 
 
 @dataclass
-class StateSnapshot:
-    '''Everything the export reads from Redis.'''
+class Batch:
+    '''One streamed batch: rows with the conflict classes they hit.'''
 
-    meta: dict[str, dict[str, str]] = field(default_factory=dict)
-    parked: dict[str, dict[str, str]] = field(default_factory=dict)
-    tiers: dict[str, int] = field(default_factory=dict)
-    zsets: dict[str, dict[int, float]] = field(default_factory=dict)
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    conflicts: dict[str, list[str]] = field(default_factory=dict)
+
+
+def _text_or(value: Any) -> str:
+    return value if isinstance(value, str) else str(value)
 
 
 async def _scan_keys(redis: Any, match: str) -> AsyncIterator[str]:
@@ -359,58 +367,325 @@ async def _scan_keys(redis: Any, match: str) -> AsyncIterator[str]:
         yield key if isinstance(key, str) else key.decode()
 
 
-async def collect_state(
-    redis: Any, settings: ChannelScrapeQueueSettings,
-) -> StateSnapshot:
-    '''Read the meta hashes, end-state hashes, tier map and zsets.'''
-    snapshot: StateSnapshot = StateSnapshot()
+async def _zset_scores(
+    redis: Any, ids: Sequence[str], tier_count: int,
+) -> list[dict[int, float]]:
+    '''The scheduled score of each ID in each tier.'''
+    scores: list[dict[int, float]] = [{} for _ in ids]
+    for tier in range(tier_count):
+        pipe = redis.pipeline(transaction=False)
+        for channel_id in ids:
+            pipe.zscore(f'{SCHEDULED_KEY_PREFIX}{tier}', f'i:{channel_id}')
+        for index, score in enumerate(await pipe.execute()):
+            if score is not None:
+                scores[index][tier] = float(score)
+    return scores
+
+
+async def _exists_meta(redis: Any, ids: Sequence[str]) -> list[bool]:
+    pipe = redis.pipeline(transaction=False)
+    for channel_id in ids:
+        pipe.exists(f'{META_KEY_PREFIX}i:{channel_id}')
+    return [bool(value) for value in await pipe.execute()]
+
+
+async def _parked_blocks(
+    redis: Any, ids: Sequence[str],
+) -> list[list[Any]]:
+    '''For each end state, the raw record of each ID (``None`` if
+    absent), one pipeline.'''
+    pipe = redis.pipeline(transaction=False)
+    for state in TERMINAL_STATES:
+        pipe.hmget(
+            f'youtube:channel:{state}',
+            [f'i:{channel_id}' for channel_id in ids],
+        )
+    return [list(block or []) for block in await pipe.execute()]
+
+
+async def _meta_batch(
+    redis: Any, ids: Sequence[str], tier_count: int,
+    now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
+) -> Batch:
+    '''Rows for IDs whose meta hash exists.'''
+    pipe = redis.pipeline(transaction=False)
+    for channel_id in ids:
+        pipe.hgetall(f'{META_KEY_PREFIX}i:{channel_id}')
+    pipe.hmget(TIERS_KEY, list(ids))
+    results: list[Any] = await pipe.execute()
+    metas: list[dict[str, str]] = [
+        {_text_or(key): _text_or(value) for key, value in (meta or {}).items()}
+        for meta in results[:len(ids)]
+    ]
+    tier_values: list[Any] = list(results[-1] or [])
+    parked_blocks: list[list[Any]] = await _parked_blocks(redis, ids)
+    zsets: list[dict[int, float]] = await _zset_scores(
+        redis, ids, tier_count,
+    )
+    return _build_batch(
+        ids, metas, tier_values, parked_blocks, zsets,
+        now=now, tier_intervals=tier_intervals, tier_cutoffs=tier_cutoffs,
+    )
+
+
+async def _meta_pass(
+    redis: Any, tier_count: int, batch_size: int,
+    now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
+) -> AsyncIterator[Batch]:
+    ids: list[str] = []
     async for key in _scan_keys(redis, f'{META_KEY_PREFIX}i:*'):
-        member: str = f'i:{key.rsplit(":", 1)[-1]}'
-        snapshot.meta[member] = await redis.hgetall(key)
-    for state in sorted(ChannelState.terminal_states(),
-                        key=lambda item: item.value):
-        key = f'youtube:channel:{state.value}'
+        ids.append(key.rsplit(':', 1)[-1])
+        if len(ids) >= batch_size:
+            yield await _meta_batch(
+                redis, ids, tier_count, now, tier_intervals, tier_cutoffs,
+            )
+            ids = []
+    if ids:
+        yield await _meta_batch(
+            redis, ids, tier_count, now, tier_intervals, tier_cutoffs,
+        )
+
+
+async def _zset_pass(
+    redis: Any, tier_count: int, batch_size: int,
+) -> AsyncIterator[Batch]:
+    '''Rows for scheduled zset members with no meta hash.
+
+    Members that also sit in an end-state hash are left to the terminal
+    pass, and a member found in more than one zset is emitted by its
+    lowest tier only, so each channel is emitted once.
+    '''
+    for tier in range(tier_count):
+        ids: list[str] = []
+        async for member, _score in redis.zscan_iter(
+            f'{SCHEDULED_KEY_PREFIX}{tier}', count=SCAN_COUNT,
+        ):
+            text: str = _text_or(member)
+            if text.startswith('i:'):
+                ids.append(text[2:])
+            if len(ids) >= batch_size:
+                yield await _zset_batch(redis, ids, tier, tier_count)
+                ids = []
+        if ids:
+            yield await _zset_batch(redis, ids, tier, tier_count)
+
+
+async def _zset_batch(
+    redis: Any, ids: Sequence[str], tier: int, tier_count: int,
+) -> Batch:
+    has_meta: list[bool] = await _exists_meta(redis, ids)
+    parked_blocks: list[list[Any]] = await _parked_blocks(redis, ids)
+    zsets: list[dict[int, float]] = await _zset_scores(redis, ids, tier_count)
+    batch: Batch = Batch()
+    for index, channel_id in enumerate(ids):
+        if has_meta[index]:
+            continue
+        if min(zsets[index], default=tier) != tier:
+            continue
+        if any(
+            index < len(block) and block[index] is not None
+            for block in parked_blocks
+        ):
+            continue
+        row, conflicts = build_row(
+            f'i:{channel_id}', {}, {}, None, zsets[index], [], 0,
+        )
+        if row is not None:
+            batch.rows.append(row)
+            batch.conflicts[channel_id] = conflicts
+    return batch
+
+
+async def _terminal_pass(
+    redis: Any, tier_count: int, batch_size: int,
+) -> AsyncIterator[Batch]:
+    '''Rows for end-state hash members with no meta hash and no
+    scheduled entry.'''
+    for state in TERMINAL_STATES:
+        members: list[str] = []
+        raw_records: list[str] = []
         async for member, raw in redis.hscan_iter(
-            key, count=SCAN_COUNT,
+            f'youtube:channel:{state}', count=SCAN_COUNT,
         ):
-            member = member if isinstance(member, str) else member.decode()
-            raw = raw if isinstance(raw, str) else raw.decode()
-            snapshot.parked.setdefault(member, {})[state.value] = raw
-    for channel_id, tier_text in (await redis.hgetall(TIERS_KEY)).items():
-        channel_id = (
-            channel_id if isinstance(channel_id, str)
-            else channel_id.decode()
-        )
-        tier_text = (
-            tier_text if isinstance(tier_text, str)
-            else tier_text.decode()
-        )
-        if tier_text.lstrip('-').isdigit():
-            snapshot.tiers[channel_id] = int(tier_text)
-    for tier in range(len(parse_channel_priority_queues(
-        settings.channel_priority_queues,
-    ))):
-        key = f'{SCHEDULED_KEY_PREFIX}{tier}'
-        async for member, score in redis.zscan_iter(
-            key, count=SCAN_COUNT,
-        ):
-            member = member if isinstance(member, str) else member.decode()
-            snapshot.zsets.setdefault(member, {})[tier] = float(score)
-    return snapshot
+            text: str = _text_or(member)
+            raw_records.append(_text_or(raw))
+            members.append(text[2:] if text.startswith('i:') else text)
+            if len(members) >= batch_size:
+                yield await _terminal_batch(
+                    redis, state, members, raw_records, tier_count,
+                )
+                members, raw_records = [], []
+        if members:
+            yield await _terminal_batch(
+                redis, state, members, raw_records, tier_count,
+            )
 
 
-async def send_import(
-    server: Any, rows: list[dict[str, Any]], *, batch_size: int = 1000,
-) -> Any:
-    '''``IMPORT.BEGIN``, batched ``IMPORT.BATCH`` and ``IMPORT.END``.'''
-    await server.execute_command('CHANNEL.IMPORT.BEGIN')
-    for start in range(0, len(rows), batch_size):
-        chunk: list[dict[str, Any]] = rows[start:start + batch_size]
-        await server.execute_command(
-            'CHANNEL.IMPORT.BATCH',
-            *(json.dumps(row, sort_keys=True) for row in chunk),
+async def _terminal_batch(
+    redis: Any, state: str, members: list[str], raw_records: list[str],
+    tier_count: int,
+) -> Batch:
+    has_meta: list[bool] = await _exists_meta(redis, members)
+    zsets: list[dict[int, float]] = await _zset_scores(
+        redis, members, tier_count,
+    )
+    batch: Batch = Batch()
+    for index, channel_id in enumerate(members):
+        if has_meta[index] or zsets[index]:
+            continue
+        row, conflicts = build_row(
+            f'i:{channel_id}', {}, {state: raw_records[index]}, None, {}, [],
+            0,
         )
-    return await server.execute_command('CHANNEL.IMPORT.END')
+        if row is not None:
+            batch.rows.append(row)
+            batch.conflicts[channel_id] = conflicts
+    return batch
+
+
+def _build_batch(
+    ids: Sequence[str],
+    metas: list[dict[str, str]],
+    tier_values: list[Any],
+    parked_blocks: list[list[Any]],
+    zsets: list[dict[int, float]],
+    *,
+    now: int = 0,
+    tier_intervals: Sequence[int] | None = None,
+    tier_cutoffs: Sequence[int] | None = None,
+) -> Batch:
+    '''Rows for a batch whose meta, tier, parked and zset data is
+    already gathered.'''
+    batch: Batch = Batch()
+    for index, channel_id in enumerate(ids):
+        parked: dict[str, str] = {}
+        for position, state in enumerate(TERMINAL_STATES):
+            block: list[Any] = parked_blocks[position]
+            if index < len(block) and block[index] is not None:
+                parked[state] = _text_or(block[index])
+        tier_text: Any = (
+            tier_values[index] if index < len(tier_values) else None
+        )
+        tier_hash: int | None = None
+        if isinstance(tier_text, str) and tier_text.lstrip('-').isdigit():
+            tier_hash = int(tier_text)
+        row, conflicts = build_row(
+            f'i:{channel_id}', metas[index], parked, tier_hash,
+            zsets[index], list(tier_intervals or []), now,
+            tier_cutoffs=tier_cutoffs,
+        )
+        if row is None:
+            batch.conflicts[channel_id] = conflicts
+            continue
+        batch.rows.append(row)
+        batch.conflicts[channel_id] = conflicts
+    return batch
+
+
+@dataclass
+class Tally:
+    '''The report counters, kept while the rows stream away.'''
+
+    counts: Counter[str] = field(default_factory=Counter)
+    expected: Counter[str] = field(default_factory=Counter)
+    breakdown: dict[int, dict[str, int]] = field(default_factory=dict)
+    partitions: Counter[int] = field(default_factory=Counter)
+    quarantine: list[str] = field(default_factory=list)
+    rows: int = 0
+    field_sample: list[dict[str, Any]] = field(default_factory=list)
+    privacy_sample: list[dict[str, Any]] = field(default_factory=list)
+
+    def add(self, batch: Batch) -> None:
+        for channel_id, conflicts in batch.conflicts.items():
+            self.counts.update(conflicts)
+            if 'bad_id' in conflicts:
+                self.quarantine.append(f'i:{channel_id}')
+                self.counts['quarantined'] += 1
+        for row in batch.rows:
+            validate_row(row)
+            channel_id: str = str(row['id'])
+            conflicts: list[str] = batch.conflicts.get(channel_id, [])
+            self.rows += 1
+            self.counts['total'] += 1
+            self.counts[f'state:{row["state"]}'] += 1
+            self.expected[f'state:{row["state"]}'] += 1
+            if row['state'] == ChannelState.SCHEDULED.value and (
+                row['due'] is not None
+            ):
+                tier: int = int(row['tier'])
+                self.expected[f'tier:{tier}'] += 1
+                bucket = self.breakdown.setdefault(tier, {
+                    'in_zset': 0, 'no_zset': 0, 'zset_only': 0,
+                })
+                if 'zset_only' in conflicts:
+                    bucket['zset_only'] += 1
+                elif 'scheduled_without_zset' in conflicts:
+                    bucket['no_zset'] += 1
+                else:
+                    bucket['in_zset'] += 1
+            if row['state'] not in (
+                ChannelState.SCHEDULED.value,
+                ChannelState.PENDING_RESOLUTION.value,
+            ):
+                self._privacy(row)
+            if len(self.field_sample) < SAMPLE_ROWS:
+                self.field_sample.append(row)
+            self.partitions[partition_for(channel_id)] += 1
+
+    def _privacy(self, row: dict[str, Any]) -> None:
+        parked_counts: dict[str, int] = {
+            name: int(value)
+            for name, value in row['fields'].items()
+            if name.startswith('parked_')
+        }
+        if parked_counts and len(self.privacy_sample) < SAMPLE_ROWS:
+            self.privacy_sample.append({
+                'id': row['id'],
+                'meta_subscriber_count': row['fields'].get('subscriber_count'),
+                'meta_view_count': row['fields'].get('view_count'),
+                'parked_subscriber_count': parked_counts.get(
+                    'parked_subscriber_count',
+                ),
+                'parked_view_count': parked_counts.get('parked_view_count'),
+                'topic': row['fields'].get('topic'),
+            })
+
+    def report(self, dry_run: bool) -> dict[str, Any]:
+        return {
+            'rows': self.rows,
+            'counts': dict(sorted(self.counts.items())),
+            'expected': {
+                'rows': self.rows,
+                **dict(sorted(self.expected.items())),
+            },
+            'tier_breakdown': {
+                str(tier): bucket
+                for tier, bucket in sorted(self.breakdown.items())
+            },
+            'quarantine': self.quarantine,
+            'partitions': {
+                str(part): count
+                for part, count in sorted(self.partitions.items())
+            },
+            'field_sample': self.field_sample,
+            'privacy_sample': self.privacy_sample,
+            'dry_run': dry_run,
+        }
+
+
+async def _batches(
+    redis: Any, tier_count: int, batch_size: int,
+    tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
+    now: int,
+) -> AsyncIterator[Batch]:
+    async for batch in _meta_pass(
+        redis, tier_count, batch_size, now, tier_intervals, tier_cutoffs,
+    ):
+        yield batch
+    async for batch in _zset_pass(redis, tier_count, batch_size):
+        yield batch
+    async for batch in _terminal_pass(redis, tier_count, batch_size):
+        yield batch
 
 
 async def export(
@@ -422,114 +697,35 @@ async def export(
     batch_size: int = 1000,
     now: int | None = None,
 ) -> dict[str, Any]:
-    '''Build the rows, send them unless *dry_run*, return the report.'''
-    snapshot: StateSnapshot = await collect_state(redis, settings)
+    '''Stream the rows into the server, unless *dry_run*, and report.
+
+    Each batch is sent as it is built, so peak memory is one batch plus
+    the counters and samples, not the whole store.
+    '''
     tiers = parse_channel_priority_queues(
         settings.channel_priority_queues,
     )
-    intervals: list[int] = [
-        tier.interval_seconds for tier in tiers
-    ]
+    intervals: list[int] = [tier.interval_seconds for tier in tiers]
     cutoffs: list[int] = [tier.min_subscribers for tier in tiers]
     stamp: int = int(time.time()) if now is None else now
-    members: list[str] = sorted(
-        set(snapshot.meta) | set(snapshot.parked) | set(snapshot.zsets),
-    )
-    counts: Counter[str] = Counter()
-    expected: Counter[str] = Counter()
-    breakdown: dict[int, dict[str, int]] = {}
-    quarantine: list[str] = []
-    partitions: Counter[int] = Counter()
-    rows: list[dict[str, Any]] = []
-    privacy: list[dict[str, Any]] = []
-    for member in members:
-        channel_id: str = member[2:] if member.startswith('i:') else member
-        row, conflicts = build_row(
-            member,
-            snapshot.meta.get(member, {}),
-            snapshot.parked.get(member, {}),
-            snapshot.tiers.get(channel_id),
-            snapshot.zsets.get(member, {}),
-            intervals,
-            stamp,
-            tier_cutoffs=cutoffs,
-        )
-        counts.update(conflicts)
-        if row is None:
-            if 'bad_id' in conflicts:
-                quarantine.append(member)
-                counts['quarantined'] += 1
-            continue
-        validate_row(row)
-        rows.append(row)
-        counts['total'] += 1
-        counts[f'state:{row["state"]}'] += 1
-        expected[f'state:{row["state"]}'] += 1
-        if row['state'] == ChannelState.SCHEDULED.value and (
-            row['due'] is not None
-        ):
-            tier: int = int(row['tier'])
-            expected[f'tier:{tier}'] += 1
-            bucket = breakdown.setdefault(tier, {
-                'in_zset': 0, 'no_zset': 0, 'zset_only': 0,
-            })
-            if 'zset_only' in conflicts:
-                bucket['zset_only'] += 1
-            elif 'scheduled_without_zset' in conflicts:
-                bucket['no_zset'] += 1
-            else:
-                bucket['in_zset'] += 1
-        if row['state'] not in (
-            ChannelState.SCHEDULED.value,
-            ChannelState.PENDING_RESOLUTION.value,
-        ):
-            parked_counts: dict[str, int] = {
-                name: int(value)
-                for name, value in row['fields'].items()
-                if name.startswith('parked_')
-            }
-            if parked_counts:
-                privacy.append({
-                    'id': row['id'],
-                    'meta_subscriber_count': row['fields'].get(
-                        'subscriber_count',
-                    ),
-                    'meta_view_count': row['fields'].get('view_count'),
-                    'parked_subscriber_count': parked_counts.get(
-                        'parked_subscriber_count',
-                    ),
-                    'parked_view_count': parked_counts.get(
-                        'parked_view_count',
-                    ),
-                    'topic': row['fields'].get('topic'),
-                })
-        partitions[partition_for(str(row['id']))] += 1
-    report: dict[str, Any] = {
-        'rows': len(rows),
-        'counts': dict(sorted(counts.items())),
-        'expected': {
-            'rows': len(rows),
-            **dict(sorted(expected.items())),
-        },
-        'tier_breakdown': {
-            str(tier): bucket
-            for tier, bucket in sorted(breakdown.items())
-        },
-        'quarantine': quarantine,
-        'partitions': {
-            str(part): count for part, count in sorted(partitions.items())
-        },
-        'field_sample': rows[:: max(1, len(rows) // 10_000)][:10_000],
-        'privacy_sample': privacy[:10_000],
-        'dry_run': dry_run,
-    }
-    if not dry_run and rows:
-        reply: Any = await send_import(
-            server, rows, batch_size=batch_size,
-        )
-        report['server'] = (
-            reply if isinstance(reply, dict) else repr(reply)
-        )
+    tally: Tally = Tally()
+    reply: Any = None
+    if not dry_run:
+        await server.execute_command('CHANNEL.IMPORT.BEGIN')
+    async for batch in _batches(
+        redis, len(tiers), batch_size, intervals, cutoffs, stamp,
+    ):
+        tally.add(batch)
+        if not dry_run and batch.rows:
+            await server.execute_command(
+                'CHANNEL.IMPORT.BATCH',
+                *(json.dumps(row, sort_keys=True) for row in batch.rows),
+            )
+    if not dry_run:
+        reply = await server.execute_command('CHANNEL.IMPORT.END')
+    report: dict[str, Any] = tally.report(dry_run)
+    if reply is not None:
+        report['server'] = reply if isinstance(reply, dict) else repr(reply)
     return report
 
 

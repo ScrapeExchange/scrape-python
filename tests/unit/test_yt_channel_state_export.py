@@ -1,11 +1,10 @@
 '''Unit tests for the channel state export tool (migration step 2).'''
 
 import json
-import time
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis.aioredis
 
@@ -20,6 +19,19 @@ MEMBER_A: str = f'i:{ID_A}'
 MEMBER_B: str = f'i:{ID_B}'
 MEMBER_C: str = f'i:{ID_C}'
 NOW: int = 1_800_000_000
+
+
+def _encode(value: int) -> str:
+    '''A valid channel ID for *value* (the inverse of decode).'''
+    out: str = 'UC'
+    rest: int = value >> 2
+    payload: list[str] = []
+    for _ in range(21):
+        payload.append(export.ALPHABET[rest & 0x3F])
+        rest >>= 6
+    return out + ''.join(reversed(payload)) + export.ALPHABET[
+        (value & 3) << 4
+    ]
 
 
 def _build(
@@ -225,9 +237,9 @@ class RowSchemaTest(unittest.TestCase):
         self.assertLess(expected, 256)
 
 
-class CollectStateTest(unittest.IsolatedAsyncioTestCase):
+class StreamingExportTest(unittest.IsolatedAsyncioTestCase):
 
-    async def test_collects_meta_parked_tiers_and_zsets(self) -> None:
+    async def test_streams_meta_parked_tiers_and_zsets(self) -> None:
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         self.addCleanup(redis.aclose)
         settings = ChannelScrapeQueueSettings(
@@ -236,7 +248,7 @@ class CollectStateTest(unittest.IsolatedAsyncioTestCase):
         await redis.hset(
             f'youtube:channel:meta:{MEMBER_A}', mapping={'state': 'scheduled'},
         )
-        await redis.hset(f'youtube:channel:tiers', ID_A, '1')
+        await redis.hset('youtube:channel:tiers', ID_A, '1')
         await redis.zadd(
             'youtube:channel:queue:scheduled:1', {MEMBER_A: 500.0},
         )
@@ -244,14 +256,62 @@ class CollectStateTest(unittest.IsolatedAsyncioTestCase):
             'youtube:channel:low_subs', MEMBER_B,
             json.dumps({'subscriber_count': 5}),
         )
-        state = await export.collect_state(redis, settings)
-        self.assertIn(MEMBER_A, state.meta)
-        self.assertEqual(state.tiers[ID_A], 1)
-        self.assertEqual(state.zsets[MEMBER_A], {1: 500.0})
-        self.assertEqual(
-            state.parked[MEMBER_B]['low_subs'],
-            json.dumps({'subscriber_count': 5}),
+        server = MagicMock()
+        server.execute_command = AsyncMock()
+        report = await export.export(
+            settings, redis=redis, server=server, batch_size=1,
         )
+        self.assertEqual(report['rows'], 2)
+        self.assertEqual(report['counts']['state:scheduled'], 1)
+        self.assertEqual(report['counts']['state:low_subs'], 1)
+        # One BEGIN, one BATCH per non-empty batch, one END.
+        calls = [
+            call.args[0]
+            for call in server.execute_command.await_args_list
+        ]
+        self.assertEqual(calls[0], 'CHANNEL.IMPORT.BEGIN')
+        self.assertEqual(calls[-1], 'CHANNEL.IMPORT.END')
+        self.assertEqual(calls.count('CHANNEL.IMPORT.BATCH'), 2)
+        rows = {
+            json.loads(call.args[1])['id']
+            for call in server.execute_command.await_args_list
+            if call.args[0] == 'CHANNEL.IMPORT.BATCH'
+        }
+        self.assertEqual(rows, {ID_A, ID_B})
+
+    async def test_memory_stays_bounded(self) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        settings = ChannelScrapeQueueSettings(
+            channel_priority_queues='7:0,0:0',
+        )
+        for index in range(5):
+            channel_id = _encode(index)
+            await redis.hset(
+                f'youtube:channel:meta:i:{channel_id}',
+                mapping={'state': 'scheduled'},
+            )
+            await redis.zadd(
+                'youtube:channel:queue:scheduled:1',
+                {f'i:{channel_id}': 500.0},
+            )
+        server = MagicMock()
+        server.execute_command = AsyncMock()
+        batches: list[int] = []
+        original = export._meta_batch
+
+        async def counting_batch(*args: Any, **kwargs: Any) -> Any:
+            batch = await original(*args, **kwargs)
+            batches.append(len(batch.rows))
+            return batch
+
+        with patch.object(export, '_meta_batch', counting_batch):
+            report = await export.export(
+                settings, redis=redis, server=server, batch_size=2,
+            )
+        self.assertEqual(report['rows'], 5)
+        self.assertEqual(max(batches), 2)
+        self.assertEqual(len(batches), 3)
 
     async def test_dry_run_sends_no_import(self) -> None:
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
