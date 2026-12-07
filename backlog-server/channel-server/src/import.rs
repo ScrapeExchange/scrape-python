@@ -61,6 +61,10 @@ pub struct ImportState {
     pub spill: Vec<File>,
     /// Rows accepted so far over every batch.
     pub rows: u64,
+    /// The earliest non-zero `due` accepted so far. `END` starts the
+    /// schedule's cursor at its hour, so the files depend only on the
+    /// rows and the first pop does not walk empty hours from 1970.
+    pub min_due: Option<u32>,
 }
 
 /// One validated row, ready to spool.
@@ -90,7 +94,11 @@ pub(crate) fn begin(owner: &mut Owner) -> Value {
             return error_reply(format!("import directory: {err}"));
         }
     };
-    owner.set_import(ImportState { spill, rows: 0 });
+    owner.set_import(ImportState {
+        spill,
+        rows: 0,
+        min_due: None,
+    });
     ok_reply()
 }
 
@@ -114,6 +122,11 @@ pub(crate) fn batch(owner: &mut Owner, rows: &[String], tiers: u8) -> Value {
         }
     }
     state.rows = state.rows.saturating_add(prepared.len() as u64);
+    for due in prepared.iter().filter_map(|row| row.due) {
+        if due != 0 {
+            state.min_due = Some(state.min_due.map_or(due, |m| m.min(due)));
+        }
+    }
     Value::Int(i64::try_from(state.rows).unwrap_or(i64::MAX))
 }
 
@@ -124,6 +137,7 @@ pub(crate) fn end(owner: &mut Owner, now: u32) -> Value {
     let Some(state) = owner.take_import() else {
         return error_reply("no import in progress");
     };
+    let min_due: Option<u32> = state.min_due;
     drop(state);
     let dir: PathBuf = owner.store.dir().to_path_buf();
     let spool: PathBuf = dir.join(IMPORT_DIR);
@@ -131,86 +145,59 @@ pub(crate) fn end(owner: &mut Owner, now: u32) -> Value {
         let _ = fs::remove_dir_all(&spool);
         return error_reply("store not empty");
     }
-    let rows: u64 = match publish(owner, &spool, &dir, now) {
-        Ok(rows) => rows,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&spool);
-            return error_reply(err);
-        }
-    };
+    let result: Result<u64, String> =
+        publish(owner, &spool, &dir, now, min_due);
+    let _ = fs::remove_dir_all(&spool);
+    // Reopen either way: after a success RAM must follow the published
+    // files; after a failure `cleanup` removed every file the import
+    // wrote, and the reopen drops schedule handles into deleted files.
     if let Err(err) = owner.reopen(now) {
         return error_reply(format!("reopen after import failed: {err}"));
     }
-    counts_reply(owner, rows)
+    match result {
+        Ok(rows) => counts_reply(owner, rows),
+        Err(err) => error_reply(err),
+    }
 }
 
-/// Write generation 1, the schedule files and `MANIFEST`; return the
-/// accepted row count.
+/// Write generation 1 and the schedule one partition at a time, so
+/// peak memory is one partition's rows, then the manifest last: until
+/// it is written, a crash leaves an empty store (`Store::open` deletes
+/// unpublished generations).
 fn publish(
     owner: &mut Owner,
     spool: &Path,
     dir: &Path,
     now: u32,
+    min_due: Option<u32>,
 ) -> Result<u64, String> {
-    let mut per_partition: Vec<Vec<PreparedRow>> =
-        Vec::with_capacity(PARTITIONS);
-    let mut total: u64 = 0;
-    for partition in 0..PARTITIONS {
-        let mut rows: Vec<PreparedRow> =
-            read_spill(&spill_path(spool, partition as u8))
-                .map_err(|err| format!("reading the import spool: {err}"))?;
-        rows.sort_by_key(|row| row.id);
-        for pair in rows.windows(2) {
-            if pair[0].id == pair[1].id {
-                return Err(format!("duplicate id {}", pair[0].id));
-            }
-        }
-        total += rows.len() as u64;
-        per_partition.push(rows);
-    }
     let last_lsn: u64 = owner.store.next_lsn().saturating_sub(1);
     let pacer: Arc<Pacer> = Pacer::new(WritePacing::default());
-    let mut written: Vec<u8> = Vec::new();
-    for (partition, rows) in per_partition.iter().enumerate() {
-        if rows.is_empty() {
-            continue;
-        }
-        let p: u8 = u8::try_from(partition).expect("a partition number fits");
-        let items = rows.iter().map(|row| {
-            let blobs: Option<Blobs> =
-                (!row.blobs.is_empty()).then(|| row.blobs.clone());
-            (row.id, row.rec, blobs)
-        });
-        if let Err(err) = write_generation(dir, p, 1, last_lsn, items, &pacer) {
-            cleanup(dir, &written);
-            return Err(format!("writing partition {p}: {err}"));
-        }
-        written.push(p);
-    }
     let tiers: u8 = owner.config().tiers;
     let schedule_config: ScheduleConfig = ScheduleConfig {
         tiers,
         ..ScheduleConfig::default()
     };
+    let start: u32 = min_due.unwrap_or(now);
     let mut schedule: Schedule =
-        match Schedule::open(dir, &[], schedule_config, 0) {
-            Ok(schedule) => schedule,
+        Schedule::open(dir, &[], schedule_config, start)
+            .map_err(|err| format!("opening the import schedule: {err}"))?;
+    let mut written: Vec<u8> = Vec::new();
+    let mut total: u64 = 0;
+    for partition in 0..PARTITIONS {
+        let p: u8 = u8::try_from(partition).expect("a partition number fits");
+        let outcome: Result<u64, String> =
+            publish_partition(dir, spool, p, last_lsn, &pacer, &mut schedule);
+        match outcome {
+            Ok(0) => {}
+            Ok(rows) => {
+                written.push(p);
+                total += rows;
+            }
             Err(err) => {
                 cleanup(dir, &written);
-                return Err(format!("opening the import schedule: {err}"));
+                return Err(err);
             }
-        };
-    let mut all: Vec<&PreparedRow> = per_partition.iter().flatten().collect();
-    all.sort_by_key(|row| row.id);
-    for row in all {
-        let Some(due) = row.due else {
-            continue;
-        };
-        if let Err(err) =
-            schedule.add(row.rec.tier, row.id, due, row.rec.sched_seq, 0)
-        {
-            cleanup(dir, &written);
-            return Err(format!("writing the import schedule: {err}"));
         }
     }
     let mut live = |_: ChannelId, _: u8, _: u32, _: u32| true;
@@ -222,6 +209,7 @@ fn publish(
             return Err(format!("rewriting the import schedule: {err}"));
         }
     };
+    drop(schedule);
     let mut manifest: Manifest = Manifest::empty(usize::from(tiers));
     for p in &written {
         manifest.partitions[usize::from(*p)] = PartitionRef {
@@ -240,14 +228,62 @@ fn publish(
     Ok(total)
 }
 
-/// Remove generation 1 files written before a failure, so nothing is
-/// published.
+/// Read, sort and check one partition's spool, write its generation 1
+/// and add its queued rows to the schedule. Returns the row count.
+fn publish_partition(
+    dir: &Path,
+    spool: &Path,
+    p: u8,
+    last_lsn: u64,
+    pacer: &Arc<Pacer>,
+    schedule: &mut Schedule,
+) -> Result<u64, String> {
+    let mut rows: Vec<PreparedRow> = read_spill(&spill_path(spool, p))
+        .map_err(|err| format!("reading the import spool: {err}"))?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    rows.sort_by_key(|row| row.id);
+    for pair in rows.windows(2) {
+        if pair[0].id == pair[1].id {
+            return Err(format!("duplicate id {}", pair[0].id));
+        }
+    }
+    let items = rows.iter().map(|row| {
+        let blobs: Option<Blobs> =
+            (!row.blobs.is_empty()).then(|| row.blobs.clone());
+        (row.id, row.rec, blobs)
+    });
+    write_generation(dir, p, 1, last_lsn, items, pacer)
+        .map_err(|err| format!("writing partition {p}: {err}"))?;
+    for row in &rows {
+        let Some(due) = row.due else {
+            continue;
+        };
+        if let Err(err) =
+            schedule.add(row.rec.tier, row.id, due, row.rec.sched_seq, 0)
+        {
+            remove_partition(dir, p);
+            return Err(format!("writing the import schedule: {err}"));
+        }
+    }
+    Ok(rows.len() as u64)
+}
+
+/// Undo a failed `END`: the generation files written so far and every
+/// schedule file (the store was empty, so all of `sched/` is the
+/// import's).
 fn cleanup(dir: &Path, written: &[u8]) {
     for p in written {
-        let part: PathBuf = dir.join(format!("p{p:02x}"));
-        for stem in GENERATION_FILES {
-            let _ = fs::remove_file(part.join(format!("{stem}.00000001")));
-        }
+        remove_partition(dir, *p);
+    }
+    let _ = fs::remove_dir_all(dir.join("sched"));
+}
+
+fn remove_partition(dir: &Path, p: u8) {
+    let part: PathBuf = dir.join(format!("p{p:02x}"));
+    for stem in GENERATION_FILES {
+        let _ = fs::remove_file(part.join(format!("{stem}.00000001")));
     }
 }
 
@@ -286,6 +322,12 @@ fn parse_row(text: &str, tiers: u8) -> Result<PreparedRow, String> {
     let state: State = parse_state(&map, id)?;
     let tier: u8 = parse_tier(&map, id, tiers)?;
     let due: Option<u32> = parse_due(&map, id)?;
+    if due.is_some() && state != State::Scheduled {
+        return Err(format!(
+            "due for {id} needs state scheduled, not {}",
+            state.name()
+        ));
+    }
     let mut rec: Record = Record {
         state,
         tier,

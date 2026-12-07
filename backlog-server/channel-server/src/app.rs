@@ -439,7 +439,7 @@ type ScanReady = (oneshot::Sender<Value>, ScanJob);
 /// recovery; the process aborts, as PostgreSQL does on an fsync
 /// failure, so the container's restart policy brings it back and
 /// nothing has been acknowledged that is not durable.
-fn fatal_sync(err: &crate::store::StoreError) -> ! {
+pub(crate) fn fatal_sync(err: &crate::store::StoreError) -> ! {
     error!(error = %err, "group-commit fsync failed; aborting");
     std::process::abort()
 }

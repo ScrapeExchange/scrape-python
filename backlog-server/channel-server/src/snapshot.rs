@@ -81,8 +81,10 @@ pub(crate) fn handle(owner: &mut Owner) -> Value {
     if free < owner.disk_reserve_bytes() {
         return error_reply("disk reserve");
     }
+    // A failed group-commit fsync is fatal here exactly as in the
+    // owner loop: RAM must never run ahead of disk.
     if let Err(err) = owner.store.sync_pending() {
-        return error_reply(err);
+        crate::app::fatal_sync(&err);
     }
     if let Err(err) = owner.checkpoint() {
         return error_reply(err);

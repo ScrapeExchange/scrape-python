@@ -196,6 +196,9 @@ impl Owner {
         fresh.free_space = Arc::clone(&self.free_space);
         fresh.disk_reserve_bytes = self.disk_reserve_bytes;
         fresh.busy_replies = self.busy_replies;
+        // A fresh store opens in `Immediate`; keep the server's
+        // group-commit mode.
+        fresh.store.set_sync_mode(self.store.sync_mode());
         fresh.views_dirty = true;
         *self = fresh;
         Ok(())

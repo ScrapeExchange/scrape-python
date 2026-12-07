@@ -377,4 +377,80 @@ mod tests {
         ));
         assert!(matches!(end(&mut owner), Value::Map(_)));
     }
+
+    /// Two ids whose partitions are ordered: `END` writes the first
+    /// before it reads the second.
+    fn ordered_ids() -> (u128, u128) {
+        let part = |n: u128| crate::id::ChannelId(n).partition();
+        let low: u128 = (1u128..1_000).min_by_key(|n| part(*n)).unwrap();
+        let high: u128 = (1u128..1_000).max_by_key(|n| part(*n)).unwrap();
+        assert!(part(low) < part(high));
+        (low, high)
+    }
+
+    #[test]
+    fn failed_end_leaves_store_importable() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut owner: Owner = open(d.path());
+        let (low, high) = ordered_ids();
+        let due: Option<u32> = Some(NOW + 7_200);
+        assert_eq!(begin(&mut owner), Value::Simple("OK".to_string()));
+        let rows: Vec<String> = vec![
+            row(&id(low), "scheduled", 0, due, "{}", "{}"),
+            row(&id(high), "scheduled", 1, due, "{}", "{}"),
+            row(&id(high), "scheduled", 1, due, "{}", "{}"),
+        ];
+        assert_eq!(batch(&mut owner, &rows), Value::Int(3));
+        let reply: Value = end(&mut owner);
+        assert!(
+            matches!(&reply, Value::Error(t) if t.contains("duplicate")),
+            "{reply:?}"
+        );
+        // Nothing the failed END wrote may survive: no generation file
+        // and no schedule entry, so the next BEGIN is accepted.
+        let written: Vec<PathBuf> = files(d.path())
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| path.to_string_lossy().ends_with(".00000001"))
+            .collect();
+        assert!(written.is_empty(), "{written:?}");
+        assert_eq!(begin(&mut owner), Value::Simple("OK".to_string()));
+        assert_eq!(batch(&mut owner, &rows[..2]), Value::Int(2));
+        let reply: Value = end(&mut owner);
+        assert_eq!(map_int(&reply, "state:scheduled"), Some(2), "{reply:?}");
+    }
+
+    #[test]
+    fn import_rejects_due_on_unscheduled_state() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut owner: Owner = open(d.path());
+        assert_eq!(begin(&mut owner), Value::Simple("OK".to_string()));
+        let rows: Vec<String> =
+            vec![row(&id(7), "not_found", 0, Some(10), "{}", "{}")];
+        let reply: Value = batch(&mut owner, &rows);
+        assert!(
+            matches!(&reply, Value::Error(t)
+                if t.contains("due") && t.contains(&id(7))),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn import_keeps_sync_mode_and_starts_cursor_at_first_due() {
+        use crate::store::SyncMode;
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut owner: Owner = open(d.path());
+        owner.store.set_sync_mode(SyncMode::Deferred);
+        assert_eq!(begin(&mut owner), Value::Simple("OK".to_string()));
+        let rows: Vec<String> = vec![
+            row(&id(1), "scheduled", 0, Some(NOW + 7_200), "{}", "{}"),
+            row(&id(2), "scheduled", 0, Some(NOW), "{}", "{}"),
+        ];
+        assert_eq!(batch(&mut owner, &rows), Value::Int(2));
+        assert!(matches!(end(&mut owner), Value::Map(_)));
+        assert_eq!(owner.store.sync_mode(), SyncMode::Deferred);
+        let near: PathBuf =
+            d.path().join(format!("sched/0/near.{:010}", NOW / 3_600));
+        assert!(near.exists(), "cursor hour is not the first due's");
+    }
 }
