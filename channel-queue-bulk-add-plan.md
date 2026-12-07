@@ -51,11 +51,16 @@ Read it before any task; this plan only records decisions on top.
   and JSON input keep the existing per-entry flow, now streamed.
 - Exit status 3 applies only to `--ids-only`; the legacy parser keeps
   warning and exiting 0, so existing callers see no change.
-- The admission stage is `RedisChannelScrapeQueue.enqueue_new_many`;
-  the precheck is a separate `precheck_inventories` method so the
-  runner can retry each stage on its own.
-- The checkpoint and plan file live at repo root next to the design,
-  as `channel-state-server-plan.md` does.
+- The design's single `enqueue_new_many(ids, source, priority,
+  known_scope)` is split: `enqueue_new_many(ids, *, source, priority)`
+  is the admission stage and `precheck_inventories(ids)` the
+  inventory stage, so the runner can retry each stage on its own. The
+  runner applies `known_scope` by calling the precheck or not.
+- This plan document lives at repo root next to the design. The
+  `--checkpoint` path is chosen by the operator and never committed.
+- `processed N input(s)` counts valid channel-ID records (so
+  `added + skipped == processed`); invalid lines are reported on their
+  own line.
 
 ## Review Focus
 
@@ -166,7 +171,8 @@ sequence as `test_heal_lets_update_tier_commit` on live Redis.
 
 **Files:**
 - Modify: `scrape_exchange/channel_scrape_queue.py`
-  (`promote_to_scheduled`, ~line 1294; new `_PROMOTE_LUA`)
+  (`promote_to_scheduled`, ~line 1294; its ABC declaration ~line 832,
+  annotation `-> str` and docstring; new `_PROMOTE_LUA`)
 - Test: `tests/unit/test_channel_scrape_queue_promote.py`, integration
 
 **Interfaces:**
@@ -196,10 +202,14 @@ sequence as `test_heal_lets_update_tier_commit` on live Redis.
 
 - [ ] **Step 3: Implement `_PROMOTE_LUA`**
 
-KEYS: `[i: meta, h: meta, unresolved zset, tier map, target tier,
-all scheduled tiers..., terminal hashes...]`; ARGV: `[i: member,
-h: member, channel_id, canonical handle, scheduled count S,
-carried field/value pairs...]`. Always `ZREM` the `h:` member and
+KEYS: `[1]` `i:` meta, `[2]` `h:` meta, `[3]` unresolved zset,
+`[4]` target tier zset (from the tier map, default 0),
+`[5..4+S]` all scheduled tiers 0..S-1 (the target appears again here;
+that is fine), `[5+S..4+S+T]` the T terminal hashes from
+`_k_terminal_states()`. ARGV: `[1]` `i:` member, `[2]` `h:` member,
+`[3]` channel_id, `[4]` canonical handle, `[5]` S, `[6..]` carried
+field/value pairs. Write the `ZADD` to `KEYS[4]`.
+Always `ZREM` the `h:` member and
 `DEL` the `h:` meta. Existing when: `i:` meta has `state`, or `i:` is
 in any scheduled tier, or in any terminal hash → `HSETNX handle`, return
 `'existing'`. Otherwise `ZADD NX` score 0 into the target tier,
@@ -287,7 +297,8 @@ def iter_batches(
 
 - [ ] **Step 2: Run; expect ImportError.**
 
-- [ ] **Step 3: Implement.** Use `stream.readline(max_line_bytes + 1)`;
+- [ ] **Step 3: Implement.** `iter_id_records` first calls
+`stream.seek(start_offset)`. Use `stream.readline(max_line_bytes + 1)`;
 if the chunk lacks `\n` and is longer than the cap, keep reading
 `readline(max_line_bytes)` chunks until newline/EOF and emit one
 `too_long` record. Validate with
@@ -325,11 +336,10 @@ INVENTORY_KEYS: tuple[tuple[str, Literal['hash', 'set']], ...] = (
 )
 ```
 
-Import the constants that already exist (`KEY_CREATOR_MAP`,
-`KEY_RSS_CREATORS`, `KEY_RSS_SUPPRESSED`, `CHANNEL_COUNTRY_HASH`,
-`CHANNEL_NO_COUNTRY_HASH`, `CHANNELS_WITH_CATEGORY_COUNTS`) rather than
-repeating strings, unless that creates an import cycle; then define
-them here and note it.
+Define all seven key strings locally, next to `KEY_PREFIX`, with a
+comment: `channel_queue_reconcile.py` imports this module (a cycle), and
+`youtube/derived_metadata.py` pulls in HTTP and exchange-client code
+the CLI and worker must not depend on.
 
 - Methods on `RedisChannelScrapeQueue`:
 
@@ -358,7 +368,11 @@ exception propagates.
 - `test_no_state_meta_reported`, `test_orphan_in_tier`,
   `test_orphan_in_terminal_hash`, `test_orphan_in_tier_map` — none
   written to.
-- `test_duplicate_within_call_admitted_once` (second reply `'scheduled'`).
+- `test_duplicate_within_call_admitted_once`: pass the same ID twice;
+  the result has one entry for it, the ID has exactly one tier
+  membership, and its meta was written once (`created_at` unchanged
+  from the first write). `enqueue_new_many` dedups before building the
+  pipeline.
 - `test_each_inventory_key_detected_including_empty_value` (loop over
   `INVENTORY_KEYS`; value `''`; set uses `SADD`).
 - `test_wrong_type_inventory_key_raises` (`SET` a string at
@@ -373,9 +387,14 @@ exception propagates.
 
 - [ ] **Step 3: Implement `_ADMIT_NEW_LUA`**
 
-KEYS: `[meta, tier map, tier 0, scheduled tiers 0..S-1, terminal
-hashes...]`; ARGV: `[member, channel_id, score, source, created_at,
-scheduled state, S]`. Order: `TYPE` meta ∈ {none, hash} and `TYPE`
+KEYS: `[1]` meta, `[2]` tier map, `[3]` tier-0 zset (the write
+target), `[4..3+S]` all scheduled tiers 0..S-1 (tier 0 again),
+`[4+S..]` terminal hashes from `_k_terminal_states()`. ARGV: `[1]`
+member, `[2]` channel_id, `[3]` score, `[4]` source, `[5]`
+created_at, `[6]` scheduled state value, `[7]` S. Write to `KEYS[3]`.
+`admission_request_bytes` is the max of the precheck and admission
+encodings; the admission (19 keys) is the larger, so do not reduce it
+to the precheck size. Order: `TYPE` meta ∈ {none, hash} and `TYPE`
 tier 0 ∈ {none, zset}, else `return redis.error_reply('WRONGTYPE ...')`;
 then `HGET state` → return it; `EXISTS meta` → `'no_state'`; any
 `ZSCORE` in tiers, `HEXISTS` in terminal hashes, `HEXISTS tier map
@@ -388,12 +407,18 @@ Register in `__init__`; call with `client=pipe`.
   connections run `enqueue_new_many` on the same 500 IDs with
   `asyncio.gather`; every ID has exactly one tier membership, and the
   `'new'` outcomes across both calls total 500.
-- `test_admission_interleaved_with_worker_ops`: per ID, gather
-  `enqueue_new_many` with `update_tier`, `mark(..., REMOVED)` and
-  `promote_to_scheduled`; assert no ID ends in two tiers and no
-  removed ID is scheduled.
-- `test_script_reloaded_after_flush`: `SCRIPT FLUSH`, then call
-  succeeds.
+- `test_admission_interleaved_with_mark_and_promote`: per ID, gather
+  `enqueue_new_many` with `mark(..., REMOVED)` and
+  `promote_to_scheduled` (with an `h:` entry); assert no ID ends in two
+  tiers and no removed ID is in a tier. Leave `update_tier` out: it is
+  read-then-MULTI today and cannot give these guarantees.
+- `test_cold_script_cache_at_call`: `SCRIPT FLUSH`, then the call
+  succeeds (load_scripts reloads). The flush-between-load-and-execute
+  window is covered in Task 5.
+- `test_wrong_type_meta_live`: `SET` a string at an `i:` meta key;
+  `enqueue_new_many` raises `ResponseError` and tier 0 has no member.
+  If fakeredis cannot run `redis.error_reply`, drop the unit version
+  of this test and keep this one.
 
 - [ ] **Step 5: Run unit + integration; expect PASS.**
 
@@ -417,10 +442,6 @@ class StagePolicy:
     backoff_base: float = 1.0
     backoff_cap: float = 30.0
 
-class StageExhausted(Exception):
-    stage: str
-    last_error: BaseException
-
 def is_retryable_stage_error(error: BaseException) -> bool
 
 async def run_stage[T](
@@ -434,7 +455,11 @@ async def run_stage[T](
 ) -> T
 
 class StageAbandoned(Exception):   # stop requested after a failure
-    stage: str
+    def __init__(self, stage: str) -> None: ...
+
+class StageExhausted(Exception):
+    def __init__(self, stage: str, last_error: BaseException) -> None
+    # attributes .stage and .last_error
 ```
 
 Retryable: `asyncio.TimeoutError`, `is_redis_connection_error`,
@@ -466,7 +491,11 @@ Focus 3: attempts raise `BusyLoadingError` for 90 fake seconds with
 
 - [ ] **Step 2: Run; expect ImportError.**
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Integration** `test_timeout_then_next_stage_reads_
+- [ ] **Step 4: Integration** `test_flush_between_load_and_execute_
+replays`: the attempt builds the admission pipeline, awaits
+`pipe.load_scripts()`, runs `SCRIPT FLUSH` on a second connection,
+then `execute()`; the first attempt raises `NoScriptError`, the replay
+succeeds and IDs are admitted once. And `test_timeout_then_next_stage_reads_
 correct_replies`: start a local TCP proxy (asyncio server forwarding
 to localhost:6379) that stalls replies for the first pipeline; client
 from `redis_from_url(..., max_connections=1)`; first `run_stage`
@@ -502,13 +531,22 @@ class CheckpointState:
     known_scope: str; source: str; priority: bool
     backend_digest: str
     next_offset: int; next_line: int
-    counters: dict[str, int]     # 'records','added','invalid',
-                                 # 'retries', 'skipped:<reason>'...
+    classifications: dict[str, int]  # cumulative, same keys as
+                                     # ImportResult.classifications
+    stats: dict[str, int]            # cumulative 'lines', 'invalid',
+                                     # 'retries'
     completed: bool
 
 class CheckpointError(Exception): ...
 
 def file_identity(fd: int, path: str) -> FileIdentity
+    # uses os.pread, so the stream position is not moved
+def new_state(
+    identity: FileIdentity, *, known_scope: str, source: str,
+    priority: bool, backend_digest: str,
+) -> CheckpointState
+    # version 1, next_offset 0, next_line 1, empty dicts,
+    # completed False
 def backend_digest(redis: aioredis.Redis, key_prefix: str) -> str
     # sha256 of host:port/db|prefix from connection_kwargs; no
     # password, username or DSN
@@ -523,8 +561,9 @@ class CheckpointStore:
 def validate_resume(
     state: CheckpointState, current: FileIdentity, *,
     known_scope: str, source: str, priority: bool,
-    backend_digest: str, stream: BinaryIO,
+    backend_digest: str, fd: int,
 ) -> None
+    # reads the byte before next_offset with os.pread
 ```
 
 `save`: write `path + '.tmp'` with mode 0o600, `flush`, `os.fsync`,
@@ -572,23 +611,36 @@ class ImportOptions:
 
 @dataclass
 class ImportResult:
-    counters: dict[str, int]
+    classifications: dict[str, int]  # this run: 'new', ChannelState
+        # values, 'no_state', 'orphan', 'known_inventory',
+        # 'duplicate_in_batch'
+    stats: dict[str, int]            # this run: 'lines', 'invalid',
+                                     # 'retries'
+    cumulative: CheckpointState | None
     completed: bool
     interrupted: bool
     exit_status: int     # 0, 1, 3 or 130 per Global Constraints
 
+@dataclass
 class StopFlag:
-    requested: bool      # set by first SIGINT
+    requested: bool = False          # set by first SIGINT
 
 async def run_id_import(
     stream: BinaryIO, queue: RedisChannelScrapeQueue, *,
     options: ImportOptions, stop: StopFlag,
     checkpoint: CheckpointStore | None,
-    state: CheckpointState | None,   # resume state or fresh state
+    state: CheckpointState | None,   # from acquire() or new_state();
+                                     # None without --checkpoint
     progress: TextIO = sys.stderr,
     clock: Callable[[], float] = time.monotonic,
 ) -> ImportResult
 ```
+
+Start: if `state` is given and `state.completed`, return at once
+with status 3 if `state.stats['invalid'] > 0` else 0. Otherwise
+read from `iter_id_records(stream, start_offset=state.next_offset,
+start_line=state.next_line)` (0 and 1 without a state). Cumulative
+counters start from `state` and add this run's.
 
 Per batch: (1) if `inventories`, `run_stage('precheck', ...)` →
 hits reported `known_inventory`; (2) `run_stage('admit', ...)` on the
@@ -596,10 +648,13 @@ rest; (3) `run_stage('recount', lambda: queue.recount_listing(*[f'i:
 {c}' for c in batch.channel_ids]))` — all batch IDs, precheck hits
 included; (4) update counters; (5) if checkpointing, re-stat the
 stream fd and compare to `state.input` (raise `CheckpointError` on
-change), set `next_offset/next_line`, `save`. After EOF set
+change), set `next_offset = batch.end_offset`,
+`next_line = batch.end_line + 1`, add this batch's counts, `save`. After EOF set
 `completed=True` and save. When `stop.requested`, finish the current
-batch, save, and return `interrupted=True`. `StageExhausted` → return
-status 1 without saving. Pass `should_stop=lambda: stop.requested` to
+batch, save, and return `interrupted=True`. `StageExhausted`, or any other
+`Exception` a stage raises (fatal errors re-raised by `run_stage`):
+log it with the stage name and return status 1 without saving.
+`CancelledError` is not caught. Pass `should_stop=lambda: stop.requested` to
 every `run_stage`; `StageAbandoned` → return status 130 without saving
 the in-flight batch. Progress line to `progress` at most every
 `progress_interval`: lines, records, added, skipped by reason,
@@ -613,9 +668,9 @@ invalid, retries, records/s, committed line/offset. Never print IDs.
 - `test_replay_after_crash_before_save` (Review Focus 2: patch
   `CheckpointStore.save` to raise on batch 2; rerun with resume; batch
   2 IDs report `'scheduled'`, scores unchanged, counts consistent).
-- `test_recount_failure_replayed`: make recount raise a fatal error
-  once; status 1, checkpoint at batch 1; rerun → `listing_counts`
-  match a full recount.
+- `test_recount_failure_replayed`: make `recount_listing` raise
+  `redis.exceptions.ResponseError('ERR boom')` once; status 1, checkpoint at
+  batch 1; rerun → `listing_counts` match a full recount.
 - `test_recount_covers_precheck_hits`: an ID admitted by a lost reply
   then added to `rss:youtube:creators`; replay still recounts it.
 - `test_stop_finishes_batch_and_saves` (status 130, offset at batch
@@ -623,7 +678,10 @@ invalid, retries, records/s, committed line/offset. Never print IDs.
 - `test_stop_during_stalled_stage_keeps_prior_checkpoint` (Review
   Focus 5: stage times out after stop is requested → status 130,
   checkpoint still at the previous batch).
-- `test_input_changed_mid_run_raises`.
+- `test_input_changed_mid_run_raises` (`CheckpointError`).
+- `test_resume_of_completed_checkpoint_status_3_when_invalid_recorded`
+  and `..._status_0_when_clean`: no Redis calls made.
+- `test_fatal_stage_error_returns_1_without_save`.
 - `test_bounded_memory_shape`: 50,000 IDs with `max_records=1000`;
   assert the runner never holds more than one `Batch` (patch
   `iter_batches` to count live batches with a weakref set).
@@ -672,9 +730,18 @@ class ChannelImportSettings(BaseSettings):
 ```
 
 argparse adds `--file`, `--ids-only`, `--known-scope
-{queue,inventories}`, `--checkpoint`, `--resume`; `cmd_add` builds
-`ChannelImportSettings(**{k: v for k, v in raw.items() if v is not
-None})` and maps `ValidationError` to stderr + exit 2.
+{queue,inventories}`, `--checkpoint`, `--resume`. `cmd_add` reads every
+new field with `getattr(ns, name, None)` (existing tests build
+`argparse.Namespace(keys=..., priority=..., source=...)` without
+them), first rejects `--file` together with positional keys (exit 2),
+then builds `ChannelImportSettings(**{k: v for k, v in raw.items() if
+v is not None})` and maps `ValidationError` to stderr + exit 2.
+Around the store and runner calls, `cmd_add` maps `CheckpointError`
+(from `acquire`, `validate_resume` or `save`) to a stderr message +
+exit 2 and `asyncio.CancelledError` to exit 130. With `--checkpoint`
+it builds the starting state with `new_state(file_identity(fd, path),
+..., backend_digest=backend_digest(queue._redis, KEY_PREFIX))`, or
+uses the state from `acquire(resume=True)` after `validate_resume`.
 
 - [ ] **Step 1: Failing tests** in `TestAddCommand` / new
 `TestAddIdsOnly`:
@@ -697,14 +764,28 @@ None})` and maps `ValidationError` to stderr + exit 2.
   mentions `YOUTUBE_CHANNEL_DATA_DIR`.
 - `test_first_sigint_sets_stop_second_cancels` (Review Focus 5):
   drive the handler directly; first call sets `StopFlag.requested`,
-  second cancels the main task; exit 130.
+  second calls `cancel()` on the main task (mock).
+- `test_cancelled_import_exits_130`: patch `run_id_import` to raise
+  `asyncio.CancelledError`; `cmd_add` returns 130.
+- `test_existing_checkpoint_without_resume_exits_2`,
+  `test_locked_checkpoint_exits_2`,
+  `test_resume_with_changed_file_exits_2`,
+  `test_resume_of_completed_checkpoint_is_a_noop` (exit 0, no Redis
+  writes).
+- Update the existing assertion at
+  `tests/unit/test_yt_channel_queue_cli.py:2995` to
+  `'processed 4 input(s):'`.
 - [ ] **Step 2: Run; expect failures.**
 - [ ] **Step 3: Implement.** In `cmd_add`, the `--ids-only` path opens
 `--file` (or `sys.stdin.buffer`) in binary, runs the validation, builds
-`ImportOptions`/`CheckpointStore`, calls `run_id_import`, prints the
-summary with `header='processed'` (and, with `--checkpoint`, a
-cumulative line ending in `(added is a lower bound)`), and returns
-`ImportResult.exit_status`. The legacy path keeps its loop but iterates
+`ImportOptions`/`CheckpointStore`, calls `run_id_import`, then prints
+`_write_classification_report(result.classifications, total=sum(
+result.classifications.values()), header='processed')`, then
+`  invalid N line(s)`; with `--checkpoint` it also prints the same
+report from `result.cumulative.classifications` under the header
+`cumulative processed` followed by `(added is a lower bound on
+insertions by this import)`. It returns `ImportResult.exit_status`.
+The legacy path keeps its loop but iterates
 a generator and passes `header='processed'`. Install the SIGINT
 handler with `loop.add_signal_handler` only for the `--ids-only` path.
 - [ ] **Step 4: Run all CLI tests; expect PASS.** Also run
@@ -723,9 +804,11 @@ yt_channel_queue`
 - [ ] **Step 1: Write the script.** Against `redis://localhost:6379/1`
 only (refuse any other DSN). Generate N fixed-size IDs to a temp file;
 run the old sequential `cmd_add` path and the new path for all-known,
-all-new and 50/50 inputs. Report records/s, Redis commands per ID
-(`INFO commandstats` delta / N), p50/p99 command latency from
-`commandstats`, and max RSS (`resource.getrusage`) for N = 1,000,000
+all-new and 50/50 inputs. Delete `youtube:channel:*` and the
+inventory keys in db 1 before each scenario. Report records/s, Redis
+commands per ID (`INFO commandstats` calls delta / N), mean server
+latency per command (`usec_per_call`; commandstats has no
+percentiles), and max RSS (`resource.getrusage`) for N = 1,000,000
 and 10,000,000 (new path only for 10M).
 - [ ] **Step 2: Run it** for N = 100,000 to smoke-test; record results
 in the PR description. Targets: ≥ 5× throughput for all-known; < 5 MiB
