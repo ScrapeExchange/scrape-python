@@ -412,6 +412,10 @@ impl Schedule {
                 }
             }
             kept.sort_unstable();
+            // A tier that never had an entry has no directory yet.
+            if let Some(parent) = state.near_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
             write_atomic(
                 &state.near_path,
                 &encode_file(FileKind::SchedNear, &kept),
@@ -821,6 +825,22 @@ mod tests {
             sched.pop(&[0], 1000, 3 * H, &mut always_live, &never_leased);
         assert_eq!(popped.len(), 150);
         assert_eq!(sched.heap_len(0), 0);
+    }
+
+    #[test]
+    fn checkpoint_fresh_tiers_without_entries() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut sched: Schedule =
+            Schedule::open(d.path(), &[], config(3), 0).unwrap();
+        sched.add(1, id(1), 10, 1, 0).unwrap();
+        let cursors: Vec<TierCursor> =
+            sched.checkpoint(&mut always_live, &never_leased).unwrap();
+        assert_eq!(cursors.len(), 3);
+        let reopened: Schedule =
+            Schedule::open(d.path(), &cursors, config(3), 0).unwrap();
+        assert!(reopened.in_heap(1, id(1)));
+        assert_eq!(reopened.heap_len(0), 0);
+        assert_eq!(reopened.heap_len(2), 0);
     }
 
     #[test]

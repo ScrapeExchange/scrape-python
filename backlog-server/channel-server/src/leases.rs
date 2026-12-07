@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use crate::id::ChannelId;
 use crate::record::{Flags, State};
 use crate::schedule::Schedule;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::wal::Entry;
 
 /// A lease token from the store's never-reused counter.
@@ -212,18 +212,19 @@ impl Leases {
 /// `HAS_NEXT_DUE` set, at the record's own `next_due`/`sched_seq` (the
 /// schedule's liveness rule). Returns the requeued ids. Every expired
 /// lease, requeued or not, gets a [`Entry::LeaseEnd`] through
-/// [`Store::commit`], so a restart does not see it again; should that
-/// write fail, the next expiry pass would simply derive the same
-/// expiry from the deadline again.
+/// [`Store::commit`], so a restart does not see it again. The requeue
+/// happens in RAM first; if the `LeaseEnd` write then fails the error
+/// is returned for the caller to log and alert on, and after a restart
+/// the lease comes back from disk and simply expires again.
 pub fn requeue_expired(
     store: &mut Store,
     schedule: &mut Schedule,
     leases: &mut Leases,
     now: u32,
-) -> Vec<ChannelId> {
+) -> Result<Vec<ChannelId>, StoreError> {
     let expired: Vec<(ChannelId, u8)> = leases.expired(now);
     if expired.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut ends: Vec<Entry> = Vec::with_capacity(expired.len());
     let mut requeued: Vec<ChannelId> = Vec::new();
@@ -240,11 +241,8 @@ pub fn requeue_expired(
             requeued.push(id);
         }
     }
-    // The requeue itself is in RAM; only the lease end is durable. A
-    // failed append leaves the deadline in place, so the next pass
-    // expires the same leases again.
-    let _ = store.commit(ends);
-    requeued
+    store.commit(ends)?;
+    Ok(requeued)
 }
 
 #[cfg(test)]
@@ -482,7 +480,8 @@ mod tests {
             &mut schedule,
             &mut leases,
             now + TIMEOUT + 1,
-        );
+        )
+        .unwrap();
         assert_eq!(requeued, vec![still_due]);
         assert!(!leases.is_leased(still_due));
         assert!(!leases.is_leased(rescheduled));
@@ -558,7 +557,8 @@ mod tests {
             &mut schedule,
             &mut leases,
             now + TIMEOUT + 1,
-        );
+        )
+        .unwrap();
         assert_eq!(requeued, vec![id]);
         let popped: Vec<(ChannelId, u8)> =
             pop(&store, &mut schedule, &leases, now + TIMEOUT + 1, 10);
