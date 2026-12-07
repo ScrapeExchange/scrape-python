@@ -693,7 +693,13 @@ impl Record {
         match name {
             "state" => Some(self.state.name().to_string()),
             "tier" => Some(self.tier.to_string()),
-            "next_due" => Some(self.next_due.to_string()),
+            // Only queued channels have a due time: a scheduled record
+            // with no pending entry (no respawn, or waiting for a
+            // merge) must not report a stale 0.
+            "next_due" => self
+                .flags
+                .contains(Flags::HAS_NEXT_DUE)
+                .then(|| self.next_due.to_string()),
             _ => {
                 let (_, field): &(&str, RecordField) =
                     FIELD_MAP.iter().find(|(key, _)| *key == name)?;
@@ -1301,11 +1307,28 @@ mod tests {
     }
 
     #[test]
+    fn next_due_field_needs_the_queued_flag() {
+        let rec: Record = Record {
+            state: State::Scheduled,
+            next_due: 99,
+            ..Record::default()
+        };
+        assert_eq!(rec.field("next_due"), None);
+        let mut flags: Flags = Flags::default();
+        flags.insert(Flags::HAS_NEXT_DUE);
+        let queued: Record = Record { flags, ..rec };
+        assert_eq!(queued.field("next_due").as_deref(), Some("99"));
+    }
+
+    #[test]
     fn read_view_exposes_next_due_and_tier() {
+        let mut flags: Flags = Flags::default();
+        flags.insert(Flags::HAS_NEXT_DUE);
         let mut record: Record = Record {
             state: State::Scheduled,
             tier: 4,
             next_due: 1_234_567,
+            flags,
             ..Record::default()
         };
         assert_eq!(record.field("state").as_deref(), Some("scheduled"));

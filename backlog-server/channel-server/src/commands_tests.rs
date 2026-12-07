@@ -3218,13 +3218,16 @@ fn iterstate_fields_include_next_due() {
     let d: tempfile::TempDir = tempfile::tempdir().unwrap();
     let mut owner: Owner = owner(d.path());
     let id: ChannelId = ChannelId(7_001);
+    let mut flags: Flags = Flags::default();
+    flags.insert(Flags::HAS_NEXT_DUE);
     put(
         &mut owner,
         id,
         Record {
-            state: State::LowSubs,
+            state: State::Scheduled,
             tier: 1,
             next_due: 4_242,
+            flags,
             ..Record::default()
         },
     );
@@ -3238,7 +3241,7 @@ fn iterstate_fields_include_next_due() {
         .unwrap();
     let reply: Value = owner.handle(
         Request::IterState {
-            state: State::LowSubs,
+            state: State::Scheduled,
             cursor: crate::scan::Cursor::Start,
             count: 10,
             tier: None,
@@ -3282,6 +3285,31 @@ fn iterstate_tier_filter() {
     );
     let (_, items) = page_of(&reply);
     assert_eq!(page_ids(&items), vec![ChannelId(2)]);
+}
+
+#[test]
+fn iterstate_tier_skips_scheduled_without_a_due() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let mut queued: Record = scheduled(1, Some(500), 0);
+    queued.next_due = NOW + 60;
+    put(&mut owner, ChannelId(11), queued);
+    let mut dropped: Record = scheduled(1, Some(500), 0);
+    dropped.flags.remove(Flags::HAS_NEXT_DUE);
+    put(&mut owner, ChannelId(12), dropped);
+    let reply: Value = owner.handle(
+        Request::IterState {
+            state: State::Scheduled,
+            cursor: crate::scan::Cursor::Start,
+            count: 100,
+            tier: Some(1),
+            checked_before: None,
+            fields: Vec::new(),
+        },
+        NOW,
+    );
+    let (_, items) = page_of(&reply);
+    assert_eq!(page_ids(&items), vec![ChannelId(11)]);
 }
 
 #[test]

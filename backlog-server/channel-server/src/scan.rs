@@ -21,7 +21,7 @@ use backlog_core::resp::Value;
 use crate::blobs::{BlobField, Blobs};
 use crate::commands::{bulk, meta_key, meta_pairs, read_view};
 use crate::id::ChannelId;
-use crate::record::{Record, State};
+use crate::record::{Flags, Record, State};
 use crate::schedule::{TierStats, read_stats_entries};
 use crate::store::{Channel, ScanView};
 
@@ -369,10 +369,18 @@ fn iter_state(
             if rec.state != state {
                 return true;
             }
-            if let Some(tier) = tier
-                && rec.tier != tier
-            {
-                return true;
+            if let Some(tier) = tier {
+                if rec.tier != tier {
+                    return true;
+                }
+                // `iter_scheduled` walks the queue of one tier: a
+                // scheduled record with no pending entry (no respawn,
+                // or awaiting a merge) is not in it.
+                if state == State::Scheduled
+                    && !rec.flags.contains(Flags::HAS_NEXT_DUE)
+                {
+                    return true;
+                }
             }
             if let Some(ts) = checked_before
                 && rec.checked_at != 0
