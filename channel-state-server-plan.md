@@ -520,7 +520,12 @@ stated; package `channel_server`, binary `channel-server`.
 > channel with no record reply `0` and write nothing (the server keeps
 > no stateless records). `Owner` caches `imported_at` at open: Task
 > 18's `IMPORT.END` must update it. The INFO section is rebuilt at most
-> once a second.
+> once a second. 13: `PROGRESS` on a channel with no record replies
+> the initial values and writes nothing (no stateless records); on an
+> expected-count mismatch `UPDATETIER` writes nothing and leaves the
+> lease (the superseding command already ended it, or expiry
+> requeues); without progress a negative tier is the client's "no
+> subscriber count" signal and runs `RETRYMISSING`.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
