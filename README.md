@@ -123,24 +123,31 @@ Settings, on every scraper and tool that touches channel state:
 | Setting | Meaning |
 |---|---|
 | `CHANNEL_QUEUE_BACKEND` | `redis` (default) or `server` |
-| `CHANNEL_SERVER_DSN` | e.g. `redis://127.0.0.1:6391/0`; required for `server` |
+| `CHANNEL_SERVER_DSN` | e.g. `redis://<channel-server-host>:6391/0`; required for `server` |
 
 `h:` (handle) members and the tier map stay in Redis. Set the same
 `CHANNEL_PRIORITY_QUEUES` everywhere: the client uses it to pick tiers and
-the server must be started with as many tiers (`--tiers`, default 5).
+the server must be started with as many tiers (`CHANNEL_TIERS`, default 5).
 
 Run it on one host, with the same compose profile as the video store:
 
 ```sh
-# .env: CHANNEL_DATA_DIR_HOST=/mnt/backlog/channel
+# .env
+#   CHANNEL_DATA_DIR_HOST=/mnt/backlog/channel
+#   CHANNEL_SERVER_LISTEN=0.0.0.0:6391
+#   CHANNEL_SERVER_METRICS_LISTEN=0.0.0.0:9397
+#   CHANNEL_SERVER_PASSWORD=<required off loopback>
 docker compose --profile backlog up -d channel-server
 ```
 
-RESP listens on `127.0.0.1:6391` and `/metrics` on `127.0.0.1:9397`
-(host networking, so no port mapping). The data directory is mounted at
-`/data` and owned by uid 1002, like the video store. The server needs a
-password (`CHANNEL_SERVER_PASSWORD`) only when its listen address is not
-loopback.
+RESP and `/metrics` listen on `CHANNEL_SERVER_LISTEN` and
+`CHANNEL_SERVER_METRICS_LISTEN`, both `0.0.0.0` by default so the
+scrapers and Prometheus on other hosts can reach them. Host networking is
+used like the video server, so the ports are the listen addresses and no
+port mapping is needed. The server refuses a non-loopback listen without
+`CHANNEL_SERVER_PASSWORD`; point every client DSN at it with the same
+password. The data directory is mounted at `/data` and owned by uid 1002,
+like the video store.
 
 Nightly backup: set `CHANNEL_BACKUP_TARGET` (and `CHANNEL_DATA_DIR_HOST`)
 next to the video store's variables and `files/backlog-backup.sh` also
