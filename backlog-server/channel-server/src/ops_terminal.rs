@@ -117,17 +117,17 @@ const TERMINAL_BLOBS: [BlobField; 6] = [
     BlobField::MovedTo,
 ];
 
-/// The fields that only a terminal record owns: today's end-state hash
-/// and its HDELs on unmark/force.
+/// The fields that only a terminal record owns: today's end-state
+/// hash, which MARK replaces and UNMARK/FORCE delete. Meta-hash fields
+/// (`unavailable_attempts`, `last_not_found_at`, ...) are not part of
+/// it: UNMARK and FORCE clear the meta counters they HDEL themselves.
 fn clear_terminal_fields(rec: &mut Record) {
     rec.retries_done = 0;
     rec.next_retry = 0;
     rec.checked_at = 0;
-    rec.last_not_found = 0;
     rec.parked_subs = Opt32::ABSENT;
     rec.parked_videos = Opt32::ABSENT;
     rec.parked_views = Opt64::ABSENT;
-    rec.unavailable_attempts = 0;
 }
 
 impl Owner {
@@ -243,6 +243,8 @@ impl Owner {
             rec.tier = tier;
         }
         clear_terminal_fields(&mut rec);
+        // `_UNMARK_LUA` HDELs these meta fields.
+        rec.unavailable_attempts = 0;
         rec.state = State::Scheduled;
         let due: u32 = match score {
             Some(score) if score != 0 => score,
@@ -301,6 +303,8 @@ impl Owner {
             .map(|channel| channel.rec)
             .unwrap_or_default();
         clear_terminal_fields(&mut rec);
+        // `_FORCE_RESCRAPE_LUA` HDELs these meta counters.
+        rec.unavailable_attempts = 0;
         rec.not_found_attempts = 0;
         rec.state = State::Scheduled;
         match mode {
@@ -372,7 +376,15 @@ impl Owner {
     /// branch returns before the Lua's first write, so, like Task 13's
     /// count mismatch, it leaves the lease to the worker that holds it;
     /// expiry re-delivers the still-valid entry instead of orphaning
-    /// the channel. The `0` and `1` branches write, so both end it.
+    /// the channel. The `1` branch reschedules and ends the lease.
+    ///
+    /// The `0` branch (retries used up) only counts the attempt, as
+    /// the Lua does: it is not a finishing command. The caller counts
+    /// the scrape as a success and goes on to `UPDATETIER`, which
+    /// reschedules and ends the lease. Until then the record keeps its
+    /// due time and sequence and the worker keeps its lease, so a
+    /// worker that dies in between is requeued by lease expiry instead
+    /// of leaving a `scheduled` channel with no entry and no lease.
     pub(crate) fn mark_partial(
         &mut self,
         id: ChannelId,
@@ -397,37 +409,37 @@ impl Owner {
         }
         let attempts: u8 = rec.partial_attempts.saturating_add(1);
         rec.partial_attempts = attempts;
+        if attempts > max_retries {
+            // Retries used up: count the attempt, nothing else.
+            return match self.store.commit(vec![Entry::Put { id, rec }]) {
+                Err(err) => commit_error(err),
+                Ok(_) => Value::Int(0),
+            };
+        }
         rec.sched_seq = rec.sched_seq.wrapping_add(1);
         let seq: u32 = rec.sched_seq;
-
-        let exhausted: bool = attempts > max_retries;
-        let mut sched: Option<(u8, u32, u32)> = None;
-        if exhausted {
-            rec.flags.remove(Flags::HAS_NEXT_DUE);
-        } else {
-            rec.last_attempt = now;
-            let due: u32 = now.saturating_add(retry_seconds);
-            rec.next_due = due;
-            rec.flags.insert(Flags::HAS_NEXT_DUE);
-            let tier: u8 = self.sched_tier(rec.tier);
-            sched = Some((tier, due, seq));
-        }
-        let mut entries: Vec<Entry> = vec![Entry::Put { id, rec }];
-        if let Some((tier, due, seq)) = sched {
-            entries.push(Entry::Blob {
+        rec.last_attempt = now;
+        let due: u32 = now.saturating_add(retry_seconds);
+        rec.next_due = due;
+        rec.flags.insert(Flags::HAS_NEXT_DUE);
+        let tier: u8 = self.sched_tier(rec.tier);
+        let mut entries: Vec<Entry> = vec![
+            Entry::Put { id, rec },
+            Entry::Blob {
                 id,
                 field: BlobField::LastPartialError,
                 value: last_error,
-            });
-            entries.push(Entry::Sched { tier, id, due, seq });
-        }
+            },
+            Entry::Sched { tier, id, due, seq },
+        ];
         let leased: bool = self.leases.is_leased(id);
         if leased {
             entries.push(Entry::LeaseEnd { id });
         }
-        match self.apply_group(id, entries, sched, leased, now) {
+        match self.apply_group(id, entries, Some((tier, due, seq)), leased, now)
+        {
             Err(err) => err,
-            Ok(()) => Value::Int(i64::from(!exhausted)),
+            Ok(()) => Value::Int(1),
         }
     }
 

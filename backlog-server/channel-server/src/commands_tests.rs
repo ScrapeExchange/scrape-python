@@ -452,14 +452,16 @@ fn promote_queued_keeps_due() {
 
 #[test]
 fn every_finishing_command_ends_lease() {
-    let commands: [&str; 11] = [
+    // MARKPARTIAL 0 is not here: retries used up only count the attempt
+    // and the caller finishes with UPDATETIER (see
+    // markpartial_exhausted_keeps_lease_until_updatetier).
+    let commands: [&str; 10] = [
         "ENQUEUE",
         "PROMOTE",
         "UPDATETIER",
         "UPDATETIER no progress",
         "RETRYMISSING",
         "MARK",
-        "MARKPARTIAL 0",
         "MARKPARTIAL 1",
         "MARKSOFT",
         "NOTFOUNDCONFIRMED 0",
@@ -503,16 +505,6 @@ fn every_finishing_command_ends_lease() {
                 NOW + 5,
             ),
             "MARK" => owner.handle(mark_request(id, State::NotFound), NOW + 5),
-            "MARKPARTIAL 0" => owner.handle(
-                Request::MarkPartial {
-                    id,
-                    last_error: None,
-                    retry_seconds: 100,
-                    max_retries: 0,
-                    expected: None,
-                },
-                NOW + 5,
-            ),
             "MARKPARTIAL 1" => owner.handle(
                 Request::MarkPartial {
                     id,
@@ -2418,41 +2410,77 @@ fn markpartial_returns_minus1_0_1() {
     // Pop again so the second partial attempt owns a lease.
     let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW + 100);
     assert_eq!(popped.len(), 1);
+    let before: Record = record(&owner, id);
     assert_eq!(owner.handle(request(None, 1), NOW + 100), Value::Int(0));
     let rec: Record = record(&owner, id);
     assert_eq!(rec.partial_attempts, 2);
-    assert!(!rec.flags.contains(Flags::HAS_NEXT_DUE));
-    assert!(!owner.leases.is_leased(id), "the 0 branch kept the lease");
+    // Only the attempt is counted (the Lua's 0 branch): the caller
+    // finishes with UPDATETIER.
+    assert!(rec.flags.contains(Flags::HAS_NEXT_DUE));
+    assert_eq!(rec.sched_seq, before.sched_seq);
+    assert_eq!(rec.next_due, before.next_due);
+    assert!(owner.leases.is_leased(id), "the 0 branch ended the lease");
 }
 
-// Python test_gives_up_after_max_retries: once the retries are used up
-// no entry is added, so a restart cannot re-deliver the channel.
+// Python test_gives_up_after_max_retries: retries used up reply 0 and
+// only count the attempt; the caller then counts the scrape as a
+// success through UPDATETIER (tools/yt_channel_scrape.py), which
+// reschedules and ends the lease. A worker that dies in between is
+// requeued by lease expiry, also after a restart.
 #[test]
-fn markpartial_exhausted_not_popped_after_restart() {
+fn markpartial_exhausted_keeps_lease_until_updatetier() {
+    let exhausted = |id: ChannelId| Request::MarkPartial {
+        id,
+        last_error: None,
+        retry_seconds: 100,
+        max_retries: 0,
+        expected: None,
+    };
+
+    // The caller's follow-up UPDATETIER finishes the scrape.
     let d: tempfile::TempDir = tempfile::tempdir().unwrap();
     let id: ChannelId = ChannelId(1_007);
     {
         let mut owner: Owner = owner(d.path());
         owner.handle(enqueue_scheduled(id, 0), NOW);
-        let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
-        assert_eq!(popped.len(), 1);
-        let reply: Value = owner.handle(
-            Request::MarkPartial {
-                id,
-                last_error: None,
-                retry_seconds: 100,
-                max_retries: 0,
-                expected: None,
-            },
-            NOW,
-        );
-        assert_eq!(reply, Value::Int(0));
+        assert_eq!(pop(&mut owner, 1, &[0], NOW).len(), 1);
+        assert_eq!(owner.handle(exhausted(id), NOW), Value::Int(0));
+        let mut args: UpdateTierArgs = tier_args(id);
+        args.expected = None;
+        args.interval = 1_000;
+        owner.handle(Request::UpdateTier(args), NOW);
+        assert!(!owner.leases.is_leased(id));
+        assert_eq!(record(&owner, id).partial_attempts, 0);
         owner.checkpoint().unwrap();
     }
-    let mut owner: Owner = owner(d.path());
+    let mut reopened: Owner = owner(d.path());
+    assert!(pop(&mut reopened, 10, &[0, 1], NOW + 999).is_empty());
+    let again: Vec<(ChannelId, u8, u64)> =
+        pop(&mut reopened, 10, &[0, 1], NOW + 1_000);
+    assert_eq!(again.iter().map(|g| g.0).collect::<Vec<_>>(), vec![id]);
+
+    // The worker dies after the 0 reply: expiry requeues the channel.
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(1_017);
+    {
+        let mut owner: Owner = owner(d.path());
+        owner.handle(enqueue_scheduled(id, 0), NOW);
+        assert_eq!(pop(&mut owner, 1, &[0], NOW).len(), 1);
+        assert_eq!(owner.handle(exhausted(id), NOW), Value::Int(0));
+        owner.checkpoint().unwrap();
+    }
+    let mut reopened: Owner = owner(d.path());
     assert!(
-        pop(&mut owner, 10, &[0, 1], NOW + 1_000).is_empty(),
-        "the exhausted channel was re-delivered"
+        pop(&mut reopened, 10, &[0, 1], NOW + 1).is_empty(),
+        "re-delivered while the lease is held"
+    );
+    reopened.expire_leases(NOW + LEASE).unwrap();
+    let again: Vec<(ChannelId, u8, u64)> =
+        pop(&mut reopened, 10, &[0, 1], NOW + LEASE);
+    assert_eq!(
+        again.iter().map(|g| g.0).collect::<Vec<_>>(),
+        vec![id],
+        "the exhausted channel was orphaned"
     );
 }
 
@@ -2964,4 +2992,47 @@ fn parse_rejects_bad_arity_and_numbers_14() {
             Request::parse(&args).expect_err("bad arguments parsed");
         assert!(err.contains(expected), "{err:?} does not name {expected:?}");
     }
+}
+
+/// MARK replaces only the end-state fields: the meta-hash counters
+/// (`unavailable_attempts`, `last_not_found_at`) survive a move from
+/// one terminal state to another, as `_MARK_LUA` leaves the meta hash
+/// alone. UNMARK HDELs `unavailable_attempts` (`_UNMARK_LUA`).
+#[test]
+fn mark_keeps_meta_counters_unmark_clears_unavailable() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(1_050);
+    put(
+        &mut owner,
+        id,
+        Record {
+            state: State::SoftUnavailable,
+            unavailable_attempts: 2,
+            last_not_found: NOW - 50,
+            next_retry: NOW + 100,
+            ..Record::default()
+        },
+    );
+    assert_eq!(
+        owner.handle(mark_request(id, State::Removed), NOW),
+        Value::Simple("OK".to_string())
+    );
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::Removed);
+    assert_eq!(rec.unavailable_attempts, 2);
+    assert_eq!(rec.last_not_found, NOW - 50);
+    assert_eq!(rec.next_retry, 0, "end-state field kept");
+
+    owner.handle(
+        Request::Unmark {
+            id,
+            score: None,
+            tier: None,
+        },
+        NOW,
+    );
+    let rec: Record = record(&owner, id);
+    assert_eq!(rec.state, State::Scheduled);
+    assert_eq!(rec.unavailable_attempts, 0);
 }
