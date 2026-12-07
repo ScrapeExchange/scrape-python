@@ -367,13 +367,31 @@ async def _scan_keys(redis: Any, match: str) -> AsyncIterator[str]:
         yield key if isinstance(key, str) else key.decode()
 
 
+async def _parked_blocks(
+    redis: Any, ids: Sequence[str],
+) -> list[list[Any]]:
+    '''For each end state, the raw record of each ID (``None`` if
+    absent), one pipeline.'''
+    pipe: Any = redis.pipeline(transaction=False)
+    for state in TERMINAL_STATES:
+        pipe.hmget(
+            f'youtube:channel:{state}',
+            [f'i:{channel_id}' for channel_id in ids],
+        )
+    return [list(block or []) for block in await pipe.execute()]
+
+
+MAX_SCHEDULED_INDEX = 20_000_000
+
+
 async def _zset_scores(
     redis: Any, ids: Sequence[str], tier_count: int,
 ) -> list[dict[int, float]]:
-    '''The scheduled score of each ID in each tier.'''
+    '''The scheduled score of each ID in each tier, one pipeline per
+    tier; the fallback when the schedule index is too large to hold.'''
     scores: list[dict[int, float]] = [{} for _ in ids]
     for tier in range(tier_count):
-        pipe = redis.pipeline(transaction=False)
+        pipe: Any = redis.pipeline(transaction=False)
         for channel_id in ids:
             pipe.zscore(f'{SCHEDULED_KEY_PREFIX}{tier}', f'i:{channel_id}')
         for index, score in enumerate(await pipe.execute()):
@@ -389,38 +407,56 @@ async def _exists_meta(redis: Any, ids: Sequence[str]) -> list[bool]:
     return [bool(value) for value in await pipe.execute()]
 
 
-async def _parked_blocks(
-    redis: Any, ids: Sequence[str],
-) -> list[list[Any]]:
-    '''For each end state, the raw record of each ID (``None`` if
-    absent), one pipeline.'''
-    pipe: Any = redis.pipeline(transaction=False)
-    for state in TERMINAL_STATES:
-        pipe.hmget(
-            f'youtube:channel:{state}',
-            [f'i:{channel_id}' for channel_id in ids],
-        )
-    return [list(block or []) for block in await pipe.execute()]
+async def _scheduled_index(
+    redis: Any, tier_count: int,
+) -> dict[str, tuple[int, float]] | None:
+    '''Every scheduled member with its tier and score, or ``None`` when
+    there are too many to hold.
+
+    The zsets are far smaller than the meta hashes: hundreds of
+    thousands of members against tens of millions of rows. One scan of
+    them replaces five point lookups per row, which is what makes the
+    export slow enough to miss the cutover window.
+    '''
+    index: dict[str, tuple[int, float]] = {}
+    for tier in range(tier_count):
+        async for member, score in redis.zscan_iter(
+            f'{SCHEDULED_KEY_PREFIX}{tier}', count=SCAN_COUNT,
+        ):
+            index[_text_or(member)] = (tier, float(score))
+            if len(index) > MAX_SCHEDULED_INDEX:
+                return None
+    return index
+
+
+def _zsets_of(
+    ids: Sequence[str], scheduled: dict[str, tuple[int, float]],
+) -> list[dict[int, float]]:
+    zsets: list[dict[int, float]] = []
+    for channel_id in ids:
+        entry: tuple[int, float] | None = scheduled.get(f'i:{channel_id}')
+        zsets.append({entry[0]: entry[1]} if entry is not None else {})
+    return zsets
 
 
 async def _meta_batch(
     redis: Any, ids: Sequence[str], tier_count: int,
+    scheduled: dict[str, tuple[int, float]] | None,
     now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> Batch:
     '''Rows for IDs whose meta hash exists.'''
     pipe: Any = redis.pipeline(transaction=False)
     for channel_id in ids:
         pipe.hgetall(f'{META_KEY_PREFIX}i:{channel_id}')
-    pipe.hmget(TIERS_KEY, list(ids))
-    results: list[Any] = await pipe.execute()
     metas: list[dict[str, str]] = [
         {_text_or(key): _text_or(value) for key, value in (meta or {}).items()}
-        for meta in results[:len(ids)]
+        for meta in await pipe.execute()
     ]
-    tier_values: list[Any] = list(results[-1] or [])
+    tier_values: list[Any] = await _tier_hash(redis, ids)
     parked_blocks: list[list[Any]] = await _parked_blocks(redis, ids)
-    zsets: list[dict[int, float]] = await _zset_scores(
-        redis, ids, tier_count,
+    zsets: list[dict[int, float]] = (
+        await _zset_scores(redis, ids, tier_count)
+        if scheduled is None else _zsets_of(ids, scheduled)
     )
     return _build_batch(
         ids, metas, tier_values, parked_blocks, zsets,
@@ -430,6 +466,7 @@ async def _meta_batch(
 
 async def _meta_pass(
     redis: Any, tier_count: int, batch_size: int,
+    scheduled: dict[str, tuple[int, float]] | None,
     now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> AsyncIterator[Batch]:
     ids: list[str] = []
@@ -437,12 +474,14 @@ async def _meta_pass(
         ids.append(key.rsplit(':', 1)[-1])
         if len(ids) >= batch_size:
             yield await _meta_batch(
-                redis, ids, tier_count, now, tier_intervals, tier_cutoffs,
+                redis, ids, tier_count, scheduled,
+                now, tier_intervals, tier_cutoffs,
             )
             ids = []
     if ids:
         yield await _meta_batch(
-            redis, ids, tier_count, now, tier_intervals, tier_cutoffs,
+            redis, ids, tier_count, scheduled,
+            now, tier_intervals, tier_cutoffs,
         )
 
 
@@ -474,6 +513,7 @@ def _parked_map(
 
 async def _zset_pass(
     redis: Any, tier_count: int, batch_size: int,
+    scheduled: dict[str, tuple[int, float]] | None,
     now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> AsyncIterator[Batch]:
     '''Rows for scheduled zset members with no meta hash.
@@ -492,24 +532,28 @@ async def _zset_pass(
                 ids.append(text[2:])
             if len(ids) >= batch_size:
                 yield await _zset_batch(
-                    redis, ids, tier, tier_count,
+                    redis, ids, tier, tier_count, scheduled,
                     now, tier_intervals, tier_cutoffs,
                 )
                 ids = []
         if ids:
             yield await _zset_batch(
-                redis, ids, tier, tier_count,
+                redis, ids, tier, tier_count, scheduled,
                 now, tier_intervals, tier_cutoffs,
             )
 
 
 async def _zset_batch(
     redis: Any, ids: Sequence[str], tier: int, tier_count: int,
+    scheduled: dict[str, tuple[int, float]] | None,
     now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> Batch:
     has_meta: list[bool] = await _exists_meta(redis, ids)
+    zsets: list[dict[int, float]] = (
+        await _zset_scores(redis, ids, tier_count)
+        if scheduled is None else _zsets_of(ids, scheduled)
+    )
     parked_blocks: list[list[Any]] = await _parked_blocks(redis, ids)
-    zsets: list[dict[int, float]] = await _zset_scores(redis, ids, tier_count)
     tiers: list[int | None] = await _tier_hash(redis, ids)
     keep: list[int] = [
         index for index, channel_id in enumerate(ids)
@@ -531,6 +575,7 @@ async def _zset_batch(
 
 async def _terminal_pass(
     redis: Any, tier_count: int, batch_size: int,
+    scheduled: dict[str, tuple[int, float]] | None,
     now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> AsyncIterator[Batch]:
     '''Rows for end-state hash members with no meta hash and no
@@ -550,25 +595,40 @@ async def _terminal_pass(
             members.append(text[2:])
             if len(members) >= batch_size:
                 yield await _terminal_batch(
-                    redis, state, members, tier_count,
+                    redis, state, members, tier_count, scheduled,
                     now, tier_intervals, tier_cutoffs,
                 )
                 members = []
         if members:
             yield await _terminal_batch(
-                redis, state, members, tier_count,
+                redis, state, members, tier_count, scheduled,
                 now, tier_intervals, tier_cutoffs,
             )
 
 
 async def _terminal_batch(
     redis: Any, state: str, members: list[str], tier_count: int,
+    scheduled: dict[str, tuple[int, float]] | None,
     now: int, tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
 ) -> Batch:
-    has_meta: list[bool] = await _exists_meta(redis, members)
-    zsets: list[dict[int, float]] = await _zset_scores(
-        redis, members, tier_count,
-    )
+    has_meta: list[bool] = [False for _ in members]
+    if scheduled is None:
+        zsets: list[dict[int, float]] = await _zset_scores(
+            redis, members, tier_count,
+        )
+        candidates: list[int] = list(range(len(members)))
+    else:
+        zsets = _zsets_of(members, scheduled)
+        candidates = [
+            index for index, channel_id in enumerate(members)
+            if f'i:{channel_id}' not in scheduled
+        ]
+    if candidates:
+        flags: list[bool] = await _exists_meta(
+            redis, [members[index] for index in candidates],
+        )
+        for position, index in enumerate(candidates):
+            has_meta[index] = flags[position]
     parked_blocks: list[list[Any]] = await _parked_blocks(redis, members)
     tiers: list[int | None] = await _tier_hash(redis, members)
     keep: list[int] = []
@@ -723,19 +783,23 @@ class Tally:
 
 async def _batches(
     redis: Any, tier_count: int, batch_size: int,
+    scheduled: dict[str, tuple[int, float]] | None,
     tier_intervals: Sequence[int], tier_cutoffs: Sequence[int],
     now: int,
 ) -> AsyncIterator[Batch]:
     async for batch in _meta_pass(
-        redis, tier_count, batch_size, now, tier_intervals, tier_cutoffs,
+        redis, tier_count, batch_size, scheduled,
+        now, tier_intervals, tier_cutoffs,
     ):
         yield batch
     async for batch in _zset_pass(
-        redis, tier_count, batch_size, now, tier_intervals, tier_cutoffs,
+        redis, tier_count, batch_size, scheduled,
+        now, tier_intervals, tier_cutoffs,
     ):
         yield batch
     async for batch in _terminal_pass(
-        redis, tier_count, batch_size, now, tier_intervals, tier_cutoffs,
+        redis, tier_count, batch_size, scheduled,
+        now, tier_intervals, tier_cutoffs,
     ):
         yield batch
 
@@ -764,8 +828,12 @@ async def export(
     reply: Any = None
     if not dry_run:
         await server.execute_command('CHANNEL.IMPORT.BEGIN')
+    scheduled: dict[str, tuple[int, float]] | None = await _scheduled_index(
+        redis, len(tiers),
+    )
     async for batch in _batches(
-        redis, len(tiers), batch_size, intervals, cutoffs, stamp,
+        redis, len(tiers), batch_size, scheduled,
+        intervals, cutoffs, stamp,
     ):
         tally.add(batch)
         if not dry_run and batch.rows:
