@@ -554,6 +554,15 @@ stated; package `channel_server`, binary `channel-server`.
 > `CHANNEL_SERVER_PASSWORD`) replace `--port` / `--metrics-port`;
 > `--tiers` (default 5) is reported in INFO. A failed merge
 > `unfreeze`s and retries.
+> 18: snapshots are hard links only (unlinking an original never
+> touches the link; later appends to linked WAL/sched files are
+> consistent later entries), so `pinned_generations` is gone; while
+> `<data>/snapshots/` is non-empty merges are capped at
+> `ceil(backup_merge_fraction * 256)` partitions (skip reason
+> `backup`, gauge `channel_snapshots`). Import END works one
+> partition at a time, starts the schedule cursor at the earliest
+> due's hour, removes everything it wrote on failure and reopens
+> keeping the sync mode; a row with `due` must be `scheduled`.
 
 **Files:** Create `commands.rs` (`AppHandler` impl, argument parsing, dispatch), `owner.rs` (owner state: `Store`, `Schedule`, `Leases`, `Option<ImportState>`)
 
