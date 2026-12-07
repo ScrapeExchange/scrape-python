@@ -20,7 +20,7 @@ import asyncio
 import json
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -124,38 +124,52 @@ def check_window(
     return deadline
 
 
-async def _scan(redis: Any, pattern: str) -> list[str]:
-    keys: list[str] = []
+def _as_text(member: Any) -> str:
+    return member if isinstance(member, str) else member.decode()
+
+
+async def _delete_i_keys(redis: Any, pattern: str, apply: bool) -> int:
+    '''Count (and with *apply*, delete) matching keys in pages.'''
+    pending: list[str] = []
+    total: int = 0
     async for key in redis.scan_iter(match=pattern, count=SCAN_COUNT):
-        keys.append(key if isinstance(key, str) else key.decode())
-    return sorted(keys)
+        pending.append(_as_text(key))
+        if len(pending) >= BATCH:
+            if apply:
+                await redis.delete(*pending)
+            total += len(pending)
+            pending = []
+    if pending:
+        if apply:
+            await redis.delete(*pending)
+        total += len(pending)
+    return total
 
 
-def _i_members(members: Iterable[Any]) -> list[str]:
-    out: list[str] = []
-    for member in members:
-        text: str = member if isinstance(member, str) else member.decode()
-        if text.startswith('i:'):
-            out.append(text)
-    return out
-
-
-def _channel_id_members(members: Iterable[Any]) -> list[str]:
-    '''Tier-map members are bare channel IDs; ``h:`` handles stay.'''
-    out: list[str] = []
-    for member in members:
-        text: str = member if isinstance(member, str) else member.decode()
-        if not text.startswith('h:'):
-            out.append(text)
-    return out
-
-
-async def _delete_keys(redis: Any, keys: list[str]) -> int:
-    if not keys:
+async def _delete_fields(
+    redis: Any, key: str, apply: bool, wanted: Callable[[str], bool],
+) -> int:
+    '''Count (and with *apply*, delete) the wanted fields of a hash in
+    pages, so a 26M-field hash never arrives in one reply.'''
+    pending: list[str] = []
+    total: int = 0
+    if not await redis.exists(key):
         return 0
-    for start in range(0, len(keys), BATCH):
-        await redis.delete(*keys[start:start + BATCH])
-    return len(keys)
+    async for member, _value in redis.hscan_iter(key, count=SCAN_COUNT):
+        text: str = _as_text(member)
+        if not wanted(text):
+            continue
+        pending.append(text)
+        if len(pending) >= BATCH:
+            if apply:
+                await _hdel(redis, key, pending)
+            total += len(pending)
+            pending = []
+    if pending:
+        if apply:
+            await _hdel(redis, key, pending)
+        total += len(pending)
+    return total
 
 
 async def _hdel(redis: Any, key: str, members: list[str]) -> int:
@@ -185,15 +199,6 @@ async def cleanup(
         tiers = len(parse_channel_priority_queues(
             '7:1000000,30:100000,90:10000,180:1000,365:0',
         ))
-    meta_keys: list[str] = await _scan(redis, META_PATTERN)
-    end_state: dict[str, list[str]] = {}
-    for key in END_STATE_KEYS:
-        fields: list[str] = _i_members(await redis.hkeys(key))
-        if fields:
-            end_state[key] = fields
-    tier_fields: list[str] = _channel_id_members(
-        await redis.hkeys(TIERS_KEY),
-    )
     zsets: list[str] = [
         f'{KEY_PREFIX}:queue:scheduled:{tier}' for tier in range(tiers)
     ]
@@ -201,27 +206,32 @@ async def cleanup(
         'applied': apply,
         'imported_at': imported_at,
         'rollback_deadline': deadline,
-        'meta_keys': len(meta_keys),
-        'end_state_fields': {
-            key: len(fields) for key, fields in end_state.items()
-        },
-        'tier_fields': len(tier_fields),
-        'zsets': [key for key in zsets],
+        'meta_keys': await _delete_i_keys(redis, META_PATTERN, apply),
+        'end_state_fields': {},
+        'tier_fields': 0,
+        'zsets': list(zsets),
     }
-    if not apply:
-        return report
-    await _delete_keys(redis, meta_keys)
     removed: dict[str, int] = {}
-    for key, fields in end_state.items():
-        removed[key] = await _hdel(redis, key, fields)
-    await _hdel(redis, TIERS_KEY, tier_fields)
-    await _delete_keys(redis, zsets)
-    report['removed'] = {
-        'meta_keys': len(meta_keys),
-        'end_state_fields': removed,
-        'tier_fields': len(tier_fields),
-        'zsets': len(zsets),
-    }
+    for key in END_STATE_KEYS:
+        count: int = await _delete_fields(
+            redis, key, apply, lambda member: member.startswith('i:'),
+        )
+        if count:
+            removed[key] = count
+    report['end_state_fields'] = removed
+    report['tier_fields'] = await _delete_fields(
+        redis, TIERS_KEY, apply, lambda member: not member.startswith('h:'),
+    )
+    zset_count: int = await _delete_i_keys(
+        redis, f'{KEY_PREFIX}:queue:scheduled:*', apply,
+    )
+    if apply:
+        report['removed'] = {
+            'meta_keys': report['meta_keys'],
+            'end_state_fields': report['end_state_fields'],
+            'tier_fields': report['tier_fields'],
+            'zsets': zset_count,
+        }
     return report
 
 

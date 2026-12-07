@@ -3,6 +3,7 @@
 import json
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 import fakeredis.aioredis
 
@@ -13,6 +14,22 @@ ID_B: str = 'UC6SOIzIoYSUqawUdE2MPMzA'
 HANDLE: str = 'h:@achannel'
 NOW: int = 1_800_000_000
 DAY: int = 86_400
+
+
+ALPHABET: str = (
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+)
+
+
+def _encode(value: int) -> str:
+    """A valid channel ID for *value*."""
+    out: str = 'UC'
+    rest: int = value >> 2
+    payload: list[str] = []
+    for _ in range(21):
+        payload.append(ALPHABET[rest & 0x3F])
+        rest >>= 6
+    return out + ''.join(reversed(payload)) + ALPHABET[(value & 3) << 4]
 
 
 def _info(imported_at: int = NOW - 20 * DAY, tiers: int = 2) -> dict[str, Any]:
@@ -152,6 +169,25 @@ class CleanupTest(unittest.IsolatedAsyncioTestCase):
                 self.redis, _info(0), apply=True, now=NOW,
             )
         self.assertIn('no import', str(caught.exception))
+
+    async def test_large_hashes_are_paged_not_read_whole(self) -> None:
+        ids: list[str] = [_encode(index) for index in range(1_200)]
+        await self.redis.hset('youtube:channel:low_subs', mapping={
+            f'i:{channel_id}': json.dumps({'subscriber_count': 1})
+            for channel_id in ids
+        })
+        async def no_hkeys(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError('HKEYS must not be used on a big hash')
+
+        self.redis.hkeys = no_hkeys
+        with patch.object(cleanup, 'BATCH', 10):
+            report = await cleanup.cleanup(
+                self.redis, _info(), apply=True, now=NOW,
+            )
+        self.assertEqual(report['removed']['end_state_fields'][
+            'youtube:channel:low_subs'
+        ], 1_200)
+        self.assertEqual(await self.redis.hlen('youtube:channel:low_subs'), 0)
 
     def test_rollback_deadline(self) -> None:
         self.assertEqual(
