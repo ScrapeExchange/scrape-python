@@ -29,8 +29,8 @@ import redis.asyncio as aioredis
 from prometheus_client import Counter, Gauge, Histogram
 
 from scrape_exchange.channel_scrape_queue import (
+    ChannelScrapeQueue,
     ChannelState,
-    RedisChannelScrapeQueue,
     awaiting_first_full_scrape,
 )
 
@@ -75,6 +75,16 @@ REPAIR_MODES: frozenset[str] = frozenset({
     'tier-placement',
     'unresolved-revive',
     'all-safe',
+})
+
+# Repair modes that only exist because channel state is spread over
+# Redis keys; the channel-state server backend refuses them.
+REDIS_ONLY_REPAIR_MODES: frozenset[str] = frozenset({
+    'meta-orphans',
+    'meta-cache',
+    'state-membership',
+    'tier-placement',
+    'unresolved-revive',
 })
 
 # A channel_id-keyed member lands in the terminal ``unresolved`` hash with
@@ -302,13 +312,20 @@ class ChannelQueueAuditor:
 
     Consumes:
 
-    * ``RedisChannelScrapeQueue`` — encapsulates the
-      channel-side keys + helpers (``_k_scheduled``,
-      ``_k_state``, ``_k_meta``, ``_k_unresolved``).
+    * ``ChannelScrapeQueue`` — the channel side goes through
+      its interface (``iter_scheduled``, ``iter_parked``,
+      ``members_present``, ``get_meta_fields``, the counts),
+      so the audit works for both the Redis and the
+      channel-state server backends.
     * ``redis.asyncio.Redis`` — used directly for
       RSS-side keys that the queue object does not own
       (``rss:youtube:creators``,
-      ``rss:youtube:suppressed``).
+      ``rss:youtube:suppressed``, ``youtube:creator_map``).
+
+    Checks that only exist because channel state is spread over
+    Redis keys (meta orphans, the meta cache, tier placement,
+    multiple states) run only on the Redis backend; the cross-checks
+    against RSS and creator-map state run on both.
 
     Never mutates Redis. All repair modes belong in a
     later phase.
@@ -316,14 +333,14 @@ class ChannelQueueAuditor:
 
     def __init__(
         self,
-        queue: RedisChannelScrapeQueue,
+        queue: ChannelScrapeQueue,
         redis_client: aioredis.Redis,
         *,
         batch_size: int = 1000,
         sample_size: int = 5,
         limit: int | None = None,
     ) -> None:
-        self._queue: RedisChannelScrapeQueue = queue
+        self._queue: ChannelScrapeQueue = queue
         self._redis: aioredis.Redis = redis_client
         self._batch_size: int = batch_size
         self._sample_size: int = sample_size
@@ -343,8 +360,14 @@ class ChannelQueueAuditor:
         return members[:max(0, self._limit - inspected)]
 
     async def scan(self) -> ReconcileReport:
-        '''Run all Phase 1 scans and return a single
-        consolidated report.'''
+        '''Run the scans this backend supports and return a single
+        consolidated report.
+
+        The cross-checks against RSS and creator-map state run on
+        both backends; checks that only exist because channel state
+        was spread over Redis keys run only on the Redis backend and
+        are absent from ``report.drift`` elsewhere.
+        '''
         report: ReconcileReport = ReconcileReport(
             dry_run=True,
         )
@@ -373,38 +396,40 @@ class ChannelQueueAuditor:
         sched_orphans: DriftClassReport
         pending_orphans: DriftClassReport
         terminal_orphans: DriftClassReport
-        sched_orphans, pending_orphans, terminal_orphans = (
-            await self._scan_meta_orphans()
-        )
-        report.drift[sched_orphans.kind] = sched_orphans
-        report.drift[pending_orphans.kind] = (
-            pending_orphans
-        )
-        report.drift[terminal_orphans.kind] = (
-            terminal_orphans
-        )
-        for drift in await self._scan_meta_cache():
-            report.drift[drift.kind] = drift
-        tier_mismatch: DriftClassReport = (
-            await self._scan_tier_placement()
-        )
-        report.drift[tier_mismatch.kind] = tier_mismatch
+        if self._queue.backend == 'redis':
+            sched_orphans, pending_orphans, terminal_orphans = (
+                await self._scan_meta_orphans()
+            )
+            report.drift[sched_orphans.kind] = sched_orphans
+            report.drift[pending_orphans.kind] = (
+                pending_orphans
+            )
+            report.drift[terminal_orphans.kind] = (
+                terminal_orphans
+            )
+            for drift in await self._scan_meta_cache():
+                report.drift[drift.kind] = drift
+            tier_mismatch: DriftClassReport = (
+                await self._scan_tier_placement()
+            )
+            report.drift[tier_mismatch.kind] = tier_mismatch
         identity_missing: DriftClassReport = (
             await self._scan_identity_map_missing()
         )
         report.drift[identity_missing.kind] = (
             identity_missing
         )
-        multi_state: DriftClassReport = (
-            await self._scan_multiple_states()
-        )
-        report.drift[multi_state.kind] = multi_state
-        report.revivable_unresolved = (
-            await self._count_revivable_unresolved()
-        )
+        if self._queue.backend == 'redis':
+            multi_state: DriftClassReport = (
+                await self._scan_multiple_states()
+            )
+            report.drift[multi_state.kind] = multi_state
+            report.revivable_unresolved = (
+                await self._count_revivable_unresolved()
+            )
         return report
 
-    async def _count_revivable_unresolved(self) -> int:
+    async def _count_revivable_unresolved(self) -> int:  # redis-only
         '''Count terminal ``unresolved`` i: members that the
         ``unresolved-revive`` repair would re-schedule (read-only).'''
         state_key: str = self._queue._k_state(ChannelState.UNRESOLVED)
@@ -439,10 +464,6 @@ class ChannelQueueAuditor:
         sub: DriftClassReport = DriftClassReport(
             kind='channel_state_missing_rss_unseedable',
         )
-        scheduled_keys: list[str] = [
-            self._queue._k_scheduled(t)
-            for t in range(len(self._queue._tiers))
-        ]
         # Channel-ID members live in scheduled and
         # channel-ID terminal hashes. Handle-keyed
         # structures (unresolved + identity-failure
@@ -450,98 +471,51 @@ class ChannelQueueAuditor:
         # accounting scan because
         # ``rss:youtube:creators`` is keyed by
         # channel_id.
-        terminal_keys: list[str] = [
-            self._queue._k_state(s)
-            for s in sorted(
-                ChannelState.terminal_states(),
-                key=lambda s: s.value,
-            )
-        ]
         seen: set[str] = set()
         inspected: int = 0
-        for key in scheduled_keys:
-            inspected = await self._zscan_rss_members(
-                key, seen, main, sub, inspected,
-            )
-            if (
-                self._limit is not None
-                and inspected >= self._limit
-            ):
-                break
-        for key in terminal_keys:
-            inspected = await self._hscan_rss_members(
-                key, seen, main, sub, inspected,
-            )
-            if (
-                self._limit is not None
-                and inspected >= self._limit
-            ):
-                break
-        return main, sub
+        batch: list[str] = []
+        done: bool = False
 
-    async def _zscan_rss_members(
-        self,
-        key: str,
-        seen: set[str],
-        main: DriftClassReport,
-        sub: DriftClassReport,
-        inspected: int,
-    ) -> int:
-        '''ZSCAN one sorted-set key and check each page of
-        members against the RSS-accounting drift reports.
-
-        Returns the updated ``inspected`` count.
-        '''
-        cursor: int = 0
-        while True:
-            cursor, items = await self._redis.zscan(
-                key,
-                cursor=cursor,
-                count=self._batch_size,
-            )
-            done: bool
-            inspected, done = await self._emit_rss_accounting(
-                [member for member, _score in items],
-                seen, main, sub, inspected,
-            )
-            if done:
-                return inspected
-            if cursor == 0:
-                break
-        return inspected
-
-    async def _hscan_rss_members(
-        self,
-        key: str,
-        seen: set[str],
-        main: DriftClassReport,
-        sub: DriftClassReport,
-        inspected: int,
-    ) -> int:
-        '''HSCAN one hash key and check each page of members
-        against the RSS-accounting drift reports.
-
-        Returns the updated ``inspected`` count.
-        '''
-        cursor: int = 0
-        while True:
-            cursor, items_map = (
-                await self._redis.hscan(
-                    key,
-                    cursor=cursor,
-                    count=self._batch_size,
+        async def flush() -> tuple[int, bool]:
+            nonlocal batch
+            result: tuple[int, bool] = (
+                await self._emit_rss_accounting(
+                    batch, seen, main, sub, inspected,
                 )
             )
-            done: bool
-            inspected, done = await self._emit_rss_accounting(
-                list(items_map.keys()),
-                seen, main, sub, inspected,
-            )
-            if done:
-                return inspected
-            if cursor == 0:
-                break
-        return inspected
+            batch = []
+            return result
+
+        tier: int
+        for tier in range(self._queue.num_tiers):
+            member: str
+            _due: float
+            async for member, _due in self._queue.iter_scheduled(
+                tier,
+            ):
+                batch.append(member)
+                if len(batch) >= self._batch_size:
+                    inspected, done = await flush()
+                    if done:
+                        return main, sub
+        state: ChannelState
+        for state in sorted(
+            ChannelState.terminal_states(),
+            key=lambda s: s.value,
+        ):
+            parked_member: str
+            _record: dict[str, Any]
+            async for parked_member, _record in (
+                self._queue.iter_parked(state)
+            ):
+                batch.append(parked_member)
+                if len(batch) >= self._batch_size:
+                    inspected, done = await flush()
+                    if done:
+                        return main, sub
+        if batch:
+            inspected, done = await flush()
+        return main, sub
 
     async def _emit_rss_accounting(
         self,
@@ -586,18 +560,22 @@ class ChannelQueueAuditor:
             pipe.hexists(KEY_RSS_CREATORS, channel_id)
             pipe.hexists(KEY_RSS_SUPPRESSED, channel_id)
             pipe.hget(KEY_CREATOR_MAP, channel_id)
-            pipe.hget(self._queue._k_meta(member), 'handle')
-            pipe.hget(self._queue._k_meta(member), 'name')
         results: list[Any] = await pipe.execute()
+        meta: dict[str, dict[str, str | None]] = (
+            await self._queue.get_meta_fields(
+                batch, ['handle', 'name'],
+            )
+        )
         index: int
         for index, member in enumerate(batch):
             (
                 in_creators,
                 in_suppressed,
                 map_handle,
-                meta_handle,
-                meta_name,
-            ) = results[index * 5:(index + 1) * 5]
+            ) = results[index * 3:(index + 1) * 3]
+            fields: dict[str, str | None] = meta[member]
+            meta_handle: str | None = fields['handle']
+            meta_name: str | None = fields['name']
             if in_creators or in_suppressed:
                 continue
             main.count += 1
@@ -624,20 +602,6 @@ class ChannelQueueAuditor:
         report: DriftClassReport = DriftClassReport(
             kind='rss_creator_missing_channel_state',
         )
-        scheduled_keys: list[str] = [
-            self._queue._k_scheduled(t)
-            for t in range(len(self._queue._tiers))
-        ]
-        terminal_keys: list[str] = [
-            self._queue._k_state(s)
-            for s in sorted(
-                ChannelState.terminal_states(),
-                key=lambda s: s.value,
-            )
-        ]
-        unresolved_key: str = (
-            self._queue._k_unresolved()
-        )
         batch: list[str] = []
         inspected: int = 0
 
@@ -645,38 +609,15 @@ class ChannelQueueAuditor:
             nonlocal inspected
             if not batch:
                 return
-            pipe: aioredis.client.Pipeline = (
-                self._redis.pipeline(transaction=False)
-            )
-            for cid in batch:
-                member: str = f'i:{cid}'
-                for key in scheduled_keys:
-                    pipe.zscore(key, member)
-                for key in terminal_keys:
-                    pipe.hexists(key, member)
-                pipe.zscore(unresolved_key, member)
-            results: list[object] = await pipe.execute()
-            per_member: int = (
-                len(scheduled_keys)
-                + len(terminal_keys)
-                + 1  # +1 for unresolved queue zscore
+            members: list[str] = [
+                f'i:{cid}' for cid in batch
+            ]
+            present: set[str] = await self._queue.members_present(
+                members,
             )
             for i, cid in enumerate(batch):
-                group: list[object] = results[
-                    i * per_member:(i + 1) * per_member
-                ]
-                # Use 'is not' identity checks: ZSCORE
-                # returns 0.0 (not None) for score-zero
-                # members, and 0.0 == False under ==, so
-                # any equality-based form ('v not in
-                # (None, False)' or plain 'if v') would
-                # wrongly treat score-0 as absent.
-                present: bool = any(
-                    v is not None and v is not False
-                    for v in group
-                )
                 inspected += 1
-                if not present:
+                if members[i] not in present:
                     report.count += 1
                     if len(report.samples) < (
                         self._sample_size
@@ -753,32 +694,32 @@ class ChannelQueueAuditor:
         report: DriftClassReport,
         inspected: int,
     ) -> int:
-        '''HSCAN one terminal-state hash and check each
+        '''Walk one terminal state's parked members and check each
         channel-ID member against ``rss:youtube:suppressed``.
 
         Returns the updated ``inspected`` count.
         '''
-        key: str = self._queue._k_state(state)
-        cursor: int = 0
-        while True:
-            cursor, items = await self._redis.hscan(
-                key,
-                cursor=cursor,
-                count=self._batch_size,
-            )
-            channel_ids: list[str] = (
-                _extract_channel_ids(items.keys())
-            )
-            inspected = (
-                await self._check_suppression_batch(
-                    channel_ids, state, report, inspected,
+        batch: list[str] = []
+        member: str
+        record: dict[str, Any]
+        async for member, record in self._queue.iter_parked(state):
+            batch.extend(_extract_channel_ids([member]))
+            if len(batch) >= self._batch_size:
+                inspected = (
+                    await self._check_suppression_batch(
+                        batch, state, report, inspected,
+                    )
                 )
+                batch = []
+                if (
+                    self._limit is not None
+                    and inspected >= self._limit
+                ):
+                    return inspected
+        if batch:
+            inspected = await self._check_suppression_batch(
+                batch, state, report, inspected,
             )
-            if cursor == 0 or (
-                self._limit is not None
-                and inspected >= self._limit
-            ):
-                break
         return inspected
 
     async def _check_suppression_batch(
@@ -824,7 +765,7 @@ class ChannelQueueAuditor:
                 break
         return inspected
 
-    async def _scan_meta_orphans(
+    async def _scan_meta_orphans(  # redis-only
         self,
     ) -> tuple[
         DriftClassReport,
@@ -856,7 +797,7 @@ class ChannelQueueAuditor:
         )
         scheduled_keys: list[str] = [
             self._queue._k_scheduled(t)
-            for t in range(len(self._queue._tiers))
+            for t in range(self._queue.num_tiers)
         ]
         terminal_states: set[str] = {
             state.value
@@ -898,7 +839,7 @@ class ChannelQueueAuditor:
             )
         return scheduled_missing, pending_missing, terminal_missing
 
-    async def _check_meta_orphan_page(
+    async def _check_meta_orphan_page(  # redis-only
         self,
         keys: list[str],
         prefix: str,
@@ -978,11 +919,6 @@ class ChannelQueueAuditor:
         report: DriftClassReport = DriftClassReport(
             kind='rss_suppressed_channel_active',
         )
-        scheduled_keys: list[str] = [
-            self._queue._k_scheduled(t)
-            for t in range(len(self._queue._tiers))
-        ]
-        unresolved_key: str = self._queue._k_unresolved()
         inspected: int = 0
         cursor: int = 0
         while True:
@@ -991,27 +927,21 @@ class ChannelQueueAuditor:
                 cursor=cursor,
                 count=self._batch_size,
             )
-            pipe: aioredis.client.Pipeline = (
-                self._redis.pipeline(transaction=False)
-            )
             channel_ids: list[str] = []
             for channel_id in items.keys():
                 if not _CHANNEL_ID_RE.match(channel_id):
                     continue
                 channel_ids.append(channel_id)
-                member: str = f'i:{channel_id}'
-                for key in scheduled_keys:
-                    pipe.zscore(key, member)
-                pipe.zscore(unresolved_key, member)
             if channel_ids:
-                results: list[object] = await pipe.execute()
-                per_member: int = len(scheduled_keys) + 1
-                for i, channel_id in enumerate(channel_ids):
-                    group: list[object] = results[
-                        i * per_member:(i + 1) * per_member
-                    ]
+                present: set[str] = (
+                    await self._queue.members_present(
+                        [f'i:{cid}' for cid in channel_ids],
+                        active_only=True,
+                    )
+                )
+                for channel_id in channel_ids:
                     inspected += 1
-                    if any(_is_present(v) for v in group):
+                    if f'i:{channel_id}' in present:
                         report.count += 1
                         if (
                             len(report.samples)
@@ -1031,7 +961,7 @@ class ChannelQueueAuditor:
                 break
         return report
 
-    async def _scan_meta_cache(
+    async def _scan_meta_cache(  # redis-only
         self,
     ) -> tuple[
         DriftClassReport,
@@ -1051,7 +981,7 @@ class ChannelQueueAuditor:
             kind='terminal_hash_meta_disagrees',
         )
         inspected: int = 0
-        for tier in range(len(self._queue._tiers)):
+        for tier in range(self._queue.num_tiers):
             inspected = await self._scan_zset_missing_meta_key(
                 self._queue._k_scheduled(tier),
                 ChannelState.SCHEDULED,
@@ -1086,7 +1016,7 @@ class ChannelQueueAuditor:
                 break
         return zset_missing, terminal_missing, terminal_disagrees
 
-    async def _scan_zset_missing_meta_key(
+    async def _scan_zset_missing_meta_key(  # redis-only
         self,
         key: str,
         state: ChannelState,
@@ -1130,7 +1060,7 @@ class ChannelQueueAuditor:
                 break
         return inspected
 
-    async def _scan_terminal_meta_key(
+    async def _scan_terminal_meta_key(  # redis-only
         self,
         state: ChannelState,
         missing: DriftClassReport,
@@ -1192,14 +1122,14 @@ class ChannelQueueAuditor:
                 break
         return inspected
 
-    async def _scan_tier_placement(
+    async def _scan_tier_placement(  # redis-only
         self,
     ) -> DriftClassReport:
         report: DriftClassReport = DriftClassReport(
             kind='scheduled_tier_mismatch',
         )
         inspected: int = 0
-        for current_tier in range(len(self._queue._tiers)):
+        for current_tier in range(self._queue.num_tiers):
             cursor: int = 0
             key: str = self._queue._k_scheduled(current_tier)
             while True:
@@ -1249,7 +1179,7 @@ class ChannelQueueAuditor:
             except ValueError:
                 continue
             if not (
-                0 <= desired_tier < len(self._queue._tiers)
+                0 <= desired_tier < self._queue.num_tiers
                 and desired_tier != current_tier
             ):
                 continue
@@ -1274,7 +1204,7 @@ class ChannelQueueAuditor:
         seen: set[str] = set()
         inspected: int = 0
         batch: list[str] = []
-        async for member in self._iter_channel_id_authority_members():
+        async for member in self._iter_channel_id_members():
             if member in seen:
                 continue
             seen.add(member)
@@ -1310,7 +1240,7 @@ class ChannelQueueAuditor:
             if len(report.samples) < self._sample_size:
                 report.samples.append(DriftSample(member=member))
 
-    async def _scan_multiple_states(
+    async def _scan_multiple_states(  # redis-only
         self,
     ) -> DriftClassReport:
         report: DriftClassReport = DriftClassReport(
@@ -1322,7 +1252,7 @@ class ChannelQueueAuditor:
         async def add(member: str, state: str) -> None:
             states_by_member.setdefault(member, []).append(state)
 
-        for tier in range(len(self._queue._tiers)):
+        for tier in range(self._queue.num_tiers):
             cursor: int = 0
             key: str = self._queue._k_scheduled(tier)
             while True:
@@ -1398,50 +1328,65 @@ class ChannelQueueAuditor:
                 )
         return report
 
-    async def _iter_channel_id_authority_members(self):
-        for tier in range(len(self._queue._tiers)):
-            cursor: int = 0
-            while True:
-                cursor, items = await self._redis.zscan(
-                    self._queue._k_scheduled(tier),
-                    cursor=cursor,
-                    count=self._batch_size,
-                )
-                for member, _score in items:
-                    if member.startswith('i:') and _CHANNEL_ID_RE.match(
-                        member[2:],
-                    ):
-                        yield member
-                if cursor == 0:
-                    break
+    async def _iter_channel_id_members(self):
+        tier: int
+        for tier in range(self._queue.num_tiers):
+            member: str
+            _due: float
+            async for member, _due in self._queue.iter_scheduled(tier):
+                if member.startswith('i:') and _CHANNEL_ID_RE.match(
+                    member[2:],
+                ):
+                    yield member
+        state: ChannelState
         for state in ChannelState.terminal_states():
-            cursor = 0
-            while True:
-                cursor, items = await self._redis.hscan(
-                    self._queue._k_state(state),
-                    cursor=cursor,
-                    count=self._batch_size,
-                )
-                for member in items.keys():
-                    if member.startswith('i:') and _CHANNEL_ID_RE.match(
-                        member[2:],
-                    ):
-                        yield member
-                if cursor == 0:
-                    break
+            parked_member: str
+            _record: dict[str, Any]
+            async for parked_member, _record in (
+                self._queue.iter_parked(state)
+            ):
+                if parked_member.startswith('i:') and (
+                    _CHANNEL_ID_RE.match(parked_member[2:])
+                ):
+                    yield parked_member
 
     async def _populate_inspected(
         self, report: ReconcileReport,
     ) -> None:
         '''Populate ``report.inspected`` with key
         cardinalities from both channel and RSS sides.'''
+        if self._queue.backend == 'redis':
+            await self._populate_inspected_redis(report)
+            return
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        pipe.hlen(KEY_RSS_CREATORS)
+        pipe.hlen(KEY_RSS_SUPPRESSED)
+        results: list[int] = await pipe.execute()
+        report.inspected['rss_creators'] = results[0]
+        report.inspected['rss_suppressed'] = results[1]
+        counts: dict[ChannelState, int] = (
+            await self._queue.count_by_state()
+        )
+        report.inspected['unresolved_members'] = counts.get(
+            ChannelState.UNRESOLVED, 0,
+        )
+        tiers: dict[int, int] = await self._queue.count_by_tier()
+        report.inspected['scheduled_members'] = sum(
+            tiers.values(),
+        )
+
+    async def _populate_inspected_redis(  # redis-only
+        self, report: ReconcileReport,
+    ) -> None:
         pipe: aioredis.client.Pipeline = (
             self._redis.pipeline(transaction=False)
         )
         pipe.hlen(KEY_RSS_CREATORS)
         pipe.hlen(KEY_RSS_SUPPRESSED)
         pipe.zcard(self._queue._k_unresolved())
-        for t in range(len(self._queue._tiers)):
+        for t in range(self._queue.num_tiers):
             pipe.zcard(self._queue._k_scheduled(t))
         results: list[int] = await pipe.execute()
         report.inspected['rss_creators'] = results[0]
@@ -1488,12 +1433,12 @@ class ChannelQueueRepairer:
 
     def __init__(
         self,
-        queue: RedisChannelScrapeQueue,
+        queue: ChannelScrapeQueue,
         redis_client: aioredis.Redis,
         *,
         batch_size: int = 1000,
     ) -> None:
-        self._queue: RedisChannelScrapeQueue = queue
+        self._queue: ChannelScrapeQueue = queue
         self._redis: aioredis.Redis = redis_client
         self._batch_size: int = batch_size
 
@@ -1505,20 +1450,35 @@ class ChannelQueueRepairer:
             raise ValueError(
                 f'unknown repair mode: {options.mode!r}'
             )
+        if (
+            self._queue.backend != 'redis'
+            and options.mode in REDIS_ONLY_REPAIR_MODES
+        ):
+            raise ValueError(
+                f'repair mode {options.mode} needs the redis backend'
+            )
         counts: dict[str, int] = {}
         modes: tuple[str, ...]
         if options.mode == 'all-safe':
-            modes = (
-                'creator-map-missing',
-                'rss-missing',
-                'rss-seed',
-                'rss-suppress',
-                'meta-orphans',
-                'meta-cache',
-                'state-membership',
-                'tier-placement',
-                'unresolved-revive',
-            )
+            if self._queue.backend == 'redis':
+                modes = (
+                    'creator-map-missing',
+                    'rss-missing',
+                    'rss-seed',
+                    'rss-suppress',
+                    'meta-orphans',
+                    'meta-cache',
+                    'state-membership',
+                    'tier-placement',
+                    'unresolved-revive',
+                )
+            else:
+                modes = (
+                    'creator-map-missing',
+                    'rss-missing',
+                    'rss-seed',
+                    'rss-suppress',
+                )
         else:
             modes = (options.mode,)
         for mode in modes:
@@ -1562,7 +1522,7 @@ class ChannelQueueRepairer:
                 )
         return counts
 
-    async def _repair_unresolved_revive(
+    async def _repair_unresolved_revive(  # redis-only
         self,
         options: RepairOptions,
         counts: dict[str, int],
@@ -1623,13 +1583,13 @@ class ChannelQueueRepairer:
                 0,
                 min(
                     options.default_channel_tier,
-                    len(self._queue._tiers) - 1,
+                    self._queue.num_tiers - 1,
                 ),
             )
         # Second-to-last tier by default. The catch-all
         # lowest tier is deliberately reserved for channels
         # we care about least.
-        return max(0, len(self._queue._tiers) - 2)
+        return max(0, self._queue.num_tiers - 2)
 
     def _default_rss_tier(
         self, options: RepairOptions,
@@ -1641,16 +1601,10 @@ class ChannelQueueRepairer:
         return options.rss_queue_tiers[-1]
 
     async def _channel_present(self, member: str) -> bool:
-        pipe: aioredis.client.Pipeline = (
-            self._redis.pipeline(transaction=False)
+        present: set[str] = await self._queue.members_present(
+            [member],
         )
-        pipe.zscore(self._queue._k_unresolved(), member)
-        for tier in range(len(self._queue._tiers)):
-            pipe.zscore(self._queue._k_scheduled(tier), member)
-        for state in ChannelState.terminal_states():
-            pipe.hexists(self._queue._k_state(state), member)
-        results: list[object] = await pipe.execute()
-        return any(_is_present(v) for v in results)
+        return member in present
 
     def _score_for_member(
         self,
@@ -1671,7 +1625,7 @@ class ChannelQueueRepairer:
             + _stable_jitter_seconds(member, spread)
         )
 
-    async def _tier_for_channel(
+    async def _tier_for_channel(  # redis-only
         self,
         channel_id: str,
         options: RepairOptions,
@@ -1684,7 +1638,7 @@ class ChannelQueueRepairer:
                 tier = int(raw)
             except ValueError:
                 tier = self._default_channel_tier(options)
-            return max(0, min(tier, len(self._queue._tiers) - 1))
+            return max(0, min(tier, self._queue.num_tiers - 1))
         tier = self._default_channel_tier(options)
         await self._redis.hsetnx(
             self._queue._k_tiers(),
@@ -1703,6 +1657,31 @@ class ChannelQueueRepairer:
         member: str = f'i:{channel_id}'
         if await self._channel_present(member):
             return False
+        if self._queue.backend != 'redis':
+            now: str = str(int(time.time()))
+            queued: bool = await self._queue.enqueue_scheduled(
+                channel_id, source=options.source,
+            )
+            if not queued:
+                return False
+            await self._queue.set_meta(
+                member,
+                reconciled_at=now,
+                reconcile_reason=reason,
+            )
+            return True
+        return await self._schedule_channel_redis(
+            member, reason=reason, options=options,
+        )
+
+    async def _schedule_channel_redis(  # redis-only
+        self,
+        member: str,
+        *,
+        reason: str,
+        options: RepairOptions,
+    ) -> bool:
+        channel_id: str = member[2:]
         tier: int = await self._tier_for_channel(
             channel_id, options,
         )
@@ -1813,38 +1792,16 @@ class ChannelQueueRepairer:
         batched form of :meth:`_channel_present`.'''
         if not channel_ids:
             return []
-        keys: list[tuple[str, str]] = (
-            [('zscore', self._queue._k_unresolved())]
-            + [
-                ('zscore', self._queue._k_scheduled(tier))
-                for tier in range(len(self._queue._tiers))
-            ]
-            + [
-                ('hexists', self._queue._k_state(state))
-                for state in ChannelState.terminal_states()
-            ]
+        members: list[str] = [
+            f'i:{channel_id}' for channel_id in channel_ids
+        ]
+        present: set[str] = await self._queue.members_present(
+            members,
         )
-        pipe: aioredis.client.Pipeline = (
-            self._redis.pipeline(transaction=False)
-        )
-        channel_id: str
-        for channel_id in channel_ids:
-            member: str = f'i:{channel_id}'
-            command: str
-            key: str
-            for command, key in keys:
-                if command == 'zscore':
-                    pipe.zscore(key, member)
-                else:
-                    pipe.hexists(key, member)
-        results: list[object] = await pipe.execute()
         absent: list[str] = []
         index: int
         for index, channel_id in enumerate(channel_ids):
-            group: list[object] = results[
-                index * len(keys):(index + 1) * len(keys)
-            ]
-            if not any(_is_present(value) for value in group):
+            if members[index] not in present:
                 absent.append(channel_id)
         return absent
 
@@ -1879,6 +1836,28 @@ class ChannelQueueRepairer:
             )
         return repaired
 
+    async def _iter_channel_id_members(self):
+        tier: int
+        for tier in range(self._queue.num_tiers):
+            member: str
+            _due: float
+            async for member, _due in self._queue.iter_scheduled(tier):
+                if member.startswith('i:') and _CHANNEL_ID_RE.match(
+                    member[2:],
+                ):
+                    yield member
+        state: ChannelState
+        for state in ChannelState.terminal_states():
+            parked_member: str
+            _record: dict[str, Any]
+            async for parked_member, _record in (
+                self._queue.iter_parked(state)
+            ):
+                if parked_member.startswith('i:') and (
+                    _CHANNEL_ID_RE.match(parked_member[2:])
+                ):
+                    yield parked_member
+
     def _batch_budget(
         self,
         repaired_in_mode: int,
@@ -1904,14 +1883,25 @@ class ChannelQueueRepairer:
 
         A member is skipped when it is in an RSS-suppressing terminal
         state, explicitly suppressed, or has not completed its first
-        full channel scrape: the channel scraper adds such a channel
-        to the RSS queue itself once that scrape completes, so RSS
-        cannot make its newest videos 'known' and cut it short. A
-        member already in the RSS creators hash only gets its names
-        index entry healed.
+        full channel scrape. A member already in the RSS creators
+        hash only gets its names index entry healed.
 
         :returns: number of repairs applied
         '''
+        if self._queue.backend == 'redis':
+            return await self._rss_seed_batch_redis(
+                members, options, budget,
+            )
+        return await self._rss_seed_batch_server(
+            members, options, budget,
+        )
+
+    async def _rss_seed_batch_redis(  # redis-only
+        self,
+        members: list[str],
+        options: RepairOptions,
+        budget: int | None,
+    ) -> int:
         if budget == 0:
             return 0
         states: list[ChannelState] = sorted(
@@ -1988,44 +1978,123 @@ class ChannelQueueRepairer:
                 break
         return repaired
 
+    async def _rss_seed_batch_server(
+        self,
+        members: list[str],
+        options: RepairOptions,
+        budget: int | None,
+    ) -> int:
+        '''The server-backend form of :meth:`_rss_seed_batch`: the
+        channel side goes through the queue interface.'''
+        if budget == 0:
+            return 0
+        meta: dict[str, dict[str, str | None]] = (
+            await self._queue.get_meta_fields(
+                members,
+                [
+                    'state', 'successful_scrapes',
+                    'last_attempt_at', 'handle', 'name',
+                ],
+            )
+        )
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        member: str
+        for member in members:
+            channel_id: str = member[2:]
+            pipe.hexists(KEY_RSS_SUPPRESSED, channel_id)
+            pipe.hget(KEY_RSS_CREATORS, channel_id)
+            pipe.hget(KEY_CREATOR_MAP, channel_id)
+        results: list[Any] = await pipe.execute()
+        repaired: int = 0
+        done: set[str] = set()
+        index: int
+        for index, member in enumerate(members):
+            if member in done:
+                continue
+            done.add(member)
+            fields: dict[str, str | None] = meta[member]
+            in_suppressed: Any
+            existing_label: str | None
+            map_handle: str | None
+            (
+                in_suppressed,
+                existing_label,
+                map_handle,
+            ) = results[index * 3:(index + 1) * 3]
+            terminal: ChannelState | None = None
+            raw_state: str | None = fields['state']
+            if raw_state:
+                try:
+                    candidate: ChannelState = ChannelState(raw_state)
+                except ValueError:
+                    candidate = None
+                if (
+                    candidate is not None
+                    and candidate in ChannelState.terminal_states()
+                ):
+                    terminal = candidate
+            if terminal in RSS_SUPPRESSING_STATES or in_suppressed:
+                continue
+            if existing_label is not None:
+                if existing_label and await self._redis.sadd(
+                    'rss:youtube:names', existing_label.lower(),
+                ):
+                    repaired += 1
+            elif awaiting_first_full_scrape(
+                fields['state'],
+                fields['successful_scrapes'],
+                fields['last_attempt_at'],
+            ):
+                continue
+            else:
+                label: str | None = (
+                    map_handle
+                    or fields['handle']
+                    or fields['name']
+                )
+                if not label:
+                    continue
+                await self._write_rss_seed(
+                    member[2:], label, options,
+                )
+                repaired += 1
+            if budget is not None and repaired >= budget:
+                break
+        return repaired
+
     async def _repair_rss_suppress(
         self,
         options: RepairOptions,
         counts: dict[str, int],
     ) -> int:
         repaired: int = 0
+        state: ChannelState
         for state in sorted(
             RSS_SUPPRESSING_STATES,
             key=lambda item: item.value,
         ):
-            cursor: int = 0
-            state_key: str = self._queue._k_state(state)
-            while True:
-                cursor, items = await self._redis.hscan(
-                    state_key,
-                    cursor=cursor,
-                    count=self._batch_size,
+            member: str
+            record: dict[str, Any]
+            async for member, record in self._queue.iter_parked(state):
+                if not member.startswith('i:'):
+                    continue
+                channel_id: str = member[2:]
+                if not _CHANNEL_ID_RE.match(channel_id):
+                    continue
+                changed: bool = await self._write_rss_suppressed(
+                    channel_id, state, options,
                 )
-                for member in items.keys():
-                    if not member.startswith('i:'):
-                        continue
-                    channel_id: str = member[2:]
-                    if not _CHANNEL_ID_RE.match(channel_id):
-                        continue
-                    changed: bool = await self._write_rss_suppressed(
-                        channel_id, state, options,
-                    )
-                    if changed:
-                        repaired += 1
-                    if self._budget_done(
-                        repaired, counts, options,
-                    ):
-                        return repaired
-                if cursor == 0:
-                    break
+                if changed:
+                    repaired += 1
+                if self._budget_done(
+                    repaired, counts, options,
+                ):
+                    return repaired
         return repaired
 
-    async def _repair_meta_orphans(
+    async def _repair_meta_orphans(  # redis-only
         self,
         options: RepairOptions,
         counts: dict[str, int],
@@ -2071,13 +2140,13 @@ class ChannelQueueRepairer:
                 return repaired
         return repaired
 
-    async def _repair_meta_cache(
+    async def _repair_meta_cache(  # redis-only
         self,
         options: RepairOptions,
         counts: dict[str, int],
     ) -> int:
         repaired: int = 0
-        for tier in range(len(self._queue._tiers)):
+        for tier in range(self._queue.num_tiers):
             cursor: int = 0
             key: str = self._queue._k_scheduled(tier)
             while True:
@@ -2138,13 +2207,13 @@ class ChannelQueueRepairer:
                     break
         return repaired
 
-    async def _repair_tier_placement(
+    async def _repair_tier_placement(  # redis-only
         self,
         options: RepairOptions,
         counts: dict[str, int],
     ) -> int:
         repaired: int = 0
-        for current_tier in range(len(self._queue._tiers)):
+        for current_tier in range(self._queue.num_tiers):
             cursor: int = 0
             current_key: str = self._queue._k_scheduled(
                 current_tier,
@@ -2171,7 +2240,7 @@ class ChannelQueueRepairer:
                     if (
                         desired_tier == current_tier
                         or desired_tier < 0
-                        or desired_tier >= len(self._queue._tiers)
+                        or desired_tier >= self._queue.num_tiers
                     ):
                         continue
                     pipe: aioredis.client.Pipeline = (
@@ -2192,7 +2261,7 @@ class ChannelQueueRepairer:
                     break
         return repaired
 
-    async def _repair_state_membership(
+    async def _repair_state_membership(  # redis-only
         self,
         options: RepairOptions,
         counts: dict[str, int],
@@ -2209,7 +2278,7 @@ class ChannelQueueRepairer:
         repaired: int = 0
         scheduled_keys: list[str] = [
             self._queue._k_scheduled(t)
-            for t in range(len(self._queue._tiers))
+            for t in range(self._queue.num_tiers)
         ]
         active_keys: list[str] = [
             self._queue._k_unresolved(),
@@ -2314,7 +2383,7 @@ class ChannelQueueRepairer:
         await pipe.execute()
         return changed
 
-    async def _ensure_meta_state(
+    async def _ensure_meta_state(  # redis-only
         self,
         member: str,
         state: ChannelState,
@@ -2338,39 +2407,7 @@ class ChannelQueueRepairer:
         await self._redis.hset(meta_key, mapping=mapping)
         return True
 
-    async def _iter_channel_id_members(self):
-        for tier in range(len(self._queue._tiers)):
-            cursor: int = 0
-            while True:
-                cursor, items = await self._redis.zscan(
-                    self._queue._k_scheduled(tier),
-                    cursor=cursor,
-                    count=self._batch_size,
-                )
-                for member, _score in items:
-                    if member.startswith('i:') and _CHANNEL_ID_RE.match(
-                        member[2:],
-                    ):
-                        yield member
-                if cursor == 0:
-                    break
-        for state in ChannelState.terminal_states():
-            cursor = 0
-            while True:
-                cursor, items = await self._redis.hscan(
-                    self._queue._k_state(state),
-                    cursor=cursor,
-                    count=self._batch_size,
-                )
-                for member in items.keys():
-                    if member.startswith('i:') and _CHANNEL_ID_RE.match(
-                        member[2:],
-                    ):
-                        yield member
-                if cursor == 0:
-                    break
-
-    async def _iter_meta_records(self):
+    async def _iter_meta_records(self):  # redis-only
         async for key in self._redis.scan_iter(
             match=f'{self._queue._k_meta("")}*',
             count=self._batch_size,

@@ -318,6 +318,99 @@ class TestPublicRedisHelpers(_QueueInterfaceTestBase):
         )
 
 
+class TestMembersPresent(_QueueInterfaceTestBase):
+
+    async def test_scheduled_parked_and_unresolved_are_present(
+        self,
+    ) -> None:
+        scheduled: str = 'i:UCsched'
+        parked: str = 'i:UCparked'
+        unresolved: str = 'i:UCunres'
+        absent: str = 'i:UCabsent'
+        await self.redis.zadd(
+            self.queue.scheduled_tier_key(1), {scheduled: 0.0},
+        )
+        await self.redis.hset(
+            self.queue._k_state(ChannelState.REMOVED), parked, '{}',
+        )
+        await self.redis.zadd(
+            self.queue._k_unresolved(), {unresolved: 1.0},
+        )
+        present: set[str] = await self.queue.members_present(
+            [scheduled, parked, unresolved, absent],
+        )
+        self.assertEqual(present, {scheduled, parked, unresolved})
+
+    async def test_active_only_excludes_terminal_parked(self) -> None:
+        scheduled: str = 'i:UCsched'
+        parked: str = 'i:UCparked'
+        unresolved: str = 'i:UCunres'
+        await self.redis.zadd(
+            self.queue.scheduled_tier_key(1), {scheduled: 1.0},
+        )
+        await self.redis.hset(
+            self.queue._k_state(ChannelState.LOW_SUBS), parked, '{}',
+        )
+        await self.redis.zadd(
+            self.queue._k_unresolved(), {unresolved: 1.0},
+        )
+        present: set[str] = await self.queue.members_present(
+            [scheduled, parked, unresolved], active_only=True,
+        )
+        self.assertEqual(present, {scheduled, unresolved})
+
+    async def test_meta_state_alone_is_not_presence(self) -> None:
+        member: str = 'i:UCmetaonly'
+        await self.redis.hset(
+            self.queue._k_meta(member),
+            mapping={'state': ChannelState.SCHEDULED.value},
+        )
+        self.assertEqual(
+            await self.queue.members_present([member]), set(),
+        )
+
+    async def test_zset_member_without_meta_is_present(self) -> None:
+        member: str = 'i:UCzsetonly'
+        await self.redis.zadd(
+            self.queue.scheduled_tier_key(0), {member: 2.0},
+        )
+        self.assertEqual(
+            await self.queue.members_present([member]), {member},
+        )
+
+
+class TestGetMetaFields(_QueueInterfaceTestBase):
+
+    async def test_returns_values_and_none(self) -> None:
+        member: str = 'i:UCfields'
+        await self.redis.hset(
+            self.queue._k_meta(member),
+            mapping={'handle': 'someone', 'state': 'scheduled'},
+        )
+        fields: dict[str, dict[str, str | None]] = (
+            await self.queue.get_meta_fields(
+                [member, 'i:UCmissing'], ['handle', 'state'],
+            )
+        )
+        self.assertEqual(
+            fields[member],
+            {'handle': 'someone', 'state': 'scheduled'},
+        )
+        self.assertEqual(
+            fields['i:UCmissing'],
+            {'handle': None, 'state': None},
+        )
+
+    async def test_empty_inputs(self) -> None:
+        self.assertEqual(
+            await self.queue.get_meta_fields([], ['handle']), {},
+        )
+        self.assertEqual(
+            await self.queue.get_meta_fields(['i:UCx'], []),
+            {'i:UCx': {}},
+        )
+
+
 class TestAbcDeclaresInterface(unittest.TestCase):
 
     def test_abc_declares_interface(self) -> None:
@@ -330,6 +423,8 @@ class TestAbcDeclaresInterface(unittest.TestCase):
             'top_parked',
             'iter_scheduled',
             'topic_tier',
+            'members_present',
+            'get_meta_fields',
         )
         name: str
         for name in names:

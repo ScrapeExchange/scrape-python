@@ -1114,6 +1114,25 @@ class ChannelScrapeQueue(ABC):
     ) -> None: ...
 
     @abstractmethod
+    async def members_present(
+        self, members: list[str], *, active_only: bool = False,
+    ) -> set[str]:
+        '''The *members* that have channel queue state.
+
+        Present means scheduled, unresolved or parked in a terminal
+        state; with ``active_only`` only scheduled or unresolved
+        counts. This does not read the meta hash's ``state`` field:
+        reconcile exists to find drift between the two.
+        '''
+
+    @abstractmethod
+    async def get_meta_fields(
+        self, members: list[str], fields: list[str],
+    ) -> dict[str, dict[str, str | None]]:
+        '''Per member, the value of each of *fields* (``None`` when
+        absent).'''
+
+    @abstractmethod
     async def count_by_state(
         self,
     ) -> dict[ChannelState, int]: ...
@@ -2610,6 +2629,75 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
             await self._redis.hdel(self._k_meta(member), *fields)
             if _LISTING_FIELDS.intersection(fields):
                 await self.recount_listing(member)
+
+    async def members_present(
+        self, members: list[str], *, active_only: bool = False,
+    ) -> set[str]:
+        '''The members with a scheduled tier score, an unresolved
+        score or (unless *active_only*) a terminal state hash entry.
+
+        One non-transactional pipeline per call.
+        '''
+        if not members:
+            return set()
+        terminal_ordered: list[ChannelState] = sorted(
+            ChannelState.terminal_states(),
+            key=lambda s: s.value,
+        )
+        num_tiers: int = len(self._tiers)
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        member: str
+        for member in members:
+            for tier in range(num_tiers):
+                pipe.zscore(self._k_scheduled(tier), member)
+            if not active_only:
+                for state in terminal_ordered:
+                    pipe.hexists(self._k_state(state), member)
+            pipe.zscore(self._k_unresolved(), member)
+        results: list[object] = await pipe.execute()
+        width: int = num_tiers + 1
+        if not active_only:
+            width += len(terminal_ordered)
+        present: set[str] = set()
+        for index, member in enumerate(members):
+            group: list[object] = results[
+                index * width:(index + 1) * width
+            ]
+            # ZSCORE returns 0.0 for a score-zero member; only
+            # None (or False from HEXISTS) means absent.
+            if any(
+                value is not None and value is not False
+                for value in group
+            ):
+                present.add(member)
+        return present
+
+    async def get_meta_fields(
+        self, members: list[str], fields: list[str],
+    ) -> dict[str, dict[str, str | None]]:
+        '''Per member, the value of each of *fields* (``None`` when
+        absent), read with one HMGET per member in a single pipeline.'''
+        out: dict[str, dict[str, str | None]] = {
+            member: {field: None for field in fields}
+            for member in members
+        }
+        if not members or not fields:
+            return out
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        member: str
+        for member in members:
+            pipe.hmget(self._k_meta(member), fields)
+        rows: list[list[str | None]] = await pipe.execute()
+        values: list[str | None]
+        for member, values in zip(members, rows):
+            field: str
+            for field, value in zip(fields, values):
+                out[member][field] = value
+        return out
 
     async def count_by_state(
         self,
