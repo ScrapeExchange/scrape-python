@@ -1766,7 +1766,7 @@ async def _worker_sleep(seconds: float, *, worker_index: int) -> None:
     '''Sleep, publishing the delay in ``worker_sleep_seconds`` (0 while
     the worker is active).'''
     gauge = METRIC_WORKER_SLEEP_SECONDS.labels(
-        platform='youtube', scraper='youtube_channel',
+        platform='youtube', scraper='channel_scraper',
         worker_id=str(worker_index),
     )
     gauge.set(seconds)

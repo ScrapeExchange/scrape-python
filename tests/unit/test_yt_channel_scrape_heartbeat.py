@@ -118,7 +118,7 @@ class StoreFullBackoffTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(delays, [2.5])
         sleep_gauge.labels.assert_called_with(
-            platform='youtube', scraper='youtube_channel',
+            platform='youtube', scraper='channel_scraper',
             worker_id='0',
         )
         set_calls: list[Any] = [
