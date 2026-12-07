@@ -1,7 +1,7 @@
 # Efficient and resumable channel queue imports
 
 Date: 2026-12-06
-Status: proposed; known-channel policy awaiting owner feedback
+Status: proposed; owner decisions recorded 2026-12-07
 
 ## Purpose
 
@@ -61,7 +61,7 @@ knowledge from incomplete state.
 
 Expose `--known-scope queue|inventories`. Preserve `queue` as the
 default for compatibility. Recommend `inventories` for the large-file
-workflow discussed here, subject to owner approval of its semantics.
+workflow discussed here; the owner approved these semantics.
 
 `queue` skips an ID if any of these exact records exists:
 
@@ -387,9 +387,11 @@ import. An implementation plan and Hermes review follow approval of
 this design; no implementation or production changes are authorized by
 the existence of this document.
 
-## Decisions requiring owner feedback
+## Owner decisions (2026-12-07)
 
-Should RSS-only and identity-only observations suppress channel queue
-admission? The proposed `inventories` scope says yes; legacy `queue`
-scope says no. Strict lifetime history remains a separate requirement
-even when the broader scope is selected.
+- RSS-only and identity-only observations suppress queue admission only
+  when the operator passes `--known-scope inventories`. The default
+  stays `queue`, which keeps today's behavior.
+- "Previously seen" means the retained inventories listed above. A
+  durable lifetime seen ledger is out of scope and remains separate
+  fleet work, for example in the channel-state server.
