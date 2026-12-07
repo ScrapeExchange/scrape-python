@@ -111,9 +111,6 @@ pub struct ServeConfig {
     )]
     pub disk_reserve_bytes: u64,
     /// Most partitions merges may rewrite while a snapshot is pinned.
-    ///
-    /// TODO(Task 18): enforce this once snapshots pin generations; the
-    /// setting is validated and carried but not yet used.
     #[arg(
         long,
         env = "CHANNEL_SERVER_BACKUP_MERGE_FRACTION",

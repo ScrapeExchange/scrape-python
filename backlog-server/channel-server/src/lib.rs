@@ -19,6 +19,7 @@ pub mod commands;
 pub mod config;
 pub mod counts;
 pub mod id;
+pub mod import;
 pub mod leases;
 pub mod manifest;
 pub mod merge;
@@ -30,6 +31,7 @@ pub mod record;
 pub mod scan;
 pub mod schedule;
 pub mod server;
+pub mod snapshot;
 pub mod store;
 pub mod wal;
 

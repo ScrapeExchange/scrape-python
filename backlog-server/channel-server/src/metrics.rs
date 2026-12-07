@@ -234,6 +234,12 @@ impl ChannelMetrics {
         );
         simple_gauge(
             &mut out,
+            "channel_snapshots",
+            "Snapshot directories under the data directory",
+            snap.snapshots,
+        );
+        simple_gauge(
+            &mut out,
             "channel_scans_running",
             "Background scans currently running",
             self.scans_running.load(Ordering::Relaxed) as u64,
@@ -345,6 +351,8 @@ pub struct Snapshot {
     pub wal_cap: u64,
     /// Commands refused for back-pressure.
     pub busy_replies: u64,
+    /// Snapshot directories under the data directory.
+    pub snapshots: u64,
 }
 
 #[cfg(test)]
@@ -366,6 +374,7 @@ mod tests {
             delta_cap: 300,
             wal_cap: 400,
             busy_replies: 7,
+            snapshots: 2,
         }
     }
 
@@ -395,6 +404,7 @@ mod tests {
         assert!(s.contains("channel_delta_cap_bytes 300"));
         assert!(s.contains("channel_busy_replies_total 7"));
         assert!(s.contains("channel_fs_free_bytes 5000"));
+        assert!(s.contains("channel_snapshots 2"));
         assert!(s.contains("channel_scans_running 2"));
         assert!(s.contains("channel_merge_failures_total 1"));
         assert!(

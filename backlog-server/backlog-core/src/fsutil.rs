@@ -39,6 +39,13 @@ pub fn remove_tmp_files(dir: &Path) -> io::Result<usize> {
         let entry: fs::DirEntry = entry?;
         let p: PathBuf = entry.path();
         if entry.file_type()?.is_dir() {
+            // Snapshots hold hard links to immutable files and an
+            // import spool is deleted on open, restart or `BEGIN`;
+            // neither may be touched here.
+            let name: std::ffi::OsString = entry.file_name();
+            if name == "snapshots" || name == "import" {
+                continue;
+            }
             removed += remove_tmp_files(&p)?;
         } else if p.extension().is_some_and(|e| e == "tmp") {
             fs::remove_file(&p)?;

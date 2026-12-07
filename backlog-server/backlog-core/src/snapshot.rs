@@ -43,7 +43,9 @@ pub fn utc_stamp(secs: u64) -> String {
     )
 }
 
-fn link_dir_files(src: &Path, dst: &Path, ext: &str) -> io::Result<()> {
+/// Link every *ext* file of *src* into *dst* (created if needed) and
+/// fsync *dst*. A missing *src* is an empty directory.
+pub fn link_files(src: &Path, dst: &Path, ext: &str) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     if src.exists() {
         for e in fs::read_dir(src)?.flatten() {
@@ -98,9 +100,9 @@ pub fn link_snapshot(
     fsync_dir(&dst_base)?;
     for lane in ["main", "priority"] {
         let rel: PathBuf = Path::new("lanes").join(lane);
-        link_dir_files(&queue_dir.join(&rel), &dest.join(&rel), "seg")?;
+        link_files(&queue_dir.join(&rel), &dest.join(&rel), "seg")?;
     }
-    link_dir_files(&queue_dir.join("wal"), &dest.join("wal"), "log")?;
+    link_files(&queue_dir.join("wal"), &dest.join("wal"), "log")?;
     fsync_dir(&dest)?;
     fsync_dir(&parent)?;
     Ok(dest)

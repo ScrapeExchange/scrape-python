@@ -163,6 +163,10 @@ impl Request {
             | Request::IterState { .. }
             | Request::TopState { .. }
             | Request::SearchMeta { .. } => CommandKind::Read,
+            Request::Snapshot
+            | Request::ImportBegin
+            | Request::ImportBatch { .. }
+            | Request::ImportEnd => CommandKind::Admin,
         }
     }
 }

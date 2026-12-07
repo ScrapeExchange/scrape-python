@@ -114,6 +114,7 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
         checkpoint_interval: cfg.checkpoint_period(),
         merge_interval: cfg.merge_period(),
         reserve_bytes: cfg.disk_reserve_bytes,
+        backup_merge_fraction: cfg.backup_merge_fraction,
         pacer: Pacer::new(WritePacing::default()),
         data_dir: cfg.data_dir.clone(),
         metrics,

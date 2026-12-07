@@ -10,7 +10,8 @@
 //! connections: it never touches the owner's state and its INFO and
 //! `/metrics` snapshots never block.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 #[cfg(test)]
@@ -69,7 +70,7 @@ struct MergeResult {
 
 /// How the owner loop learns the data directory's free space. The
 /// server passes a `statvfs` reader; tests inject a value.
-pub type FreeSpace = Arc<dyn Fn(&Path) -> u64 + Send + Sync>;
+pub use crate::owner::FreeSpace;
 
 /// Test-only knobs for the owner loop. Nothing here exists in release
 /// builds.
@@ -125,6 +126,9 @@ pub struct OwnerRuntime {
     pub merge_interval: Duration,
     /// Free space below which merges are skipped.
     pub reserve_bytes: u64,
+    /// Fraction of partitions merges may rewrite while a snapshot is
+    /// pinned.
+    pub backup_merge_fraction: f64,
     /// Shared write pacer for merge output.
     pub pacer: Arc<Pacer>,
     /// The data directory (for free-space checks).
@@ -154,6 +158,7 @@ impl OwnerRuntime {
             checkpoint_interval: Duration::from_secs(60),
             merge_interval: Duration::from_secs(3_600),
             reserve_bytes: 0,
+            backup_merge_fraction: 0.1,
             pacer: Pacer::new(WritePacing::default()),
             data_dir: PathBuf::new(),
             metrics: Arc::new(ChannelMetrics::new()),
@@ -213,6 +218,9 @@ pub fn spawn_owner_with(
         // The server runs Deferred: one fsync per batch, not per
         // command.
         owner.store.set_sync_mode(SyncMode::Deferred);
+        owner.set_snapshot_limits(Arc::clone(&rt.free_space), rt.reserve_bytes);
+        let mut backup_budget =
+            crate::snapshot::BackupMergeBudget::new(rt.backup_merge_fraction);
         let metrics: Arc<ChannelMetrics> = Arc::clone(&rt.metrics);
         let scans: Arc<std::sync::atomic::AtomicUsize> =
             metrics.scans_running();
@@ -293,7 +301,8 @@ pub fn spawn_owner_with(
                     for (reply, job) in scans_ready {
                         spawn_scan(job, reply, scan_tx.clone(), &scans);
                     }
-                    if now != snapshot_at {
+                    let dirty: bool = owner.take_views_dirty();
+                    if dirty || now != snapshot_at {
                         refresh_views(
                             &cached_info,
                             &cached_metrics,
@@ -328,6 +337,7 @@ pub fn spawn_owner_with(
                             &mut last_partition,
                             &mut merge_task,
                             &merge_tx,
+                            &mut backup_budget,
                         );
                     }
                     refresh_views(
@@ -382,6 +392,7 @@ pub fn spawn_owner_with(
                         &mut last_partition,
                         &mut merge_task,
                         &merge_tx,
+                        &mut backup_budget,
                     );
                 }
                 _ = stop.changed() => break,
@@ -442,6 +453,7 @@ fn start_merge(
     last_partition: &mut Option<u8>,
     merge_task: &mut Option<JoinHandle<()>>,
     merge_tx: &mpsc::Sender<MergeResult>,
+    backup: &mut crate::snapshot::BackupMergeBudget,
 ) {
     if merge_task.is_some() {
         return;
@@ -456,6 +468,10 @@ fn start_merge(
     let Some(partition) = next_partition(&dirty, *last_partition) else {
         return;
     };
+    if !backup.allow(&rt.data_dir, partition) {
+        metrics.merge_skipped("backup");
+        return;
+    }
     let job = match owner.store.freeze(partition) {
         Ok(job) => job,
         Err(err) => {
@@ -646,6 +662,7 @@ fn build_snapshot(owner: &Owner, expired_total: u64) -> Snapshot {
         delta_cap: caps.delta_hard,
         wal_cap: caps.wal_hard,
         busy_replies: owner.busy_replies(),
+        snapshots: crate::snapshot::count(owner.store.dir()),
     }
 }
 

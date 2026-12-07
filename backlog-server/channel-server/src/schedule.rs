@@ -270,6 +270,32 @@ impl Schedule {
             .map_or(0, TierState::heap_len)
     }
 
+    /// Whether no tier holds an entry, on disk or in its heap. Used by
+    /// `IMPORT.BEGIN` to refuse a store that still schedules anything.
+    pub fn is_empty(&self) -> bool {
+        for state in &self.tiers {
+            if !state.waiting.is_empty() || !state.hour_files.is_empty() {
+                return false;
+            }
+            let Some(parent) = state.near_path.parent() else {
+                continue;
+            };
+            let Ok(dir) = fs::read_dir(parent) else {
+                continue;
+            };
+            for entry in dir.flatten() {
+                let path: PathBuf = entry.path();
+                let has_body: bool = fs::metadata(&path)
+                    .map(|meta| meta.len() > HEADER_LEN as u64)
+                    .unwrap_or(false);
+                if has_body {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Pop up to *n* due channels, walking *tier_order* and taking the
     /// earliest due first per tier. Dead entries and leased ids are
     /// skipped; an id is returned at most once per batch.

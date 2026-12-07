@@ -8,9 +8,11 @@
 //! layer ([`crate::commands`]) drives it.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::backpressure::Caps;
 use crate::id::ChannelId;
+use crate::import::ImportState;
 use crate::leases::{self, Leases};
 use crate::manifest::{self, Manifest};
 use crate::record::{Flags, State};
@@ -20,6 +22,10 @@ use crate::wal::Entry;
 
 /// Default lease timeout in seconds.
 pub const DEFAULT_LEASE_SECONDS: u32 = 1_800;
+
+/// How the owner learns the data directory's free space. The server
+/// passes a `statvfs` reader; tests inject a value.
+pub type FreeSpace = Arc<dyn Fn(&Path) -> u64 + Send + Sync>;
 
 /// Owner configuration.
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +59,17 @@ pub struct Owner {
     /// Commands refused for back-pressure (Task 17 exports this as
     /// `channel_busy_replies_total`).
     pub(crate) busy_replies: u64,
+    /// Free-space reader used by `SNAPSHOT`.
+    free_space: FreeSpace,
+    /// Free space below which `SNAPSHOT` is refused.
+    disk_reserve_bytes: u64,
+    /// The store configuration, kept for the reopen after an import.
+    pub(crate) store_config: StoreConfig,
+    /// An import in progress, if any.
+    pub(crate) import: Option<ImportState>,
+    /// Set when a command changed state the cached INFO/metrics must
+    /// pick up before their next periodic refresh.
+    pub(crate) views_dirty: bool,
 }
 
 impl Owner {
@@ -96,6 +113,11 @@ impl Owner {
             config,
             imported_at,
             busy_replies: 0,
+            free_space: Arc::new(|_: &Path| u64::MAX),
+            disk_reserve_bytes: 0,
+            store_config: *store_config,
+            import: None,
+            views_dirty: false,
         })
     }
 
@@ -113,6 +135,75 @@ impl Owner {
     /// How many commands have been refused for back-pressure.
     pub fn busy_replies(&self) -> u64 {
         self.busy_replies
+    }
+
+    /// Install the snapshot disk settings and the free-space reader.
+    pub fn set_snapshot_limits(
+        &mut self,
+        free_space: FreeSpace,
+        disk_reserve_bytes: u64,
+    ) {
+        self.free_space = free_space;
+        self.disk_reserve_bytes = disk_reserve_bytes;
+    }
+
+    /// Free space on *path*'s file system, as the snapshot command sees
+    /// it.
+    pub fn free_space_bytes(&self, path: &Path) -> u64 {
+        (self.free_space)(path)
+    }
+
+    /// Free space below which a snapshot is refused.
+    pub fn disk_reserve_bytes(&self) -> u64 {
+        self.disk_reserve_bytes
+    }
+
+    /// Whether an import is open.
+    pub fn import_in_progress(&self) -> bool {
+        self.import.is_some()
+    }
+
+    /// The import state, for appending a batch.
+    pub(crate) fn import_mut(&mut self) -> Option<&mut ImportState> {
+        self.import.as_mut()
+    }
+
+    /// Open an import.
+    pub(crate) fn set_import(&mut self, state: ImportState) {
+        self.import = Some(state);
+    }
+
+    /// Take the import state, closing its spool files.
+    pub(crate) fn take_import(&mut self) -> Option<ImportState> {
+        self.import.take()
+    }
+
+    /// Whether an import may start or finish on this store: no record,
+    /// no published generation, no schedule entry and no lease.
+    pub(crate) fn import_ready(&self) -> bool {
+        self.store.is_empty()
+            && self.schedule.is_empty()
+            && self.leases.snapshot().is_empty()
+    }
+
+    /// Reopen the owner from disk after an import published its files,
+    /// so RAM and disk follow the same code path. Runtime settings
+    /// survive; the cached INFO/metrics are marked stale.
+    pub(crate) fn reopen(&mut self, now: u32) -> Result<(), StoreError> {
+        let dir: std::path::PathBuf = self.store.dir().to_path_buf();
+        let mut fresh: Owner =
+            Owner::open(&dir, &self.store_config, self.config, now)?;
+        fresh.free_space = Arc::clone(&self.free_space);
+        fresh.disk_reserve_bytes = self.disk_reserve_bytes;
+        fresh.busy_replies = self.busy_replies;
+        fresh.views_dirty = true;
+        *self = fresh;
+        Ok(())
+    }
+
+    /// Whether the cached INFO/metrics must be rebuilt now.
+    pub fn take_views_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.views_dirty)
     }
 
     /// Persist the schedule cursors, the lease table and the store

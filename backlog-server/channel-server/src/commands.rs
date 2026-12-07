@@ -192,6 +192,14 @@ pub enum Request {
         cursor: Cursor,
         count: usize,
     },
+    /// `CHANNEL.SNAPSHOT`
+    Snapshot,
+    /// `CHANNEL.IMPORT.BEGIN`
+    ImportBegin,
+    /// `CHANNEL.IMPORT.BATCH <json-row> [<json-row> ...]`
+    ImportBatch { rows: Vec<String> },
+    /// `CHANNEL.IMPORT.END`
+    ImportEnd,
 }
 
 impl Request {
@@ -233,6 +241,10 @@ impl Request {
             "CHANNEL.ITERSTATE" => parse_iterstate(rest),
             "CHANNEL.TOPSTATE" => parse_topstate(rest),
             "CHANNEL.SEARCHMETA" => parse_searchmeta(rest),
+            "CHANNEL.SNAPSHOT" => parse_no_args(rest, Request::Snapshot),
+            "CHANNEL.IMPORT.BEGIN" => parse_no_args(rest, Request::ImportBegin),
+            "CHANNEL.IMPORT.BATCH" => parse_import_batch(rest),
+            "CHANNEL.IMPORT.END" => parse_no_args(rest, Request::ImportEnd),
             _ => Err(format!("unknown command {name}")),
         }
     }
@@ -374,10 +386,26 @@ fn parse_no_args(
         Request::Info => "CHANNEL.INFO",
         Request::SchedStats => "CHANNEL.SCHEDSTATS",
         Request::ReapSoft => "CHANNEL.REAPSOFT",
+        Request::Snapshot => "CHANNEL.SNAPSHOT",
+        Request::ImportBegin => "CHANNEL.IMPORT.BEGIN",
+        Request::ImportEnd => "CHANNEL.IMPORT.END",
         _ => "CHANNEL",
     };
     arity(args, 0, name)?;
     Ok(request)
+}
+
+fn parse_import_batch(args: &[Vec<u8>]) -> Result<Request, String> {
+    if args.is_empty() {
+        return Err(
+            "CHANNEL.IMPORT.BATCH expects at least one JSON row".to_string()
+        );
+    }
+    let mut rows: Vec<String> = Vec::with_capacity(args.len());
+    for arg in args {
+        rows.push(text(arg, "import row")?.to_string());
+    }
+    Ok(Request::ImportBatch { rows })
 }
 
 fn parse_getmeta(args: &[Vec<u8>]) -> Result<Request, String> {
@@ -915,6 +943,19 @@ impl Owner {
     /// that will run it on a blocking thread. Admission is decided
     /// once, here, when the command arrives.
     pub fn dispatch(&mut self, req: Request, now: u32) -> Reply {
+        if self.import.is_some()
+            && !matches!(
+                req,
+                Request::ImportBegin
+                    | Request::ImportBatch { .. }
+                    | Request::ImportEnd
+                    | Request::Info
+                    | Request::Counts
+                    | Request::SchedStats
+            )
+        {
+            return Reply::Now(error_reply("import in progress"));
+        }
         let kind: CommandKind = req.kind();
         let caps: Caps = self.config().caps;
         let admission: Admission = admit(
@@ -1084,6 +1125,13 @@ impl Owner {
             Request::UpdateParked { id, state, extras } => {
                 self.update_parked(id, state, &extras)
             }
+            Request::Snapshot => crate::snapshot::handle(self),
+            Request::ImportBegin => crate::import::begin(self),
+            Request::ImportBatch { rows } => {
+                let tiers: u8 = self.config().tiers;
+                crate::import::batch(self, &rows, tiers)
+            }
+            Request::ImportEnd => crate::import::end(self, now),
             Request::SchedStats
             | Request::ReapSoft
             | Request::IterState { .. }

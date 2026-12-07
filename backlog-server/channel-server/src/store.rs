@@ -47,7 +47,7 @@
 //! its entries through [`Store::take_replayed_schedule`], the lease
 //! table through [`Store::take_leases`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ const KEY_LEN: u64 = 16;
 /// top of the record, key and blob bytes.
 const ENTRY_OVERHEAD: u64 = 32;
 /// The three generation files of a partition.
-const GENERATION_FILES: [&str; 3] = ["ids", "recs", "blobs"];
+pub const GENERATION_FILES: [&str; 3] = ["ids", "recs", "blobs"];
 
 /// How [`Store::commit`] makes a group durable.
 ///
@@ -321,10 +321,6 @@ pub struct Store {
     /// it with [`Store::take_leases`].
     leases: Leases,
     next_lease_token: u64,
-    /// Partitions and generations a snapshot still links. Snapshot
-    /// pinning arrives in Task 18; it is empty until then, and
-    /// [`Store::publish`] already honours it.
-    pinned_generations: BTreeSet<(u8, u64)>,
     /// Whether [`Store::commit`] fsyncs before applying.
     sync_mode: SyncMode,
     /// True when a `Deferred` commit is applied but not yet fsynced.
@@ -343,6 +339,7 @@ impl Store {
             Some(manifest) => manifest,
             None => Manifest::empty(cfg.tiers),
         };
+        remove_import_dir(dir)?;
         remove_unpublished(dir, &manifest)?;
 
         let mut bases: Vec<Arc<PartitionBase>> = Vec::with_capacity(PARTITIONS);
@@ -375,7 +372,6 @@ impl Store {
             replayed: Vec::new(),
             leases,
             next_lease_token: 0,
-            pinned_generations: BTreeSet::new(),
             sync_mode: SyncMode::Immediate,
             wal_dirty: false,
             #[cfg(test)]
@@ -620,6 +616,24 @@ impl Store {
         &self.counts
     }
 
+    /// The data directory this store lives in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether the store holds nothing an import may overwrite: no
+    /// record, no published generation, no live delta.
+    pub fn is_empty(&self) -> bool {
+        self.counts.by_state.iter().all(|count| *count == 0)
+            && self
+                .manifest
+                .partitions
+                .iter()
+                .all(|partition| partition.generation == 0)
+            && self.live.iter().all(|delta| delta.is_empty())
+            && self.frozen.iter().all(|frozen| frozen.is_none())
+    }
+
     /// The LSN the store's next WAL group will get. Tests use it to
     /// count how many groups a scan committed.
     pub fn next_lsn(&self) -> u64 {
@@ -684,8 +698,7 @@ impl Store {
     }
 
     /// Publish a finished merge: rewrite the manifest, swap in the new
-    /// base, drop the frozen delta and unlink the old generation unless
-    /// a snapshot pins it.
+    /// base, drop the frozen delta and unlink the old generation.
     pub fn publish(&mut self, done: MergeDone) -> StoreResult<()> {
         let slot: usize = usize::from(done.partition);
         let old: u64 = self.manifest.partitions[slot].generation;
@@ -706,8 +719,7 @@ impl Store {
         self.bases[slot] = Arc::new(done.base);
         self.frozen[slot] = None;
         self.frozen_bytes[slot] = 0;
-        if old != 0 && !self.pinned_generations.contains(&(done.partition, old))
-        {
+        if old != 0 {
             remove_generation(&self.dir, done.partition, old)?;
         }
         Ok(())
@@ -823,6 +835,16 @@ fn channel_bytes(channel: &Channel) -> u64 {
 /// The estimated bytes of one delta map.
 fn delta_map_bytes(delta: &BTreeMap<ChannelId, Channel>) -> u64 {
     delta.values().map(channel_bytes).sum()
+}
+
+/// Delete a leftover import spool: a crash mid-import means the whole
+/// import is started again.
+fn remove_import_dir(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir.join("import")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Delete every generation file newer than the manifest's published
