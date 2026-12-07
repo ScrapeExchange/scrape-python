@@ -4,15 +4,16 @@
 //! (`id`), the fixed record (`record`), the variable blob fields
 //! (`blobs`), the partition counters (`counts`), the base generation
 //! files and their sparse index (`base`), the change log (`wal`), the
-//! store manifest (`manifest`), the store itself (`store`) and the
-//! the one-partition merge (`merge`) and the near-heap/hour-file
-//! schedule (`schedule`). Leases and the RESP command layer arrive in
-//! later tasks.
+//! store manifest (`manifest`), the store itself (`store`), the
+//! one-partition merge (`merge`), the near-heap/hour-file schedule
+//! (`schedule`) and the durable leases (`leases`). The RESP command
+//! layer arrives in a later task.
 
 pub mod base;
 pub mod blobs;
 pub mod counts;
 pub mod id;
+pub mod leases;
 pub mod manifest;
 pub mod merge;
 pub mod record;
@@ -20,6 +21,7 @@ pub mod schedule;
 pub mod store;
 pub mod wal;
 
+pub use leases::{LeaseToken, Leases, requeue_expired};
 pub use schedule::{NEAR_HEAP_CAP, Schedule, ScheduleConfig};
 
 pub use store::{Channel, MergeDone, MergeJob, Store, StoreConfig, StoreError};

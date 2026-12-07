@@ -41,10 +41,11 @@
 //! the published ones and every `.tmp` file, opens each partition,
 //! sums the header counts and replays the WAL from `wal_start`:
 //! `Put`/`Blob` entries at or below their partition's `wal_cut` are
-//! skipped because the base already has them, while `Sched`,
-//! `LeaseGrant` and `LeaseEnd` are always kept for the schedule
-//! (Task 10) and lease (Task 11) layers, which consume them through
-//! [`Store::take_replayed_schedule`].
+//! skipped because the base already has them, while `Sched` entries are
+//! kept for the schedule (Task 10) and `LeaseGrant`/`LeaseEnd` entries
+//! are applied to the durable lease table (Task 11). The schedule reads
+//! its entries through [`Store::take_replayed_schedule`], the lease
+//! table through [`Store::take_leases`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -58,6 +59,7 @@ use crate::base::PartitionBase;
 use crate::blobs::{BlobError, BlobField, Blobs};
 use crate::counts::Counts;
 use crate::id::{ChannelId, PARTITIONS};
+use crate::leases::Leases;
 use crate::manifest::{self, Manifest, PartitionRef, TierCursor};
 use crate::record::{Flags, RECORD_LEN, Record};
 use crate::wal::{self, Entry, Wal, WalError};
@@ -155,6 +157,9 @@ pub struct Store {
     frozen: Vec<Option<FrozenDelta>>,
     counts: Counts,
     replayed: Vec<(u64, Entry)>,
+    /// The durable lease table rebuilt at open, until the owner takes
+    /// it with [`Store::take_leases`].
+    leases: Leases,
     next_lease_token: u64,
     /// Partitions and generations a snapshot still links. Snapshot
     /// pinning arrives in Task 18; it is empty until then, and
@@ -185,6 +190,8 @@ impl Store {
         }
 
         let wal: Wal = Wal::open_with(&dir.join("wal"), cfg.wal_segment_bytes)?;
+        let leases: Leases =
+            Leases::restore(&manifest.leases, manifest.next_lease_token);
         let mut store: Store = Store {
             dir: dir.to_path_buf(),
             wal,
@@ -194,6 +201,7 @@ impl Store {
             frozen: (0..PARTITIONS).map(|_| None).collect(),
             counts,
             replayed: Vec::new(),
+            leases,
             next_lease_token: 0,
             pinned_generations: BTreeSet::new(),
         };
@@ -214,21 +222,22 @@ impl Store {
         let sched_lsn: u64 = self.manifest.sched_lsn;
         let wal_dir: PathBuf = self.dir.join("wal");
         let mut replayed: Vec<(u64, Entry)> = Vec::new();
-        let mut highest_token: Option<u64> = None;
         wal::replay(&wal_dir, from, |lsn, entry| match entry {
-            Entry::Sched { .. }
-            | Entry::LeaseGrant { .. }
-            | Entry::LeaseEnd { .. } => {
-                // The last checkpoint's schedule files and lease list
-                // already hold everything up to `sched_lsn`.
+            Entry::Sched { .. } => {
+                // The last checkpoint's schedule files already hold
+                // everything up to `sched_lsn`.
                 if lsn <= sched_lsn {
                     return;
                 }
-                if let Entry::LeaseGrant { token, .. } = &entry {
-                    let seen: u64 = highest_token.unwrap_or(0);
-                    highest_token = Some(seen.max(*token));
-                }
                 replayed.push((lsn, entry));
+            }
+            Entry::LeaseGrant { .. } | Entry::LeaseEnd { .. } => {
+                // Same watermark: the manifest lease list already
+                // holds the effect of everything at or below it.
+                if lsn <= sched_lsn {
+                    return;
+                }
+                self.leases.apply(&entry);
             }
             Entry::Put { id, .. } | Entry::Blob { id, .. } => {
                 if lsn > cuts[usize::from(id.partition())] {
@@ -237,10 +246,7 @@ impl Store {
             }
         })?;
         self.replayed = replayed;
-        self.next_lease_token = match highest_token {
-            Some(token) => self.manifest.next_lease_token.max(token + 1),
-            None => self.manifest.next_lease_token,
-        };
+        self.next_lease_token = self.leases.next_token();
         Ok(())
     }
 
@@ -487,10 +493,17 @@ impl Store {
         self.next_lease_token
     }
 
-    /// Take the replayed schedule and lease entries, for the schedule
-    /// (Task 10) and lease (Task 11) layers. Empties the list.
+    /// Take the replayed `Sched` entries, for the schedule layer
+    /// (Task 10). Empties the list.
     pub fn take_replayed_schedule(&mut self) -> Vec<(u64, Entry)> {
         std::mem::take(&mut self.replayed)
+    }
+
+    /// Take the durable lease table rebuilt from the manifest and the
+    /// replayed WAL entries (Task 11), leaving an empty table seeded
+    /// with the current token counter.
+    pub fn take_leases(&mut self) -> Leases {
+        std::mem::replace(&mut self.leases, Leases::new(self.next_lease_token))
     }
 
     /// An estimate of the delta's memory use: for every delta entry, a
@@ -994,37 +1007,75 @@ mod tests {
     fn replayed_schedule_entries_are_exposed() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let id: ChannelId = ChannelId(77);
-        let entries: Vec<Entry> = vec![
-            Entry::Sched {
-                tier: 1,
-                id,
-                due: 100,
-                seq: 3,
-            },
-            Entry::LeaseGrant {
-                id,
-                tier: 1,
-                deadline: 200,
-                token: 9,
-            },
-            Entry::LeaseEnd { id },
-        ];
+        let sched = Entry::Sched {
+            tier: 1,
+            id,
+            due: 100,
+            seq: 3,
+        };
         {
             let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
-            store.commit(entries.clone()).unwrap();
+            store
+                .commit(vec![
+                    sched.clone(),
+                    Entry::LeaseGrant {
+                        id,
+                        tier: 1,
+                        deadline: 200,
+                        token: 9,
+                    },
+                    Entry::LeaseEnd { id },
+                ])
+                .unwrap();
         }
         let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        // Only schedule entries are handed to the schedule layer.
         let replayed: Vec<(u64, Entry)> = store.take_replayed_schedule();
-        assert_eq!(replayed.len(), entries.len());
-        assert_eq!(
-            replayed.iter().map(|(_, entry)| entry).collect::<Vec<_>>(),
-            entries.iter().collect::<Vec<_>>()
-        );
+        assert_eq!(replayed.len(), 1, "{replayed:?}");
+        assert_eq!(replayed[0].1, sched);
         assert!(replayed.iter().all(|(lsn, _)| *lsn == 1));
         assert!(
             store.take_replayed_schedule().is_empty(),
             "the replay list was not emptied"
         );
+        // The grant and end were folded into the lease table instead.
+        let leases: Leases = store.take_leases();
+        assert!(!leases.is_leased(id));
+        assert!(leases.snapshot().is_empty());
+        assert_eq!(leases.next_token(), 10, "the token counter did not move");
+        assert_eq!(store.next_lease_token(), 10);
+    }
+
+    #[test]
+    fn replayed_leases_are_restored() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let id: ChannelId = ChannelId(78);
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            // An old checkpoint holds one lease; a later grant touches
+            // the other and bumps the counter past the manifest.
+            store.checkpoint(vec![], vec![(id, 0, 500, 3)], 4).unwrap();
+            store
+                .commit(vec![Entry::LeaseGrant {
+                    id: ChannelId(79),
+                    tier: 2,
+                    deadline: 900,
+                    token: 12,
+                }])
+                .unwrap();
+            // Keep the partition dirty so the WAL entry survives.
+            store.commit(vec![put(ChannelId(5), 1, 10)]).unwrap();
+        }
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let leases: Leases = store.take_leases();
+        assert_eq!(leases.holder(id), Some(3));
+        assert_eq!(
+            leases.holder(ChannelId(79)),
+            Some(12),
+            "a WAL grant was not replayed"
+        );
+        assert_eq!(leases.next_token(), 13);
+        assert_eq!(store.next_lease_token(), 13);
     }
 
     #[test]
