@@ -47,11 +47,13 @@ PARTITION_MIX: int = 0x9E3779B97F4A7C15F39CC0605CEDC835
 MASK_128: int = (1 << 128) - 1
 
 #: Server record fields: ``fields_mapped.txt`` plus the parked counts
-#: (written only by ``update_parked_record``, so the generated file
-#: omits them). ``state``, ``tier``, ``next_due`` and ``listing_bucket``
-#: are derived and never sent.
+#: and ``checked_at`` (written only by ``update_parked_record``, so the
+#: generated file omits them; the design imports ``checked_at`` so the
+#: low-subs re-check order survives migration). ``state``, ``tier``,
+#: ``next_due`` and ``listing_bucket`` are derived and never sent.
 RECORD_FIELD_NAMES: frozenset[str] = frozenset({
-    'channel_handle', 'channel_title', 'created_at', 'force_requested_at',
+    'channel_handle', 'channel_title', 'checked_at', 'created_at',
+    'force_requested_at',
     'force_rescrape_mode', 'force_source', 'handle', 'last_attempt_at',
     'last_error', 'last_not_found_at', 'last_partial_error',
     'last_subscriber_count_missing_at', 'listing_resume',
@@ -74,8 +76,9 @@ BLOB_FIELD_NAMES: frozenset[str] = frozenset({
 RESERVED_FIELD_NAMES: frozenset[str] = frozenset({
     'state', 'tier', 'next_due', 'listing_bucket', 'sched_seq',
 })
-#: Parked-record keys -> server names. ``checked_at`` has no server
-#: field and is dropped.
+#: Parked-record keys -> server names. ``checked_at`` is the low-subs
+#: re-check stamp: without it every migrated parked channel looks never
+#: checked and the re-check order starts over.
 PARKED_FIELD_NAMES: dict[str, str] = {
     'subscriber_count': 'parked_subscriber_count',
     'video_count': 'parked_video_count',
@@ -84,6 +87,7 @@ PARKED_FIELD_NAMES: dict[str, str] = {
     'title': 'channel_title',
     'handle': 'handle',
     'note': 'note',
+    'checked_at': 'checked_at',
     'last_error': 'last_error',
     'error': 'last_error',
     'ts': 'ts',

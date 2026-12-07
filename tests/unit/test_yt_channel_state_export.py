@@ -101,9 +101,9 @@ class StateRulesTest(unittest.TestCase):
         self.assertEqual(row['blobs']['channel_title'], 'A channel')
         self.assertEqual(row['blobs']['handle'], '@achannel')
         self.assertEqual(row['blobs']['note'], 'too small')
-        # checked_at has no server field, so it is dropped, and the
-        # meta count stays the live count.
-        self.assertNotIn('checked_at', fields)
+        # checked_at drives the low-subs re-check order, so it is
+        # imported, and the meta count stays the live count.
+        self.assertEqual(fields['checked_at'], '1700000100')
         self.assertEqual(fields['subscriber_count'], '13')
 
     def test_successful_scrapes_absent_not_tracked(self) -> None:
