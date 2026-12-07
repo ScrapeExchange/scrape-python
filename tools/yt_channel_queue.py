@@ -43,9 +43,11 @@ from scrape_exchange.channel_queue_reconcile import (
     record_reconcile_error,
 )
 from scrape_exchange.channel_scrape_queue import (
+    ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
     ChannelState,
     RedisChannelScrapeQueue,
+    channel_queue_from_settings,
 )
 from scrape_exchange.creator_queue import (
     TierConfig,
@@ -68,9 +70,14 @@ from scrape_exchange.youtube.youtube_channel import (
 
 
 _Handler = Callable[
-    [Namespace, RedisChannelScrapeQueue, aioredis.Redis],
+    [Namespace, ChannelScrapeQueue, aioredis.Redis],
     Awaitable[int],
 ]
+
+#: Subcommands that call public methods only the Redis queue has.
+_REDIS_ONLY_COMMANDS: frozenset[str] = frozenset({
+    'backfill-rss', 'export', 'export-rss', 'retier',
+})
 
 
 class YtChannelQueueSettings(BaseSettings):
@@ -2710,12 +2717,21 @@ async def main_async(argv: list[str]) -> int:
         decode_responses=True,
         max_connections=1,
     )
-    queue: RedisChannelScrapeQueue = (
-        RedisChannelScrapeQueue(
-            redis, ChannelScrapeQueueSettings(),
-        )
+    queue: ChannelScrapeQueue = channel_queue_from_settings(
+        ChannelScrapeQueueSettings(), redis,
     )
     try:
+        if not isinstance(queue, RedisChannelScrapeQueue):
+            needs_replace: bool = (
+                ns.command == 'import'
+                and bool(getattr(ns, 'replace', False))
+            )
+            if ns.command in _REDIS_ONLY_COMMANDS or needs_replace:
+                sys.stderr.write(
+                    f'{ns.command} needs '
+                    f'CHANNEL_QUEUE_BACKEND=redis\n'
+                )
+                return 2
         return await _HANDLERS[ns.command](ns, queue, redis)
     except RedisConnectionError as exc:
         sys.stderr.write(

@@ -39,9 +39,11 @@ from scrape_exchange.channel_scrape_queue import (
     LISTING_STATUSES,
     VIDEO_IDS_ENUMERATED_FIELD,
     ChannelScrapeProgress,
+    ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
     ChannelState,
     RedisChannelScrapeQueue,
+    channel_queue_from_settings,
     parse_channel_priority_queues,
     parse_channel_priority_weights,
 )
@@ -752,7 +754,7 @@ def _build_identity_maps(
 def _build_channel_queue(
     settings: ChannelSettings,
     redis_client: aioredis.Redis,
-) -> RedisChannelScrapeQueue:
+) -> ChannelScrapeQueue:
     '''The channel scrape queue, configured from *settings*.'''
 
     queue_settings: ChannelScrapeQueueSettings = (
@@ -813,7 +815,9 @@ def _build_channel_queue(
             ),
         )
     )
-    return RedisChannelScrapeQueue(redis_client, queue_settings)
+    return channel_queue_from_settings(
+        queue_settings, redis_client,
+    )
 
 
 async def _run_worker(

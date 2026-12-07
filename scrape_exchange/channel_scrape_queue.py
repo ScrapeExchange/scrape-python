@@ -2824,3 +2824,26 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
             if cursor == 0:
                 break
         return out
+
+
+def channel_queue_from_settings(
+    settings: ChannelScrapeQueueSettings,
+    redis: aioredis.Redis,
+) -> ChannelScrapeQueue:
+    '''The channel scrape queue for the configured backend.
+
+    ``redis`` is the caller's main Redis client: it serves the
+    ``redis`` backend and stays the home of ``h:`` members and of the
+    tier map for the ``server`` backend. The ``server`` backend opens
+    its own client from ``CHANNEL_SERVER_DSN``.
+    '''
+    if settings.channel_queue_backend == 'redis':
+        return RedisChannelScrapeQueue(redis, settings)
+    # Deferred: the server module imports this one for its base class.
+    from .backlog_channel_queue import BacklogChannelScrapeQueue
+    from .channel_state_reader import (
+        channel_server_client_from_settings,
+    )
+
+    server: aioredis.Redis = channel_server_client_from_settings(settings)
+    return BacklogChannelScrapeQueue(server, redis, settings)

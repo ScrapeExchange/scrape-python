@@ -213,6 +213,28 @@ class ServerChannelStateReader(ChannelStateReader):
         return found
 
 
+def channel_server_client_from_settings(
+    settings: ChannelScrapeQueueSettings,
+) -> aioredis.Redis:
+    '''The ``channel-server`` client for *settings*.
+
+    Raises ``ValueError`` naming ``CHANNEL_SERVER_DSN`` when the
+    server backend is selected but the DSN is unset.
+    '''
+    dsn: str | None = settings.channel_server_dsn
+    if not dsn:
+        raise ValueError(
+            'CHANNEL_SERVER_DSN must be set when '
+            'CHANNEL_QUEUE_BACKEND is "server"',
+        )
+    return redis_from_url(
+        dsn,
+        component='youtube-channel-state',
+        decode_responses=True,
+        connect_retry=False,
+    )
+
+
 def channel_state_reader_from_settings(
     settings: ChannelScrapeQueueSettings,
     redis: aioredis.Redis,
@@ -225,16 +247,5 @@ def channel_state_reader_from_settings(
     '''
     if settings.channel_queue_backend == 'redis':
         return RedisChannelStateReader(redis)
-    dsn: str | None = settings.channel_server_dsn
-    if not dsn:
-        raise ValueError(
-            'CHANNEL_SERVER_DSN must be set when '
-            'CHANNEL_QUEUE_BACKEND is "server"',
-        )
-    client: aioredis.Redis = redis_from_url(
-        dsn,
-        component='youtube-channel-state',
-        decode_responses=True,
-        connect_retry=False,
-    )
+    client: aioredis.Redis = channel_server_client_from_settings(settings)
     return ServerChannelStateReader(client)
