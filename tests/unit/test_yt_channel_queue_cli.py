@@ -1,6 +1,7 @@
 '''Unit tests for tools.yt_channel_queue.'''
 
 import argparse
+import asyncio
 import io
 import json
 import json as json_mod
@@ -8,6 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from collections.abc import Iterator
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2977,7 +2979,7 @@ class TestAddClassificationReport(
             rc: int = await cmd_add(ns, self.queue, self.redis)
         self.assertEqual(rc, 0)
         out: str = buf.getvalue()
-        self.assertIn('added 4 input(s):', out)
+        self.assertIn('processed 4 input(s):', out)
         self.assertIn('pre-existing states:', out)
         self.assertRegex(out, r'scheduled\s+1')
         self.assertRegex(out, r'not_found\s+1')
@@ -3492,3 +3494,530 @@ class TestRequeueTopic(unittest.IsolatedAsyncioTestCase):
                 self.queue._k_scheduled(5), member,
             ),
         )
+
+
+def _cid(index: int) -> str:
+    '''A unique, regex-valid 24-character channel ID.'''
+    return f'UC{index:022d}'
+
+
+class TestAddIdsOnlyOptions(
+    unittest.IsolatedAsyncioTestCase,
+):
+    '''Option validation, file guards, help text, summary lines,
+    legacy behaviour and report key order for ``add``.'''
+
+    async def asyncSetUp(self) -> None:
+        self.redis: fakeredis.aioredis.FakeRedis = (
+            fakeredis.aioredis.FakeRedis(decode_responses=True)
+        )
+        self.queue: RedisChannelScrapeQueue = (
+            RedisChannelScrapeQueue(
+                self.redis,
+                ChannelScrapeQueueSettings(
+                    channel_reschedule_jitter=0.0,
+                ),
+            )
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.redis.flushall()
+        await self.redis.aclose()
+
+    def _ns(self, **overrides: object) -> argparse.Namespace:
+        base: dict[str, object] = {
+            'keys': [], 'priority': False, 'source': 'cli',
+            'file': None, 'ids_only': False, 'known_scope': None,
+            'checkpoint': None, 'resume': False,
+        }
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def _id_file(self, tmp: str, ids: list[str]) -> str:
+        '''Write *ids* one per line; return the file path.'''
+        path: str = os.path.join(tmp, 'ids.txt')
+        with open(path, 'w') as handle:
+            handle.writelines(f'{cid}\n' for cid in ids)
+        return path
+
+    async def test_file_requires_ids_only(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        tmp: str = self.enterContext(tempfile.TemporaryDirectory())
+        path: str = self._id_file(tmp, [_cid(1)])
+        err = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(file=path), AsyncMock(),
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn('ids-only', err.getvalue())
+
+    async def test_inventories_requires_ids_only(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        err = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(known_scope='inventories'), AsyncMock(),
+            )
+        self.assertEqual(rc, 2)
+
+    async def test_ids_only_with_keys(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        queue = AsyncMock()
+        err = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(keys=['UC'], ids_only=True), queue,
+            )
+        self.assertEqual(rc, 2)
+        self.assertEqual(queue.await_count, 0)
+
+    async def test_file_and_keys_exclusive(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        tmp: str = self.enterContext(tempfile.TemporaryDirectory())
+        path: str = self._id_file(tmp, [_cid(1)])
+        err = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(keys=['UC'], file=path, ids_only=True),
+                AsyncMock(),
+            )
+        self.assertEqual(rc, 2)
+
+    async def test_checkpoint_requires_file(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        err = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(ids_only=True, checkpoint='cp.json'),
+                AsyncMock(),
+            )
+        self.assertEqual(rc, 2)
+
+    async def test_resume_requires_checkpoint(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        tmp: str = self.enterContext(tempfile.TemporaryDirectory())
+        path: str = self._id_file(tmp, [_cid(1)])
+        err = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(file=path, ids_only=True, resume=True),
+                AsyncMock(),
+            )
+        self.assertEqual(rc, 2)
+
+    async def test_compressed_file_rejected(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        magics: list[tuple[bytes, str]] = [
+            (b'\x1f\x8b', 'gzip'),
+            (b'BZh', 'bzip2'),
+            (b'\xfd7zXZ\x00', 'xz'),
+            (b'\x28\xb5\x2f\xfd', 'zstd'),
+        ]
+        tmp: str = self.enterContext(tempfile.TemporaryDirectory())
+        for index, (magic, name) in enumerate(magics):
+            with self.subTest(format=name):
+                path: str = os.path.join(tmp, f'c{index}.bin')
+                with open(  # noqa: ASYNC230 - test fixture
+                    path, 'wb',
+                ) as handle:
+                    handle.write(magic)
+                err = io.StringIO()
+                with patch('sys.stderr', err):
+                    rc: int = await cmd_add(
+                        self._ns(file=path, ids_only=True),
+                        AsyncMock(),
+                    )
+                self.assertEqual(rc, 2)
+                self.assertIn(name, err.getvalue())
+
+    async def test_non_regular_file_rejected(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        tmp: str = self.enterContext(tempfile.TemporaryDirectory())
+        path: str = os.path.join(tmp, 'pipe')
+        os.mkfifo(path)
+        err = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await asyncio.wait_for(
+                cmd_add(
+                    self._ns(file=path, ids_only=True),
+                    AsyncMock(),
+                ),
+                timeout=2.0,
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn('regular file', err.getvalue())
+
+    def test_help_text_has_no_local_file_claim(self) -> None:
+        from tools.yt_channel_queue import _build_parser
+        parser = _build_parser()
+        buf = io.StringIO()
+        with patch('sys.stdout', buf), self.assertRaises(SystemExit):
+            parser.parse_args(['add', '--help'])
+        text: str = buf.getvalue()
+        self.assertNotIn('YOUTUBE_CHANNEL_DATA_DIR', text)
+        self.assertIn('ids-only', text)
+
+    async def test_summary_prints_processed_then_added(
+        self,
+    ) -> None:
+        from tools.yt_channel_queue import cmd_add
+        ids: list[str] = [_cid(1), _cid(2), _cid(3)]
+        known: str = ids[1]
+        await self.queue.enqueue_scheduled(known, source='cli')
+        tmp: str = self.enterContext(tempfile.TemporaryDirectory())
+        path: str = self._id_file(tmp, ids)
+        buf = io.StringIO()
+        with patch('sys.stdout', buf):
+            rc: int = await cmd_add(
+                self._ns(file=path, ids_only=True), self.queue,
+            )
+        self.assertEqual(rc, 0)
+        out: str = buf.getvalue()
+        lines: list[str] = out.splitlines()
+        self.assertTrue(
+            lines[0].startswith('processed 3 input(s):'),
+        )
+        self.assertEqual(
+            lines[1], '  added 2, skipped 1 already known',
+        )
+        self.assertIn('  invalid 0 line(s)', out)
+
+    def test_report_key_order_includes_new_labels(
+        self,
+    ) -> None:
+        from tools.yt_channel_queue import (
+            _ordered_classification_keys,
+        )
+        ordered: list[str] = _ordered_classification_keys({
+            'new': 1,
+            'known_inventory': 1,
+            'orphan': 1,
+            'duplicate_in_batch': 1,
+        })
+        self.assertEqual(
+            ordered,
+            [
+                'new', 'known_inventory', 'orphan',
+                'duplicate_in_batch',
+            ],
+        )
+
+    async def test_legacy_inputs_unchanged(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        valid_channel_id: str = 'UCXuqSBlHAE6Xw-yeJA0Tunw'
+        queue = AsyncMock()
+        queue.get_meta = AsyncMock(return_value={})
+        identity = AsyncMock()
+        identity.lookup_id_for_handle.return_value = None
+        ns = self._ns(keys=[
+            valid_channel_id,
+            '@SomeHandle',
+            '{"channel_id": "UCXuqSBlHAE6Xw-yeJA0Tunw"}',
+        ])
+        buf = io.StringIO()
+        with patch('sys.stdout', buf):
+            rc: int = await cmd_add(ns, queue, identity=identity)
+        self.assertEqual(rc, 0)
+        scheduled: list[str] = [
+            call.args[0]
+            for call in queue.enqueue_scheduled.await_args_list
+        ]
+        self.assertEqual(
+            scheduled, [valid_channel_id, valid_channel_id],
+        )
+        queue.enqueue_unresolved.assert_awaited_once_with(
+            'SomeHandle', source='cli', priority=False,
+        )
+        self.assertTrue(
+            buf.getvalue().startswith('processed 3 input(s):'),
+        )
+
+    async def test_legacy_stdin_is_streamed(self) -> None:
+        from tools.yt_channel_queue import _iter_key_inputs
+
+        class _CountingStdin:
+            '''Records how many lines were pulled from stdin.'''
+
+            def __init__(self, lines: list[str]) -> None:
+                self.lines: list[str] = lines
+                self.pulled: int = 0
+
+            def __iter__(self) -> Iterator[str]:
+                for line in self.lines:
+                    self.pulled += 1
+                    yield line
+
+        stdin = _CountingStdin(['one\n', 'two\n', 'three\n'])
+        with patch('sys.stdin', stdin):
+            gen: Iterator[str] = _iter_key_inputs(['-'])
+            first: str = next(gen)
+        self.assertEqual(first, 'one')
+        self.assertEqual(stdin.pulled, 1)
+
+
+class TestAddIdsOnlyCheckpoint(
+    unittest.IsolatedAsyncioTestCase,
+):
+    '''Checkpoint lifecycle, SIGINT and cancellation for ``add``.'''
+
+    async def asyncSetUp(self) -> None:
+        self.redis: fakeredis.aioredis.FakeRedis = (
+            fakeredis.aioredis.FakeRedis(decode_responses=True)
+        )
+        self.queue: RedisChannelScrapeQueue = (
+            RedisChannelScrapeQueue(
+                self.redis,
+                ChannelScrapeQueueSettings(
+                    channel_reschedule_jitter=0.0,
+                ),
+            )
+        )
+        self.tmp: str = self.enterContext(
+            tempfile.TemporaryDirectory()
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.redis.flushall()
+        await self.redis.aclose()
+
+    def _ns(self, **overrides: object) -> argparse.Namespace:
+        base: dict[str, object] = {
+            'keys': [], 'priority': False, 'source': 'cli',
+            'file': None, 'ids_only': False, 'known_scope': None,
+            'checkpoint': None, 'resume': False,
+        }
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def _id_file(self, ids: list[str]) -> str:
+        '''Write *ids* one per line; return the file path.'''
+        path: str = os.path.join(self.tmp, 'ids.txt')
+        with open(path, 'w') as handle:
+            handle.writelines(f'{cid}\n' for cid in ids)
+        return path
+
+    def _cp_path(self) -> str:
+        return os.path.join(self.tmp, 'cp.json')
+
+    async def _tier_count(self, channel_id: str) -> int:
+        count: int = 0
+        tier: int
+        for tier in range(5):
+            score: float | None = await self.redis.zscore(
+                f'youtube:channel:queue:scheduled:{tier}',
+                f'i:{channel_id}',
+            )
+            if score is not None:
+                count += 1
+        return count
+
+    async def test_ids_only_stdin_streams(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        ids: list[str] = [_cid(1), _cid(2)]
+        data: bytes = ('\n'.join(ids) + '\n').encode()
+        stdin = SimpleNamespace(buffer=io.BytesIO(data))
+        out: io.StringIO = io.StringIO()
+        with patch('sys.stdin', stdin), patch('sys.stdout', out):
+            rc: int = await cmd_add(
+                self._ns(ids_only=True), self.queue,
+            )
+        self.assertEqual(rc, 0)
+        lines: list[str] = out.getvalue().splitlines()
+        self.assertTrue(lines[0].startswith('processed 2 input(s):'))
+        for channel_id in ids:
+            self.assertEqual(
+                await self._tier_count(channel_id), 1,
+            )
+
+    async def test_checkpoint_round_trip(self) -> None:
+        from scrape_exchange.channel_import_checkpoint import (
+            CheckpointStore,
+        )
+        from tools.yt_channel_queue import cmd_add
+        ids: list[str] = [_cid(3), _cid(4)]
+        path: str = self._id_file(ids)
+        cp: str = self._cp_path()
+        with patch('sys.stdout', io.StringIO()):
+            rc: int = await cmd_add(
+                self._ns(
+                    file=path, ids_only=True, checkpoint=cp,
+                ),
+                self.queue,
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(cp))
+        store: CheckpointStore = CheckpointStore(cp)
+        state = store.acquire(resume=True)
+        try:
+            self.assertTrue(state.completed)
+            self.assertEqual(
+                state.next_offset, os.path.getsize(path),
+            )
+        finally:
+            store.release()
+
+    async def test_checkpoint_save_failure_exits_1(self) -> None:
+        from scrape_exchange.channel_import_checkpoint import (
+            CheckpointSaveError,
+        )
+        path: str = self._id_file([_cid(5)])
+        err: io.StringIO = io.StringIO()
+        with patch(
+            'tools.yt_channel_queue.run_id_import',
+            AsyncMock(side_effect=CheckpointSaveError('disk full')),
+        ), patch('sys.stderr', err):
+            from tools.yt_channel_queue import cmd_add
+            rc: int = await cmd_add(
+                self._ns(
+                    file=path, ids_only=True,
+                    checkpoint=self._cp_path(),
+                ),
+                self.queue,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn('disk full', err.getvalue())
+
+    async def test_cancelled_import_exits_130(self) -> None:
+        path: str = self._id_file([_cid(6)])
+        err: io.StringIO = io.StringIO()
+        with patch(
+            'tools.yt_channel_queue.run_id_import',
+            AsyncMock(side_effect=asyncio.CancelledError()),
+        ), patch('sys.stderr', err):
+            from tools.yt_channel_queue import cmd_add
+            rc: int = await cmd_add(
+                self._ns(file=path, ids_only=True), self.queue,
+            )
+        self.assertEqual(rc, 130)
+        self.assertIn('cancelled', err.getvalue())
+
+    def test_first_sigint_sets_stop_second_cancels(self) -> None:
+        from scrape_exchange.channel_import_runner import StopFlag
+        from tools.yt_channel_queue import _sigint_handler
+        stop: StopFlag = StopFlag()
+        task: MagicMock = MagicMock()
+        handler = _sigint_handler(stop, task)
+        with patch('sys.stderr', io.StringIO()):
+            handler()
+        self.assertTrue(stop.requested)
+        task.cancel.assert_not_called()
+        handler()
+        task.cancel.assert_called_once_with()
+
+    async def test_existing_checkpoint_without_resume_exits_2(
+        self,
+    ) -> None:
+        from tools.yt_channel_queue import cmd_add
+        path: str = self._id_file([_cid(7)])
+        cp: str = self._cp_path()
+        with patch('sys.stdout', io.StringIO()):
+            await cmd_add(
+                self._ns(
+                    file=path, ids_only=True, checkpoint=cp,
+                ),
+                self.queue,
+            )
+        err: io.StringIO = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(
+                    file=path, ids_only=True, checkpoint=cp,
+                ),
+                self.queue,
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn('exists', err.getvalue())
+
+    async def test_locked_checkpoint_exits_2(self) -> None:
+        from scrape_exchange.channel_import_checkpoint import (
+            CheckpointStore,
+        )
+        from tools.yt_channel_queue import cmd_add
+        path: str = self._id_file([_cid(8)])
+        cp: str = self._cp_path()
+        with patch('sys.stdout', io.StringIO()):
+            await cmd_add(
+                self._ns(
+                    file=path, ids_only=True, checkpoint=cp,
+                ),
+                self.queue,
+            )
+        holder: CheckpointStore = CheckpointStore(cp)
+        holder.acquire(resume=True)
+        err: io.StringIO = io.StringIO()
+        try:
+            with patch('sys.stderr', err):
+                rc: int = await cmd_add(
+                    self._ns(
+                        file=path, ids_only=True,
+                        checkpoint=cp, resume=True,
+                    ),
+                    self.queue,
+                )
+        finally:
+            holder.release()
+        self.assertEqual(rc, 2)
+        self.assertIn('locked', err.getvalue())
+
+    async def test_resume_with_changed_file_exits_2(self) -> None:
+        from tools.yt_channel_queue import cmd_add
+        path: str = self._id_file([_cid(9)])
+        cp: str = self._cp_path()
+        with patch('sys.stdout', io.StringIO()):
+            await cmd_add(
+                self._ns(
+                    file=path, ids_only=True, checkpoint=cp,
+                ),
+                self.queue,
+            )
+        with open(path, 'a') as handle:  # noqa: ASYNC230 - fixture
+            handle.write(f'{_cid(10)}\n')
+        err: io.StringIO = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(
+                    file=path, ids_only=True,
+                    checkpoint=cp, resume=True,
+                ),
+                self.queue,
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn('changed', err.getvalue())
+
+    async def test_resume_of_completed_checkpoint_is_a_noop(
+        self,
+    ) -> None:
+        from tools.yt_channel_queue import cmd_add
+        ids: list[str] = [_cid(11), _cid(12)]
+        path: str = self._id_file(ids)
+        cp: str = self._cp_path()
+        with patch('sys.stdout', io.StringIO()):
+            await cmd_add(
+                self._ns(
+                    file=path, ids_only=True, checkpoint=cp,
+                ),
+                self.queue,
+            )
+        before: int = await self.redis.zcard(
+            'youtube:channel:queue:scheduled:0',
+        )
+        out: io.StringIO = io.StringIO()
+        with patch('sys.stdout', out):
+            rc: int = await cmd_add(
+                self._ns(
+                    file=path, ids_only=True,
+                    checkpoint=cp, resume=True,
+                ),
+                self.queue,
+            )
+        text: str = out.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            await self.redis.zcard(
+                'youtube:channel:queue:scheduled:0',
+            ),
+            before,
+        )
+        self.assertIn('cumulative processed', text)
+        self.assertIn('processed 0 input(s):', text)

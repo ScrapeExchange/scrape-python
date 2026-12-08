@@ -11,11 +11,13 @@ import asyncio
 import json
 import json as json_mod
 import os
+import signal
+import stat
 import sys
 import time
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Awaitable, Callable
+from typing import Awaitable, BinaryIO, Callable, Iterator
 from urllib.parse import quote
 from argparse import (
     ArgumentParser, Namespace,
@@ -25,7 +27,12 @@ from argparse import (
 import redis.asyncio as aioredis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import WatchError
-from pydantic import AliasChoices, Field
+from pydantic import (
+    AliasChoices,
+    Field,
+    ValidationError,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
@@ -42,10 +49,33 @@ from scrape_exchange.channel_queue_reconcile import (
     publish_reconcile_metrics,
     record_reconcile_error,
 )
+from scrape_exchange.channel_import_checkpoint import (
+    CheckpointError,
+    CheckpointSaveError,
+    CheckpointState,
+    CheckpointStore,
+    FileIdentity,
+    backend_digest,
+    file_identity,
+    new_state,
+    validate_resume,
+)
+from scrape_exchange.channel_import_reader import (
+    DEFAULT_MAX_LINE_BYTES,
+)
+from scrape_exchange.channel_import_runner import (
+    ImportOptions,
+    ImportResult,
+    StopFlag,
+    run_id_import,
+)
+from scrape_exchange.channel_import_stage import StagePolicy
 from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
     ChannelState,
+    KEY_PREFIX,
+    KnownScope,
     RedisChannelScrapeQueue,
     channel_queue_from_settings,
 )
@@ -57,7 +87,10 @@ from scrape_exchange.creator_queue import (
 from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.metrics_server import start_metrics_server
-from scrape_exchange.redis_client import redis_from_url
+from scrape_exchange.redis_client import (
+    redis_from_url,
+    redis_slowdown_settings,
+)
 from scrape_exchange.youtube.channel_identity import (
     ChannelIdentityStore,
     is_valid_channel_handle,
@@ -135,6 +168,52 @@ class YtChannelQueueSettings(BaseSettings):
     )
 
 
+class ChannelImportSettings(BaseSettings):
+    '''Channel import options from flags and CHANNEL_IMPORT_* env.'''
+
+    model_config = SettingsConfigDict(
+        env_prefix='CHANNEL_IMPORT_', extra='ignore',
+    )
+
+    file: str | None = None
+    ids_only: bool = False
+    known_scope: KnownScope = 'queue'
+    checkpoint: str | None = None
+    resume: bool = False
+    batch_records: int = Field(1000, ge=1, le=5000)
+    batch_bytes: int = Field(
+        1_048_576, ge=1, le=4_194_304,
+    )
+    attempt_timeout_seconds: float = Field(30.0, gt=0)
+    retry_window_seconds: float = Field(
+        default_factory=lambda: (
+            redis_slowdown_settings().max_wait_seconds
+        ),
+        gt=0,
+    )
+    progress_interval_seconds: float = Field(5.0, gt=0)
+
+    @model_validator(mode='after')
+    def _check_combinations(self) -> 'ChannelImportSettings':
+        '''Reject option combinations the runner cannot honour.'''
+        if self.known_scope == 'inventories' and not self.ids_only:
+            raise ValueError(
+                '--known-scope inventories requires --ids-only'
+            )
+        if self.file is not None and not self.ids_only:
+            raise ValueError('--file requires --ids-only')
+        if (self.checkpoint or self.resume) and not (
+            self.file and self.ids_only
+        ):
+            raise ValueError(
+                '--checkpoint and --resume require --file and '
+                '--ids-only'
+            )
+        if self.resume and not self.checkpoint:
+            raise ValueError('--resume requires --checkpoint')
+        return self
+
+
 def _normalise_key(key: str) -> str:
     '''Convert operator input into a prefixed
     queue member. Channel ids match
@@ -176,10 +255,11 @@ def _build_parser() -> ArgumentParser:
             'from stdin. With no KEY arguments, stdin is '
             'read. Stdin lines may also be JSON with '
             '"channel_id" and/or "channel_handle" fields. '
-            'Channels the queue already knows (in any state) or '
-            'that have a scraped file in YOUTUBE_CHANNEL_DATA_DIR '
-            '(uploaded or not) are skipped, also with --priority; '
-            'use "rescrape" to bring a known channel forward.'
+            'Channels the queue already knows (in any state) are '
+            'skipped, also with --priority; use "rescrape" to '
+            'bring a known channel forward. With --ids-only, '
+            'stream a file or stdin of one channel ID per line '
+            'through the batched, resumable import.'
         ),
     )
     c_add.add_argument('keys', nargs='*')
@@ -187,6 +267,15 @@ def _build_parser() -> ArgumentParser:
         '--priority', action='store_true',
     )
     c_add.add_argument('--source', default='cli')
+    c_add.add_argument('--file', default=None)
+    c_add.add_argument('--ids-only', action='store_true')
+    c_add.add_argument(
+        '--known-scope',
+        choices=['queue', 'inventories'],
+        default=None,
+    )
+    c_add.add_argument('--checkpoint', default=None)
+    c_add.add_argument('--resume', action='store_true')
     c_remove: ArgumentParser = sub.add_parser('remove')
     c_remove.add_argument('keys', nargs='+')
     c_remove.add_argument('--note', default=None)
@@ -852,24 +941,28 @@ def _parse_add_entry(
     return None, token
 
 
-def _iter_key_inputs(keys: list[str]) -> "list[str]":
-    '''Expand the positional ``keys`` argument into a flat
-    list of input lines. ``-`` is replaced inline with the
-    contents of stdin (one entry per line); an empty
-    ``keys`` list reads stdin entirely.
+def _iter_key_inputs(keys: list[str]) -> Iterator[str]:
+    '''Expand the positional ``keys`` argument into input lines.
+
+    ``-`` is replaced inline with the contents of stdin (one entry
+    per line); an empty ``keys`` list reads stdin entirely. Lines
+    are yielded as they are read, so a caller that stops early does
+    not read the rest of stdin.
     '''
     if not keys:
-        return [line.strip() for line in sys.stdin]
-    out: list[str] = []
-    for k in keys:
-        if k == '-':
-            out.extend(line.strip() for line in sys.stdin)
+        for line in sys.stdin:
+            yield line.strip()
+        return
+    key: str
+    for key in keys:
+        if key == '-':
+            for line in sys.stdin:
+                yield line.strip()
         else:
-            out.append(k)
-    return out
+            yield key
 
 
-def _iter_add_inputs(keys: list[str]) -> "list[str]":
+def _iter_add_inputs(keys: list[str]) -> Iterator[str]:
     return _iter_key_inputs(keys)
 
 
@@ -962,7 +1055,8 @@ def _ordered_classification_keys(
     '''
     state_order: list[str] = [s.value for s in ChannelState]
     synthetic: list[str] = [
-        'new', 'no_state', 'invalid_input',
+        'new', 'no_state', 'invalid_input', 'known_inventory',
+        'orphan', 'duplicate_in_batch',
     ]
     ordered: list[str] = []
     for key in state_order + synthetic:
@@ -1049,6 +1143,26 @@ async def _enqueue_resolved_channel(
         )
 
 
+def _sigint_handler(
+    stop: StopFlag,
+    task: asyncio.Task[None] | None = None,
+) -> Callable[[], None]:
+    '''First SIGINT stops after the current batch; the next cancels.'''
+
+    def handle() -> None:
+        if stop.requested:
+            if task is not None:
+                task.cancel()
+            return
+        stop.requested = True
+        sys.stderr.write(
+            'stopping after the current batch; press Ctrl-C again '
+            'to cancel now\n'
+        )
+
+    return handle
+
+
 async def cmd_add(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
@@ -1056,16 +1170,50 @@ async def cmd_add(
     *,
     identity: ChannelIdentityStore | None = None,
 ) -> int:
-    '''Add channels the queue has never seen. A channel the queue
-    already knows (in any state, terminal included) is left
-    alone, with or without
-    ``--priority``; use ``rescrape`` to bring a known channel
-    forward.'''
+    '''Add channels the queue has never seen.
+
+    Without --ids-only the positional KEYs are processed one entry
+    at a time exactly as before. With --ids-only the input is a
+    stream of channel IDs, one per line, run through the batched,
+    resumable import.
+    '''
+    keys: list[str] = list(ns.keys or [])
+    file_path: str | None = getattr(ns, 'file', None)
+    ids_only: bool = bool(getattr(ns, 'ids_only', False))
+    known_scope: str = getattr(ns, 'known_scope', None) or 'queue'
+    checkpoint_path: str | None = getattr(ns, 'checkpoint', None)
+    resume: bool = bool(getattr(ns, 'resume', False))
+    if keys and (file_path or ids_only):
+        sys.stderr.write(
+            'error: --file and --ids-only cannot be combined with '
+            'positional KEYs\n'
+        )
+        return 2
+    raw: dict[str, object] = {
+        'file': file_path,
+        'ids_only': ids_only,
+        'known_scope': known_scope,
+        'checkpoint': checkpoint_path,
+        'resume': resume,
+    }
+    try:
+        settings: ChannelImportSettings = ChannelImportSettings(
+            **{
+                key: value for key, value in raw.items()
+                if value is not None
+            },
+        )
+    except ValidationError as error:
+        sys.stderr.write(f'error: {error}\n')
+        return 2
+    if settings.ids_only:
+        return await _add_ids_only(ns, queue, settings)
     counts: dict[str, int] = {}
     total: int = 0
-    for raw in _iter_add_inputs(list(ns.keys or [])):
+    raw_line: str
+    for raw_line in _iter_add_inputs(keys):
         parsed: tuple[str | None, str | None] | None = (
-            _parse_add_entry(raw)
+            _parse_add_entry(raw_line)
         )
         if parsed is None:
             continue
@@ -1090,9 +1238,152 @@ async def cmd_add(
             identity=identity,
         )
     _write_classification_report(
-        counts, total=total, header='added',
+        counts, total=total, header='processed',
     )
     return 0
+
+
+_COMPRESSED_MAGIC: tuple[tuple[bytes, str], ...] = (
+    (b'\x1f\x8b', 'gzip'),
+    (b'BZh', 'bzip2'),
+    (b'\xfd7zXZ\x00', 'xz'),
+    (b'\x28\xb5\x2f\xfd', 'zstd'),
+)
+
+
+def _reject_unreadable_ids_file(path: str, fd: int) -> str | None:
+    '''Return a message when *fd* cannot be streamed, else None.'''
+    info: os.stat_result = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        return (
+            f'error: --file {path!r} is not a regular file; '
+            f'pipe the data in instead\n'
+        )
+    head: bytes = os.pread(fd, 6, 0)
+    magic: bytes
+    name: str
+    for magic, name in _COMPRESSED_MAGIC:
+        if head.startswith(magic):
+            return (
+                f'error: --file {path!r} is {name}-compressed; '
+                f'decompress it first\n'
+            )
+    return None
+
+
+async def _add_ids_only(
+    ns: Namespace,
+    queue: RedisChannelScrapeQueue,
+    settings: ChannelImportSettings,
+) -> int:
+    '''Stream a channel-ID file or stdin through the import runner.'''
+    path: str | None = settings.file
+    stream: BinaryIO
+    fd: int = -1
+    if path is not None:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        problem: str | None = _reject_unreadable_ids_file(path, fd)
+        if problem is not None:
+            os.close(fd)
+            sys.stderr.write(problem)
+            return 2
+        stream = os.fdopen(fd, 'rb')
+    else:
+        stream = sys.stdin.buffer
+    stop: StopFlag = StopFlag()
+    store: CheckpointStore | None = None
+    state: CheckpointState | None = None
+    result: ImportResult
+    loop = asyncio.get_running_loop()
+    handler_installed: bool = False
+    try:
+        if settings.checkpoint is not None:
+            store = CheckpointStore(settings.checkpoint)
+            identity: FileIdentity = file_identity(
+                fd, path or '<stdin>',
+            )
+            digest: str = backend_digest(queue._redis, KEY_PREFIX)
+            if settings.resume:
+                state = store.acquire(resume=True)
+                validate_resume(
+                    state,
+                    identity,
+                    known_scope=settings.known_scope,
+                    source=ns.source,
+                    priority=ns.priority,
+                    backend_digest=digest,
+                    fd=fd,
+                )
+            else:
+                store.acquire(resume=False)
+                state = new_state(
+                    identity,
+                    known_scope=settings.known_scope,
+                    source=ns.source,
+                    priority=ns.priority,
+                    backend_digest=digest,
+                )
+        options: ImportOptions = ImportOptions(
+            known_scope=settings.known_scope,
+            source=ns.source,
+            priority=ns.priority,
+            max_records=settings.batch_records,
+            max_bytes=settings.batch_bytes,
+            max_line_bytes=DEFAULT_MAX_LINE_BYTES,
+            policy=StagePolicy(
+                settings.attempt_timeout_seconds,
+                settings.retry_window_seconds,
+            ),
+            progress_interval=settings.progress_interval_seconds,
+        )
+        loop.add_signal_handler(
+            signal.SIGINT,
+            _sigint_handler(stop, asyncio.current_task()),
+        )
+        handler_installed = True
+        result = await run_id_import(
+            stream,
+            queue,
+            options=options,
+            stop=stop,
+            checkpoint=store,
+            state=state,
+        )
+    except CheckpointError as error:
+        sys.stderr.write(f'error: {error}\n')
+        return 2
+    except CheckpointSaveError as error:
+        sys.stderr.write(f'error: {error}\n')
+        return 1
+    except asyncio.CancelledError:
+        sys.stderr.write('cancelled\n')
+        return 130
+    finally:
+        if handler_installed:
+            loop.remove_signal_handler(signal.SIGINT)
+        if store is not None:
+            store.release()
+        if path is not None:
+            stream.close()
+    _write_classification_report(
+        result.classifications,
+        total=sum(result.classifications.values()),
+        header='processed',
+    )
+    sys.stdout.write(
+        f'  invalid {result.stats.get("invalid", 0)} line(s)\n'
+    )
+    if result.cumulative is not None:
+        _write_classification_report(
+            result.cumulative.classifications,
+            total=sum(result.cumulative.classifications.values()),
+            header='cumulative processed',
+        )
+        sys.stdout.write(
+            '  (added is a lower bound on insertions by this '
+            'import)\n'
+        )
+    return result.exit_status
 
 
 async def cmd_remove(
