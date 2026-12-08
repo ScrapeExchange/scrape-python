@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import BinaryIO, TextIO
 
+import redis.asyncio as aioredis
+
 from scrape_exchange.channel_import_checkpoint import (
     CheckpointError,
     CheckpointState,
@@ -109,6 +111,7 @@ async def run_id_import(
     stop: StopFlag,
     checkpoint: CheckpointStore | None,
     state: CheckpointState | None,
+    redis: aioredis.Redis | None = None,
     progress: TextIO = sys.stderr,
     clock: Callable[[], float] = time.monotonic,
 ) -> ImportResult:
@@ -118,7 +121,9 @@ async def run_id_import(
     and recount through ``run_stage``; nothing is saved to the
     checkpoint until all three stages of a batch have succeeded, and
     a checkpoint error propagates to the caller instead of being
-    retried.
+    retried. The runner passes ``redis`` to ``run_stage`` only so a
+    retryable failure can drop a stale connection pool; the queue is
+    still the only writer.
     '''
     classifications: dict[str, int] = {}
     stats: dict[str, int] = {}
@@ -174,7 +179,7 @@ async def run_id_import(
                     partial(
                         queue.precheck_inventories, batch_ids,
                     ),
-                    redis=queue._redis,
+                    redis=redis,
                     policy=options.policy,
                     on_retry=on_retry,
                     should_stop=lambda: stop.requested,
@@ -192,7 +197,7 @@ async def run_id_import(
                         source=options.source,
                         priority=options.priority,
                     ),
-                    redis=queue._redis,
+                    redis=redis,
                     policy=options.policy,
                     on_retry=on_retry,
                     should_stop=lambda: stop.requested,
@@ -205,7 +210,7 @@ async def run_id_import(
                         queue.recount_listing,
                         *[f'i:{cid}' for cid in batch_ids],
                     ),
-                    redis=queue._redis,
+                    redis=redis,
                     policy=options.policy,
                     on_retry=on_retry,
                     should_stop=lambda: stop.requested,

@@ -3547,7 +3547,7 @@ class TestAddIdsOnlyOptions(
         err = io.StringIO()
         with patch('sys.stderr', err):
             rc: int = await cmd_add(
-                self._ns(file=path), AsyncMock(),
+                self._ns(file=path), AsyncMock(), AsyncMock(),
             )
         self.assertEqual(rc, 2)
         self.assertIn('ids-only', err.getvalue())
@@ -3558,6 +3558,7 @@ class TestAddIdsOnlyOptions(
         with patch('sys.stderr', err):
             rc: int = await cmd_add(
                 self._ns(known_scope='inventories'), AsyncMock(),
+                AsyncMock(),
             )
         self.assertEqual(rc, 2)
 
@@ -3568,6 +3569,7 @@ class TestAddIdsOnlyOptions(
         with patch('sys.stderr', err):
             rc: int = await cmd_add(
                 self._ns(keys=['UC'], ids_only=True), queue,
+                AsyncMock(),
             )
         self.assertEqual(rc, 2)
         self.assertEqual(queue.await_count, 0)
@@ -3581,6 +3583,7 @@ class TestAddIdsOnlyOptions(
             rc: int = await cmd_add(
                 self._ns(keys=['UC'], file=path, ids_only=True),
                 AsyncMock(),
+                AsyncMock(),
             )
         self.assertEqual(rc, 2)
 
@@ -3590,6 +3593,7 @@ class TestAddIdsOnlyOptions(
         with patch('sys.stderr', err):
             rc: int = await cmd_add(
                 self._ns(ids_only=True, checkpoint='cp.json'),
+                AsyncMock(),
                 AsyncMock(),
             )
         self.assertEqual(rc, 2)
@@ -3602,6 +3606,7 @@ class TestAddIdsOnlyOptions(
         with patch('sys.stderr', err):
             rc: int = await cmd_add(
                 self._ns(file=path, ids_only=True, resume=True),
+                AsyncMock(),
                 AsyncMock(),
             )
         self.assertEqual(rc, 2)
@@ -3626,6 +3631,7 @@ class TestAddIdsOnlyOptions(
                 with patch('sys.stderr', err):
                     rc: int = await cmd_add(
                         self._ns(file=path, ids_only=True),
+                        MagicMock(spec=RedisChannelScrapeQueue),
                         AsyncMock(),
                     )
                 self.assertEqual(rc, 2)
@@ -3641,6 +3647,7 @@ class TestAddIdsOnlyOptions(
             rc: int = await asyncio.wait_for(
                 cmd_add(
                     self._ns(file=path, ids_only=True),
+                    MagicMock(spec=RedisChannelScrapeQueue),
                     AsyncMock(),
                 ),
                 timeout=2.0,
@@ -3671,6 +3678,7 @@ class TestAddIdsOnlyOptions(
         with patch('sys.stdout', buf):
             rc: int = await cmd_add(
                 self._ns(file=path, ids_only=True), self.queue,
+                self.redis,
             )
         self.assertEqual(rc, 0)
         out: str = buf.getvalue()
@@ -3717,7 +3725,7 @@ class TestAddIdsOnlyOptions(
         ])
         buf = io.StringIO()
         with patch('sys.stdout', buf):
-            rc: int = await cmd_add(ns, queue, identity=identity)
+            rc: int = await cmd_add(ns, queue, AsyncMock(), identity=identity)
         self.assertEqual(rc, 0)
         scheduled: list[str] = [
             call.args[0]
@@ -3754,6 +3762,39 @@ class TestAddIdsOnlyOptions(
             first: str = next(gen)
         self.assertEqual(first, 'one')
         self.assertEqual(stdin.pulled, 1)
+
+    async def test_ids_only_refused_on_non_redis_backend(self) -> None:
+        '''The batched import needs the Redis-backed queue.'''
+        from scrape_exchange.channel_scrape_queue import (
+            ChannelScrapeQueue,
+        )
+        from tools.yt_channel_queue import cmd_add
+        queue = MagicMock(spec=ChannelScrapeQueue)
+        err: io.StringIO = io.StringIO()
+        with patch('sys.stderr', err):
+            rc: int = await cmd_add(
+                self._ns(ids_only=True), queue, MagicMock(),
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn('CHANNEL_QUEUE_BACKEND=redis', err.getvalue())
+
+    async def test_checkpoint_digest_uses_passed_client(self) -> None:
+        '''The digest names the client the CLI was given, not queue.'''
+        from tools.yt_channel_queue import cmd_add
+        tmp: str = self.enterContext(tempfile.TemporaryDirectory())
+        path: str = self._id_file(tmp, [_cid(20)])
+        cp: str = os.path.join(tmp, 'cp.json')
+        digest = MagicMock(return_value='digest')
+        with patch(
+            'tools.yt_channel_queue.backend_digest', digest,
+        ), patch('sys.stdout', io.StringIO()):
+            rc: int = await cmd_add(
+                self._ns(file=path, ids_only=True, checkpoint=cp),
+                self.queue,
+                self.redis,
+            )
+        self.assertEqual(rc, 0)
+        digest.assert_called_once_with(self.redis, 'youtube:channel')
 
 
 class TestAddIdsOnlyCheckpoint(
@@ -3821,6 +3862,7 @@ class TestAddIdsOnlyCheckpoint(
         with patch('sys.stdin', stdin), patch('sys.stdout', out):
             rc: int = await cmd_add(
                 self._ns(ids_only=True), self.queue,
+                self.redis,
             )
         self.assertEqual(rc, 0)
         lines: list[str] = out.getvalue().splitlines()
@@ -3844,6 +3886,7 @@ class TestAddIdsOnlyCheckpoint(
                     file=path, ids_only=True, checkpoint=cp,
                 ),
                 self.queue,
+                self.redis,
             )
         self.assertEqual(rc, 0)
         self.assertTrue(os.path.exists(cp))
@@ -3874,6 +3917,7 @@ class TestAddIdsOnlyCheckpoint(
                     checkpoint=self._cp_path(),
                 ),
                 self.queue,
+                self.redis,
             )
         self.assertEqual(rc, 1)
         self.assertIn('disk full', err.getvalue())
@@ -3888,6 +3932,7 @@ class TestAddIdsOnlyCheckpoint(
             from tools.yt_channel_queue import cmd_add
             rc: int = await cmd_add(
                 self._ns(file=path, ids_only=True), self.queue,
+                self.redis,
             )
         self.assertEqual(rc, 130)
         self.assertIn('cancelled', err.getvalue())
@@ -3917,6 +3962,7 @@ class TestAddIdsOnlyCheckpoint(
                     file=path, ids_only=True, checkpoint=cp,
                 ),
                 self.queue,
+                self.redis,
             )
         err: io.StringIO = io.StringIO()
         with patch('sys.stderr', err):
@@ -3925,6 +3971,7 @@ class TestAddIdsOnlyCheckpoint(
                     file=path, ids_only=True, checkpoint=cp,
                 ),
                 self.queue,
+                self.redis,
             )
         self.assertEqual(rc, 2)
         self.assertIn('exists', err.getvalue())
@@ -3942,6 +3989,7 @@ class TestAddIdsOnlyCheckpoint(
                     file=path, ids_only=True, checkpoint=cp,
                 ),
                 self.queue,
+                self.redis,
             )
         holder: CheckpointStore = CheckpointStore(cp)
         holder.acquire(resume=True)
@@ -3954,6 +4002,7 @@ class TestAddIdsOnlyCheckpoint(
                         checkpoint=cp, resume=True,
                     ),
                     self.queue,
+                    self.redis,
                 )
         finally:
             holder.release()
@@ -3970,6 +4019,7 @@ class TestAddIdsOnlyCheckpoint(
                     file=path, ids_only=True, checkpoint=cp,
                 ),
                 self.queue,
+                self.redis,
             )
         with open(path, 'a') as handle:  # noqa: ASYNC230 - fixture
             handle.write(f'{_cid(10)}\n')
@@ -3981,6 +4031,7 @@ class TestAddIdsOnlyCheckpoint(
                     checkpoint=cp, resume=True,
                 ),
                 self.queue,
+                self.redis,
             )
         self.assertEqual(rc, 2)
         self.assertIn('changed', err.getvalue())
@@ -3998,6 +4049,7 @@ class TestAddIdsOnlyCheckpoint(
                     file=path, ids_only=True, checkpoint=cp,
                 ),
                 self.queue,
+                self.redis,
             )
         before: int = await self.redis.zcard(
             'youtube:channel:queue:scheduled:0',
@@ -4010,6 +4062,7 @@ class TestAddIdsOnlyCheckpoint(
                     checkpoint=cp, resume=True,
                 ),
                 self.queue,
+                self.redis,
             )
         text: str = out.getvalue()
         self.assertEqual(rc, 0)

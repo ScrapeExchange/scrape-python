@@ -151,6 +151,7 @@ async def _run_new(
 
 
 async def _run_old(
+    redis: aioredis.Redis,
     queue: RedisChannelScrapeQueue,
     path: str,
 ) -> float:
@@ -167,7 +168,7 @@ async def _run_old(
         original = sys.stdin
         sys.stdin = handle
         try:
-            await cmd_add(ns, queue)
+            await cmd_add(ns, queue, redis)
         finally:
             sys.stdin = original
     return time.monotonic() - started
@@ -187,7 +188,7 @@ async def _scenario(
     if known:
         await _seed(queue, _ids(count)[:known])
     before_raw: dict[str, Any] = await redis.info('commandstats')
-    old_seconds: float = await _run_old(queue, path)
+    old_seconds: float = await _run_old(redis, queue, path)
     mid_raw: dict[str, Any] = await redis.info('commandstats')
     new_seconds: float = await _run_new(queue, path)
     after_raw: dict[str, Any] = await redis.info('commandstats')

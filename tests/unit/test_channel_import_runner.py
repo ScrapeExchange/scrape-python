@@ -468,6 +468,7 @@ class RunImportTests(unittest.IsolatedAsyncioTestCase):
             stop=stop,
             checkpoint=store,
             state=state,
+            redis=queue._redis,  # type: ignore[arg-type]
         )
         stream.close()
         self.assertEqual(result.exit_status, 130)

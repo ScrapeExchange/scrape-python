@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Awaitable, BinaryIO, Callable, Iterator
+from typing import Awaitable, BinaryIO, Callable, Iterator, Self
 from urllib.parse import quote
 from argparse import (
     ArgumentParser, Namespace,
@@ -194,7 +194,7 @@ class ChannelImportSettings(BaseSettings):
     progress_interval_seconds: float = Field(5.0, gt=0)
 
     @model_validator(mode='after')
-    def _check_combinations(self) -> 'ChannelImportSettings':
+    def _check_combinations(self) -> Self:
         '''Reject option combinations the runner cannot honour.'''
         if self.known_scope == 'inventories' and not self.ids_only:
             raise ValueError(
@@ -1207,7 +1207,7 @@ async def cmd_add(
         sys.stderr.write(f'error: {error}\n')
         return 2
     if settings.ids_only:
-        return await _add_ids_only(ns, queue, settings)
+        return await _add_ids_only(ns, queue, settings, redis)
     counts: dict[str, int] = {}
     total: int = 0
     raw_line: str
@@ -1275,8 +1275,14 @@ async def _add_ids_only(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
     settings: ChannelImportSettings,
+    redis: aioredis.Redis,
 ) -> int:
     '''Stream a channel-ID file or stdin through the import runner.'''
+    if not isinstance(queue, RedisChannelScrapeQueue):
+        sys.stderr.write(
+            'error: add --ids-only needs CHANNEL_QUEUE_BACKEND=redis\n'
+        )
+        return 2
     path: str | None = settings.file
     stream: BinaryIO
     fd: int = -1
@@ -1302,7 +1308,7 @@ async def _add_ids_only(
             identity: FileIdentity = file_identity(
                 fd, path or '<stdin>',
             )
-            digest: str = backend_digest(queue._redis, KEY_PREFIX)
+            digest: str = backend_digest(redis, KEY_PREFIX)
             if settings.resume:
                 state = store.acquire(resume=True)
                 validate_resume(
@@ -1348,6 +1354,7 @@ async def _add_ids_only(
             stop=stop,
             checkpoint=store,
             state=state,
+            redis=redis,
         )
     except CheckpointError as error:
         sys.stderr.write(f'error: {error}\n')

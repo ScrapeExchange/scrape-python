@@ -72,7 +72,7 @@ async def run_stage[T](
     stage: str,
     attempt: Callable[[], Awaitable[T]],
     *,
-    redis: aioredis.Redis,
+    redis: aioredis.Redis | None,
     policy: StagePolicy,
     on_retry: Callable[[str, BaseException], None] | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -81,6 +81,9 @@ async def run_stage[T](
     should_stop: Callable[[], bool] = lambda: False,
 ) -> T:
     '''Run one stage with a per-attempt timeout and jittered retries.
+
+    ``redis`` may be None for a backend with no Redis pool of its
+    own; the pool is then left alone.
 
     Retryable failures disconnect the pool before the backoff sleep,
     because a timed-out pipeline may still have replies queued on its
@@ -97,12 +100,14 @@ async def run_stage[T](
                 attempt(), timeout=policy.attempt_timeout,
             )
         except asyncio.CancelledError:
-            await redis.connection_pool.disconnect()
+            if redis is not None:
+                await redis.connection_pool.disconnect()
             raise
         except Exception as error:
             if not is_retryable_stage_error(error):
                 raise
-            await redis.connection_pool.disconnect()
+            if redis is not None:
+                await redis.connection_pool.disconnect()
             if should_stop():
                 raise StageAbandoned(stage) from error
             if on_retry is not None:
