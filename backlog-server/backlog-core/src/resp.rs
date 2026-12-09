@@ -11,10 +11,13 @@ pub struct Limits {
     pub max_frame: usize,
 }
 
-/// After AUTH. Real clients send at most ~1000 IDs of 11 bytes.
+/// After AUTH. Real clients send at most ~1000 IDs of 11 bytes, and a
+/// channel's listing resume point can reach half a megabyte on a
+/// five-million-video channel, so a bulk string may be a quarter of the
+/// frame.
 pub const AUTHED: Limits = Limits {
     max_elements: 100_000,
-    max_bulk: 1 << 20,
+    max_bulk: 4 << 20,
     max_frame: 16 << 20,
 };
 

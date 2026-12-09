@@ -48,10 +48,12 @@ const FORMAT_VERSION_U16: u8 = 1;
 
 /// Cap of [`BlobField::ListingResume`] in bytes; larger values are
 /// rejected. A channel's continuation token grows by roughly 3.3 bytes
-/// per page, and a page holds 30 videos, so a million-video channel
-/// needs a token near 110 KiB (measured against a real deep channel).
-/// 256 KiB covers more than two million videos.
-const LISTING_RESUME_CAP: usize = 256 * 1024;
+/// per page, and a page holds 30 videos (both measured against a real
+/// deep channel), so a million-video channel needs a token near
+/// 110 KiB and a five-million-video one near 550 KiB. 1 MiB covers
+/// more than nine million videos, and only a handful of channels ever
+/// reach it.
+const LISTING_RESUME_CAP: usize = 1024 * 1024;
 /// Cap of [`BlobField::ChannelTitle`] and [`BlobField::Name`] in bytes.
 const TITLE_CAP: usize = 256;
 /// Cap of [`BlobField::Handle`] and [`BlobField::ChannelHandle`] in bytes.
@@ -338,7 +340,7 @@ mod tests {
     #[test]
     fn listing_resume_over_cap_rejected() {
         let mut blobs: Blobs = Blobs::new();
-        let value: String = "x".repeat(256 * 1024 + 1);
+        let value: String = "x".repeat(1024 * 1024 + 1);
         let err: BlobError = blobs
             .set(BlobField::ListingResume, &value)
             .expect_err("over the cap accepted");
@@ -346,7 +348,7 @@ mod tests {
             err,
             BlobError::TooLarge {
                 field: BlobField::ListingResume,
-                len: 256 * 1024 + 1,
+                len: 1024 * 1024 + 1,
             }
         );
         assert_eq!(blobs.get(BlobField::ListingResume), None);
@@ -356,7 +358,7 @@ mod tests {
     #[test]
     fn listing_resume_at_cap_accepted() {
         let mut blobs: Blobs = Blobs::new();
-        let value: String = "x".repeat(256 * 1024);
+        let value: String = "x".repeat(1024 * 1024);
         blobs.set(BlobField::ListingResume, &value).unwrap();
         assert_eq!(blobs.get(BlobField::ListingResume), Some(&*value));
     }

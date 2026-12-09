@@ -60,9 +60,10 @@ LISTING_RESUME_FIELD: str = 'listing_resume'
 #: Longest ``listing_resume`` blob channel-server stores, in bytes
 #: (``blobs.rs`` ``LISTING_RESUME_CAP``). A channel's continuation token
 #: grows by about 3.3 bytes per page and a page holds 30 videos, so a
-#: million-video channel needs roughly 110 KiB; 256 KiB covers more than
-#: two million videos and a few hundred such channels cost nothing.
-LISTING_RESUME_MAX_BYTES: int = 256 * 1024
+#: million-video channel needs roughly 110 KiB and a five-million-video
+#: one roughly 550 KiB; 1 MiB covers more than nine million videos and
+#: only a handful of channels ever reach it.
+LISTING_RESUME_MAX_BYTES: int = 1024 * 1024
 
 # Video listing status of an active (``scheduled``) channel, counted per
 # tier in the ``youtube:channel:listing_counts`` hash:
