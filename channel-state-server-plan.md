@@ -1146,6 +1146,16 @@ the only target) (T8).
    every published process metric is non-zero-length, the data dir is
    on `/mnt/backlog` with the reserve free, and `files/backlog-backup.sh`
    runs a `CHANNEL.SNAPSHOT` and rsyncs it without errors.
+   *Done: `channel-server` up on hws (0.0.0.0:6391, metrics
+   0.0.0.0:9397, `/mnt/backlog/channel`, uid 1002, nofile 65536).
+   `CHANNEL_TIERS=6` is set in `.env` — the production queue has six
+   cutoffs, and the compose default of 5 would file tier-5 records in
+   tier 0. AUTH is enforced (a `PING` is answered before AUTH, as
+   Redis does; `CHANNEL.*` and `INFO` reply NOAUTH). A snapshot taken
+   through `redis-cli` inside the container rsyncs cleanly and is
+   removed afterwards. `CHANNEL_BACKUP_TARGET` is still unset, so the
+   nightly 03:30 backup copies the video store only: set it to
+   `fileserver:/mnt/hdd/backups/channel` to include the channel store.*
 3. Stop the channel scraper and channel tools; export; import; verify.
    Then confirm the schedule half of the verify by hand:
    `CHANNEL.SCHEDSTATS` must return (allow ~10 minutes at 25M entries —
