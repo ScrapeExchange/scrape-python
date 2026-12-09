@@ -1,5 +1,6 @@
 '''Unit tests for scrape_exchange.channel_scrape_queue.'''
 
+import base64
 import json
 import random
 import time
@@ -9,6 +10,10 @@ from typing import Any
 import fakeredis.aioredis
 
 from scrape_exchange.channel_scrape_queue import (
+    LISTING_RESUME_MAX_BYTES,
+    LISTING_RESUME_PACKED_PREFIX,
+    pack_listing_resume,
+    unpack_listing_resume,
     ChannelScrapeProgress,
     ChannelScrapeQueueSettings,
     ChannelState,
@@ -16,6 +21,44 @@ from scrape_exchange.channel_scrape_queue import (
     parse_channel_priority_queues,
     parse_channel_priority_weights,
 )
+
+
+def _continuation(page: int) -> str:
+    '''A synthetic continuation token shaped like YouTube's: base64
+    protobuf whose size grows with the page it belongs to.'''
+
+    chunk: str = (
+        '{"page":' + str(page) + ',"videoId":"dQw4w9WgXcQ",'
+        '"tab":"Videos","params":"EgZ2aWRlb3PyBgQKAjoA"}'
+    )
+    return base64.b64encode(
+        chunk.encode('utf-8') * (1 + page // 8),
+    ).decode('ascii')
+
+
+class TestListingResumePacking(unittest.TestCase):
+    def test_round_trip(self) -> None:
+        value: str = json.dumps({'Videos': _continuation(4000)})
+        packed: str = pack_listing_resume(value)
+        self.assertTrue(packed.startswith(LISTING_RESUME_PACKED_PREFIX))
+        self.assertEqual(unpack_listing_resume(packed), value)
+
+    def test_a_plain_value_passes_through(self) -> None:
+        value: str = '{"Videos":"abc"}'
+        self.assertEqual(unpack_listing_resume(value), value)
+
+    def test_depth_compresses_well(self) -> None:
+        value: str = json.dumps({'Videos': _continuation(8000)})
+        self.assertGreater(len(value), 64 * 1024)
+        packed: str = pack_listing_resume(value)
+        self.assertLess(len(packed), len(value) // 3)
+        self.assertLessEqual(
+            len(packed.encode('utf-8')), LISTING_RESUME_MAX_BYTES,
+        )
+
+    def test_a_corrupt_value_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            unpack_listing_resume(LISTING_RESUME_PACKED_PREFIX + '!!!!')
 
 
 class TestChannelStateEnum(unittest.TestCase):
@@ -1893,6 +1936,10 @@ class TestAwaitingFirstFullScrape(unittest.TestCase):
 
     def test_rule(self) -> None:
         from scrape_exchange.channel_scrape_queue import (
+    LISTING_RESUME_MAX_BYTES,
+    LISTING_RESUME_PACKED_PREFIX,
+    pack_listing_resume,
+    unpack_listing_resume,
             awaiting_first_full_scrape,
         )
         cases: list[tuple[tuple[str | None, ...], bool]] = [

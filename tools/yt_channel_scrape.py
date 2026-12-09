@@ -50,8 +50,10 @@ from scrape_exchange.channel_scrape_queue import (
     ChannelState,
     RedisChannelScrapeQueue,
     channel_queue_from_settings,
+    pack_listing_resume,
     parse_channel_priority_queues,
     parse_channel_priority_weights,
+    unpack_listing_resume,
 )
 from scrape_exchange.creator_map import (
     CreatorMap,
@@ -3632,7 +3634,7 @@ def _parse_listing_resume(
     if not raw:
         return {}
     try:
-        data: object = json.loads(raw)
+        data: object = json.loads(unpack_listing_resume(raw))
     except ValueError:
         data = None
     if not isinstance(data, dict) or not all(
@@ -3695,7 +3697,12 @@ def _listing_checkpoint_fn(
         )
         state[tab] = token
         await queue.set_meta(
-            member, **{LISTING_RESUME_FIELD: json.dumps(state)},
+            member,
+            **{
+                LISTING_RESUME_FIELD: pack_listing_resume(
+                    json.dumps(state),
+                ),
+            },
         )
         logging.debug(
             'Saved channel listing checkpoint',
