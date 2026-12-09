@@ -1157,6 +1157,17 @@ the only target) (T8).
    nightly 03:30 backup copies the video store only: set it to
    `fileserver:/mnt/hdd/backups/channel` to include the channel store.*
 3. Stop the channel scraper and channel tools; export; import; verify.
+   **All six channel scrapers must be stopped, not one:** homeai,
+   homeserver, dmzserver, mondriaan, eusvr, homedata. Homeserver also
+   runs ad-hoc `tools/yt_channel_queue.py` jobs (a
+   `reconcile --repair rss-seed` run was live during the first attempt) —
+   check `docker ps` there for `scrape-python-yt-channel-run-*` too.
+   RSS scrapers may stay up: they only add newly discovered channels
+   (~2 keys/s in db 1), which the import misses and RSS rediscovers.
+   Resume: stop the exporter, `docker stop channel-server`,
+   `sudo rm -rf /mnt/backlog/channel/import` (the store is empty until
+   `IMPORT.END`, so nothing is lost), `docker start channel-server`,
+   re-run the export, then `docker start yt-channel` on all six hosts.
    Then confirm the schedule half of the verify by hand:
    `CHANNEL.SCHEDSTATS` must return (allow ~10 minutes at 25M entries —
    it reads every schedule file) and `channel_scans_running` must fall
