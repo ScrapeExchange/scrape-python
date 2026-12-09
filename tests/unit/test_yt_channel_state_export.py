@@ -196,6 +196,120 @@ class RowSchemaTest(unittest.TestCase):
         {'id', 'state', 'tier', 'due', 'fields', 'blobs'},
     )
 
+    def test_known_source_is_sent_as_its_code(self) -> None:
+        row, conflicts = _build(
+            MEMBER_A, {'state': 'scheduled', 'source': 'cli'},
+        )
+        assert row is not None
+        self.assertEqual(row['fields']['source'], 'cli')
+        self.assertNotIn('source', row['blobs'])
+        self.assertNotIn('source_other', conflicts)
+
+    def test_open_ended_source_is_other_with_the_label_kept(self) -> None:
+        # Production carries labels no enum knows ('rss_rebuild',
+        # 'consolidate_external_links'); the record keeps the code and
+        # the blob keeps the label, which the read view returns.
+        row, conflicts = _build(
+            MEMBER_A, {'state': 'scheduled', 'source': 'rss_rebuild'},
+        )
+        assert row is not None
+        self.assertEqual(row['fields']['source'], 'other')
+        self.assertEqual(row['blobs']['source'], 'rss_rebuild')
+        self.assertIn('source_other', conflicts)
+
+    def test_unknown_force_source_is_omitted(self) -> None:
+        # The record's ForceSource::Unknown is the default and reads
+        # back as absent, so an unknown label is counted and dropped:
+        # the report row must match what the server will answer.
+        row, conflicts = _build(MEMBER_A, {
+            'state': 'scheduled',
+            'force_source': 'banner_repair',
+            'force_rescrape_mode': 'metadata',
+        })
+        assert row is not None
+        self.assertNotIn('force_source', row['fields'])
+        self.assertEqual(row['fields']['force_rescrape_mode'], 'metadata')
+        self.assertIn('force_source_unknown', conflicts)
+
+    def test_known_force_source_is_unchanged(self) -> None:
+        row, conflicts = _build(MEMBER_A, {
+            'state': 'scheduled',
+            'force_source': 'missing_subscriber_count',
+        })
+        assert row is not None
+        self.assertEqual(
+            row['fields']['force_source'], 'missing_subscriber_count',
+        )
+        self.assertNotIn('force_source_unknown', conflicts)
+
+    def test_unknown_force_mode_imports_as_default(self) -> None:
+        row, conflicts = _build(MEMBER_A, {
+            'state': 'scheduled', 'force_rescrape_mode': 'everything',
+        })
+        assert row is not None
+        self.assertEqual(row['fields']['force_rescrape_mode'], 'default')
+        self.assertIn('force_mode_unknown', conflicts)
+
+    def test_fractional_timestamp_is_truncated(self) -> None:
+        # Redis holds created_at as a float string; the record holds
+        # u32 epoch seconds, so the row says what the server answers.
+        row, _ = _build(MEMBER_A, {
+            'state': 'scheduled', 'created_at': '1789112462.491032',
+        })
+        assert row is not None
+        self.assertEqual(row['fields']['created_at'], '1789112462')
+
+    def test_subscriber_count_not_public_is_a_flag(self) -> None:
+        # The record keeps a one-bit flag, not the timestamp Redis
+        # holds; anything non-zero means set.
+        row, _ = _build(MEMBER_A, {
+            'state': 'scheduled',
+            'subscriber_count_not_public': '1796388696',
+        })
+        assert row is not None
+        self.assertEqual(row['fields']['subscriber_count_not_public'], '1')
+
+    def test_cleared_subscriber_count_not_public_is_omitted(self) -> None:
+        row, _ = _build(MEMBER_A, {
+            'state': 'scheduled', 'subscriber_count_not_public': '0',
+        })
+        assert row is not None
+        self.assertNotIn('subscriber_count_not_public', row['fields'])
+
+    def test_topic_is_a_flag(self) -> None:
+        row, _ = _build(MEMBER_A, {
+            'state': 'scheduled',
+            'topic': '{"categories":["gaming"]}',
+        })
+        assert row is not None
+        self.assertEqual(row['fields']['topic'], '1')
+
+    def test_oversized_listing_resume_is_dropped(self) -> None:
+        row, conflicts = _build(MEMBER_A, {
+            'state': 'scheduled', 'listing_resume': 'x' * 5000,
+        })
+        assert row is not None
+        self.assertNotIn('listing_resume', row['blobs'])
+        self.assertIn('listing_resume_too_large', conflicts)
+
+    def test_listing_resume_at_the_cap_is_kept(self) -> None:
+        row, conflicts = _build(MEMBER_A, {
+            'state': 'scheduled', 'listing_resume': 'x' * 4096,
+        })
+        assert row is not None
+        self.assertEqual(len(row['blobs']['listing_resume']), 4096)
+        self.assertNotIn('listing_resume_too_large', conflicts)
+
+    def test_long_blob_is_truncated_on_a_character_boundary(self) -> None:
+        # 255 bytes of ASCII plus a two-byte character: the cap splits
+        # it, and the export must cut it the way the server does.
+        row, conflicts = _build(MEMBER_A, {
+            'state': 'scheduled', 'channel_title': 'a' * 255 + 'é',
+        })
+        assert row is not None
+        self.assertEqual(row['blobs']['channel_title'], 'a' * 255)
+        self.assertIn('blob_truncated', conflicts)
+
     def test_row_matches_import_schema(self) -> None:
         mapped: set[str] = set(
             Path(

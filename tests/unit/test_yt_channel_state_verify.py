@@ -247,6 +247,34 @@ class FieldSampleTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(check.ok)
         self.assertIn('channel_title', check.detail)
 
+    async def test_record_representations_compare_equal(self) -> None:
+        # A float epoch string is stored as u32 seconds and
+        # subscriber_count_not_public as a one-bit flag, so the row
+        # from the source must still compare equal.
+        report: dict[str, Any] = _report()
+        report['field_sample'] = [{
+            'id': ID_A, 'state': 'scheduled', 'tier': 1,
+            'due': 4_102_444_800,
+            'fields': {
+                'created_at': '1789112462.491032',
+                'subscriber_count_not_public': '1796388696',
+                'force_source': 'unknown',
+            },
+            'blobs': {},
+        }]
+        server = FakeServer(metas={ID_A: {
+            'state': 'scheduled', 'tier': 1,
+            'created_at': '1789112462',
+            'subscriber_count_not_public': '1',
+            'force_source': None,
+        }})
+        check = (
+            await verify.field_sample_compares_listing_resume_and_title(
+                server, report,
+            )
+        )
+        self.assertTrue(check.ok, check.detail)
+
 
 class PrivacySampleTest(unittest.IsolatedAsyncioTestCase):
 

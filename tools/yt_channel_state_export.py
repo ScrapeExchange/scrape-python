@@ -71,6 +71,37 @@ BLOB_FIELD_NAMES: frozenset[str] = frozenset({
     'redirected_to', 'moved_to', 'note', 'last_error',
     'last_partial_error', 'source',
 })
+#: The server's ``Source`` codes (``record.rs``). An open-ended label
+#: is stored as ``other``; the raw label stays in the ``source`` blob
+#: and the read view returns it back.
+SOURCE_CODES: frozenset[str] = frozenset({
+    'unknown', 'cli', 'migration', 'rss', 'rss_backfill', 'rss_discover',
+    'reconcile', 'channel', 'priority_directory', 'discovered_popular',
+    'discovered_link', 'channel_redirect', 'other',
+})
+#: The server's ``ForceSource`` codes (``record.rs``). Labels written
+#: by repair tools (``banner_repair``) have no record code; they are
+#: imported as ``unknown``, the same code the ``FORCE`` command uses
+#: for a label it does not know.
+FORCE_SOURCE_CODES: frozenset[str] = frozenset({
+    'unknown', 'cli', 'missing_subscriber_count',
+    'scrape_upload_corrupt_channel_file',
+})
+#: The server's ``ForceMode`` codes (``record.rs``).
+FORCE_MODE_CODES: frozenset[str] = frozenset({
+    'default', 'full', 'metadata',
+})
+#: Per-blob byte caps (``blobs.rs``). ``listing_resume`` is rejected
+#: when it is over its cap (a truncated continuation token is worse
+#: than none: the design drops it and logs); every other blob is
+#: truncated, so the export sends exactly what the server stores and
+#: the verify sample compares equal.
+BLOB_CAPS: dict[str, int] = {
+    'listing_resume': 4096, 'channel_title': 256, 'name': 256,
+    'handle': 128, 'channel_handle': 128, 'redirected_to': 24,
+    'moved_to': 24, 'note': 512, 'last_error': 512,
+    'last_partial_error': 512, 'source': 256,
+}
 #: Names the row itself carries; a meta field with one of these is
 #: skipped instead of being sent (the server derives it).
 RESERVED_FIELD_NAMES: frozenset[str] = frozenset({
@@ -184,6 +215,43 @@ def _text(value: Any) -> str | None:
     return str(value)
 
 
+#: Fields the record stores as u32 epoch seconds (0 = absent). A meta
+#: value may be a float string; the server truncates it, so send the
+#: truncation rather than let the report and the record disagree.
+WIRE_TIMESTAMP_FIELDS: frozenset[str] = frozenset({
+    'created_at', 'next_full_scrape', 'last_attempt_at', 'force_requested_at',
+    'last_subscriber_count_missing_at', 'last_not_found_at', 'next_retry_at',
+    'reconciled_at', 'ts', 'video_ids_enumerated_at', 'checked_at',
+})
+#: Fields the record stores as a one-bit flag: any value means set.
+WIRE_FLAG_FIELDS: frozenset[str] = frozenset({
+    'subscriber_count_not_public', 'topic',
+})
+
+
+def wire_value(name: str, text: str | None) -> str | None:
+    '''The value as the record will hold it.
+
+    The report's field sample is compared against what the server
+    answers, so the row recorded there has to be the row that was
+    sent: epoch seconds truncated to an integer, one-bit flags as
+    ``1``, nothing for a cleared flag.
+    '''
+    if text is None:
+        return None
+    if name == 'force_source' and text == 'unknown':
+        # ``unknown`` is the record's default and reads back as absent.
+        return None
+    if name in WIRE_TIMESTAMP_FIELDS:
+        try:
+            return str(int(float(text)))
+        except ValueError:
+            return text
+    if name in WIRE_FLAG_FIELDS:
+        return None if text.strip() in ('', '0') else '1'
+    return text
+
+
 def _parked_records(parked: dict[str, str]) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
     for state_value, raw in parked.items():
@@ -204,7 +272,7 @@ def _split_fields(
     for name, value in meta.items():
         if name in RESERVED_FIELD_NAMES:
             continue
-        text: str | None = _text(value)
+        text: str | None = wire_value(name, _text(value))
         if text is None:
             continue
         if name in BLOB_FIELD_NAMES:
@@ -216,7 +284,7 @@ def _split_fields(
             target: str | None = PARKED_FIELD_NAMES.get(name)
             if target is None:
                 continue
-            text = _text(value)
+            text = wire_value(target, _text(value))
             if text is None:
                 continue
             if target in BLOB_FIELD_NAMES:
@@ -244,6 +312,68 @@ def _planned_tier(
                 return index
         return len(tier_cutoffs) - 1
     return 0
+
+
+def _normalise_enums(
+    fields: dict[str, str], blobs: dict[str, str], conflicts: list[str],
+) -> None:
+    '''Send only codes the server stores.
+
+    ``source`` is a record code plus, for an open-ended label, the
+    label itself in the blob: a script or a repair tool may write a
+    label this code base has never seen, and the import would fail on
+    it otherwise. ``force_source`` and ``force_rescrape_mode`` have no
+    blob slot, so an unknown label is imported as the catch-all code
+    and counted, as the ``FORCE`` command does.
+    '''
+    label: str | None = blobs.get('source')
+    if label is not None:
+        if label in SOURCE_CODES:
+            fields['source'] = label
+            del blobs['source']
+        else:
+            fields['source'] = 'other'
+            conflicts.append('source_other')
+    source: str | None = fields.get('force_source')
+    if source is not None and source not in FORCE_SOURCE_CODES:
+        fields['force_source'] = 'unknown'
+        conflicts.append('force_source_unknown')
+    if fields.get('force_source') == 'unknown':
+        # ``unknown`` is the record's default and reads back as absent,
+        # so sending it would put a key in the report the server omits.
+        del fields['force_source']
+    mode: str | None = fields.get('force_rescrape_mode')
+    if mode is not None and mode not in FORCE_MODE_CODES:
+        fields['force_rescrape_mode'] = 'default'
+        conflicts.append('force_mode_unknown')
+
+
+def _truncate_utf8(value: str, cap: int) -> str:
+    '''*value* cut to at most *cap* bytes on a character boundary.'''
+    raw: bytes = value.encode('utf-8')
+    if len(raw) <= cap:
+        return value
+    return raw[:cap].decode('utf-8', 'ignore')
+
+
+def _fit_blobs(blobs: dict[str, str], conflicts: list[str]) -> None:
+    '''Drop or truncate blob values the server would reject.
+
+    The server rejects an oversized ``listing_resume`` (a truncated
+    continuation token would silently skip or repeat pages) and
+    truncates the free-text blobs. Doing both here keeps the import
+    alive and keeps the report equal to what the server stores.
+    '''
+    for name in list(blobs):
+        cap: int = BLOB_CAPS[name]
+        if len(blobs[name].encode('utf-8')) <= cap:
+            continue
+        if name == 'listing_resume':
+            del blobs[name]
+            conflicts.append('listing_resume_too_large')
+        else:
+            blobs[name] = _truncate_utf8(blobs[name], cap)
+            conflicts.append('blob_truncated')
 
 
 def build_row(
@@ -316,6 +446,8 @@ def build_row(
             else:
                 conflicts.append('scheduled_without_zset_no_due')
     fields, blobs = _split_fields(meta, parked_records)
+    _normalise_enums(fields, blobs, conflicts)
+    _fit_blobs(blobs, conflicts)
     row: dict[str, Any] = {
         'id': channel_id,
         'state': state,

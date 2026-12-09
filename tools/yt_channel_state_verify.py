@@ -40,6 +40,7 @@ from scrape_exchange.youtube.settings import (
 from tools.yt_channel_state_export import (
     BLOB_FIELD_NAMES,
     RECORD_FIELD_NAMES,
+    wire_value,
 )
 
 #: Every read-view field the checks compare (derived ones included).
@@ -347,7 +348,10 @@ async def field_sample_compares_listing_resume_and_title(
             }
             for name, want in expected.items():
                 got: Any = meta.get(name)
-                if _text(got) != str(want):
+                raw: str | None = None if want is None else str(want)
+                # The record stores epoch seconds and one-bit flags, so
+                # compare the row as the import would have sent it.
+                if _text(got) != wire_value(name, raw):
                     problems.append(
                         f'{row["id"]}.{name}: server {got!r} != {want!r}',
                     )
