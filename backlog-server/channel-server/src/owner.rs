@@ -14,7 +14,7 @@ use crate::backpressure::Caps;
 use crate::id::ChannelId;
 use crate::import::ImportState;
 use crate::leases::{self, Leases};
-use crate::manifest::{self, Manifest};
+use crate::manifest::{self, Manifest, TierCursor};
 use crate::record::{Flags, State};
 use crate::schedule::{Schedule, ScheduleConfig};
 use crate::store::{Store, StoreConfig, StoreError};
@@ -52,6 +52,9 @@ impl Default for OwnerConfig {
 pub struct Owner {
     pub(crate) store: Store,
     pub(crate) schedule: Schedule,
+    /// The soft-unavailable due index: one tier of `Schedule` keyed by
+    /// `next_retry`, so `REAPSOFT` never walks the whole store.
+    pub(crate) due: Schedule,
     pub(crate) leases: Leases,
     config: OwnerConfig,
     /// When the store was imported, cached from the manifest at open.
@@ -95,20 +98,43 @@ impl Owner {
             now,
         )
         .map_err(StoreError::Io)?;
+        let mut due: Schedule = Schedule::open(
+            dir,
+            std::slice::from_ref(&manifest.due),
+            ScheduleConfig {
+                tiers: 1,
+                near_prefix: "due",
+                ..ScheduleConfig::default()
+            },
+            now,
+        )
+        .map_err(StoreError::Io)?;
         let leases: Leases = store.take_leases();
         for (_, entry) in store.take_replayed_schedule() {
-            if let Entry::Sched { tier, id, due, seq } = entry {
-                // A tier the schedule has no queue for (the tier count
-                // was lowered) maps to tier 0, as the commands do.
-                let tier: u8 = if tier >= config.tiers { 0 } else { tier };
-                schedule
-                    .add(tier, id, due, seq, now)
-                    .map_err(StoreError::Io)?;
+            match entry {
+                Entry::Sched { tier, id, due, seq } => {
+                    // A tier the schedule has no queue for (the tier
+                    // count was lowered) maps to tier 0, as the
+                    // commands do.
+                    let tier: u8 = if tier >= config.tiers { 0 } else { tier };
+                    schedule
+                        .add(tier, id, due, seq, now)
+                        .map_err(StoreError::Io)?;
+                }
+                Entry::Due { id, due: when } => {
+                    if when == 0 {
+                        due.cancel(0, id);
+                    } else {
+                        due.add(0, id, when, 0, now).map_err(StoreError::Io)?;
+                    }
+                }
+                _ => {}
             }
         }
         Ok(Owner {
             store,
             schedule,
+            due,
             leases,
             config,
             imported_at,
@@ -183,6 +209,7 @@ impl Owner {
     pub(crate) fn import_ready(&self) -> bool {
         self.store.is_empty()
             && self.schedule.is_empty()
+            && self.due.is_empty()
             && self.leases.snapshot().is_empty()
     }
 
@@ -209,13 +236,14 @@ impl Owner {
         std::mem::take(&mut self.views_dirty)
     }
 
-    /// Persist the schedule cursors, the lease table and the store
-    /// manifest in one checkpoint: schedule first, then the store with
-    /// the lease snapshot and token counter.
+    /// Persist the schedule cursors, the due index, the lease table and
+    /// the store manifest in one checkpoint: schedule first, then the
+    /// store with the lease snapshot and token counter.
     pub fn checkpoint(&mut self) -> Result<(), StoreError> {
         let Owner {
             store,
             schedule,
+            due,
             leases,
             ..
         } = self;
@@ -225,7 +253,20 @@ impl Owner {
         let cursors = schedule
             .checkpoint(&mut live, &|id| leases.is_leased(id))
             .map_err(StoreError::Io)?;
-        store.checkpoint(cursors, leases.snapshot(), leases.next_token())
+        let mut due_live = |id: ChannelId, _tier: u8, when: u32, _seq: u32| {
+            record_is_due(store, id, when)
+        };
+        let due_cursors = due
+            .checkpoint(&mut due_live, &|_| false)
+            .map_err(StoreError::Io)?;
+        let due_cursor: TierCursor =
+            due_cursors.into_iter().next().unwrap_or_default();
+        store.checkpoint(
+            cursors,
+            due_cursor,
+            leases.snapshot(),
+            leases.next_token(),
+        )
     }
 
     /// Expire every lease due at or before *now*, requeueing the
@@ -240,6 +281,18 @@ impl Owner {
             &mut self.leases,
             now,
         )
+    }
+}
+
+/// The due index's liveness rule: the record is still soft-unavailable
+/// and still waiting for exactly this time.
+pub(crate) fn record_is_due(store: &Store, id: ChannelId, when: u32) -> bool {
+    match store.get(id) {
+        Some(channel) => {
+            channel.rec.state == State::SoftUnavailable
+                && channel.rec.next_retry == when
+        }
+        None => false,
     }
 }
 

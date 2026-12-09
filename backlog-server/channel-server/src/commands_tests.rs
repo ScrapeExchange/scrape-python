@@ -1035,9 +1035,6 @@ fn schedstats_stops_when_the_client_is_gone() {
         crate::scan::ScanOutcome::Reply(other) => {
             panic!("an abandoned scan answered {other:?}");
         }
-        crate::scan::ScanOutcome::ReapDue { .. } => {
-            panic!("SCHEDSTATS does not reap");
-        }
     }
 }
 
@@ -2774,6 +2771,20 @@ fn reapsoft_commits_in_bounded_groups() {
         });
     }
     owner.store.commit(entries).expect("seed soft channels");
+    // Park them through the command path so the due index learns about
+    // them, exactly as a real MARKSOFT would.
+    for index in 0..2_500u32 {
+        let id: ChannelId = ChannelId(10_000 + u128::from(index));
+        owner.handle(
+            Request::MarkSoft {
+                id,
+                last_error: None,
+                hard_threshold: 10,
+                retry_seconds: 0,
+            },
+            NOW,
+        );
+    }
 
     let before: u64 = owner.store.next_lsn();
     assert_eq!(owner.handle(Request::ReapSoft, NOW), Value::Int(2_500));
@@ -3501,7 +3512,7 @@ fn schedstats_counts_match_inline() {
 }
 
 #[test]
-fn reapsoft_two_phase_rechecks() {
+fn reapsoft_leaves_a_channel_that_is_no_longer_due() {
     let d: tempfile::TempDir = tempfile::tempdir().unwrap();
     let mut owner: Owner = owner(d.path());
     let id: ChannelId = ChannelId(401);
@@ -3516,28 +3527,75 @@ fn reapsoft_two_phase_rechecks() {
         NOW,
     );
 
-    let job: crate::scan::ScanJob = match owner.dispatch(Request::ReapSoft, NOW)
-    {
-        Reply::Scan(job) => job,
-        Reply::Now(value) => panic!("REAPSOFT ran inline: {value:?}"),
-    };
-    let due: Vec<ChannelId> = match job.run_outcome() {
-        crate::scan::ScanOutcome::ReapDue { due, .. } => due,
-        crate::scan::ScanOutcome::Reply(value) => {
-            panic!("REAPSOFT scan produced a reply: {value:?}")
-        }
-    };
-    assert_eq!(due, vec![id]);
-
-    // The channel leaves `soft_unavailable` between the scan and the
-    // apply phase: the re-check must leave it alone.
+    // The channel leaves `soft_unavailable` before the reap reads the
+    // index: the due entry is stale and must change nothing.
     assert_eq!(
         owner.handle(mark_request(id, State::NotFound), NOW),
         ok_reply()
     );
-    let reaped: Value = owner.apply_reap(due, NOW);
+    let reaped: Value = owner.handle(Request::ReapSoft, NOW);
     assert_eq!(reaped, Value::Int(0));
     assert_eq!(record(&owner, id).state, State::NotFound);
+}
+
+/// `REAPSOFT` reads the due index: an entry is invisible before its
+/// retry time and appears after it, without walking the store.
+#[test]
+fn reapsoft_reaps_only_when_the_retry_time_arrives() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    let id: ChannelId = ChannelId(402);
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    owner.handle(
+        Request::MarkSoft {
+            id,
+            last_error: None,
+            hard_threshold: 10,
+            retry_seconds: 60,
+        },
+        NOW,
+    );
+
+    assert_eq!(owner.handle(Request::ReapSoft, NOW), Value::Int(0));
+    assert_eq!(
+        record(&owner, id).state,
+        State::SoftUnavailable,
+        "an entry before its retry time was reaped"
+    );
+
+    let later: u32 = NOW + 60;
+    assert_eq!(owner.handle(Request::ReapSoft, later), Value::Int(1));
+    assert_eq!(record(&owner, id).state, State::Scheduled);
+
+    // Consumed: a second reap finds nothing.
+    assert_eq!(owner.handle(Request::ReapSoft, later), Value::Int(0));
+}
+
+/// The due index is persisted: after a checkpoint and a restart, the
+/// parked channel is still reaped at its retry time.
+#[test]
+fn reapsoft_due_index_survives_a_restart() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(403);
+    {
+        let mut owner: Owner = owner(d.path());
+        owner.handle(enqueue_scheduled(id, 0), NOW);
+        owner.handle(
+            Request::MarkSoft {
+                id,
+                last_error: None,
+                hard_threshold: 10,
+                retry_seconds: 60,
+            },
+            NOW,
+        );
+        owner.checkpoint().expect("checkpoint");
+    }
+
+    let mut owner: Owner = owner(d.path());
+    let later: u32 = NOW + 60;
+    assert_eq!(owner.handle(Request::ReapSoft, later), Value::Int(1));
+    assert_eq!(record(&owner, id).state, State::Scheduled);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

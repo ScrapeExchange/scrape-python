@@ -36,9 +36,14 @@ use crate::record::{
 use crate::wal::Entry;
 
 /// Most channels one `REAPSOFT` commit group holds. Each reaped
-/// channel is two WAL entries (a `Put` and a `Sched`), so a group is
-/// 2,000 entries.
+/// channel is three WAL entries (a `Put`, a `Sched` and a `Due`), so a
+/// group is 3,000 entries.
 const REAP_GROUP_CHANNELS: usize = 1_000;
+
+/// Most due channels one `REAPSOFT` call reschedules. A caller that
+/// finds more just reaps again; the cap keeps one command bounded after
+/// an import parks hundreds of thousands of channels at once.
+const REAP_BATCH: usize = 20_000;
 
 /// Whether a state argument names a terminal state.
 fn terminal_state(state: State) -> Result<State, String> {
@@ -142,12 +147,41 @@ impl Owner {
         leased: bool,
         now: u32,
     ) -> Result<(), Value> {
+        // The due index follows the record's `(state, next_retry)`: an
+        // entry is appended to the same group when that pair changes, so
+        // the index can never disagree with a committed record.
+        let before: Option<(State, u32)> = self
+            .store
+            .get(id)
+            .map(|channel| (channel.rec.state, channel.rec.next_retry));
+        let after: Option<(State, u32)> = entries.iter().rev().find_map(|e| {
+            match e {
+                Entry::Put { rec, .. } => Some((rec.state, rec.next_retry)),
+                _ => None,
+            }
+        });
+        let mut entries: Vec<Entry> = entries;
+        if let Some((state, next_retry)) = after
+            && before != Some((state, next_retry))
+        {
+            let when: u32 = if state == State::SoftUnavailable
+                && next_retry > 0
+            {
+                next_retry
+            } else {
+                0
+            };
+            entries.push(Entry::Due { id, due: when });
+        }
         match self.store.commit(entries) {
             Err(err) => Err(commit_error(err)),
             Ok(_) => {
                 if let Some((tier, due, seq)) = sched
                     && let Err(err) = self.schedule.add(tier, id, due, seq, now)
                 {
+                    return Err(error_reply(err));
+                }
+                if let Err(err) = self.sync_due(id, now) {
                     return Err(error_reply(err));
                 }
                 if leased {
@@ -631,16 +665,61 @@ impl Owner {
         Value::Int(reaped)
     }
 
+    /// `CHANNEL.REAPSOFT`: take the due index's entries at or before
+    /// *now* and reschedule them. The index is keyed by `next_retry`, so
+    /// this is a heap read rather than a walk of every partition, and it
+    /// runs on the owner instead of holding a scan slot.
+    pub(crate) fn reap_soft(&mut self, now: u32) -> Value {
+        let due: Vec<ChannelId> = self
+            .due
+            .pop(
+                &[0],
+                REAP_BATCH,
+                now,
+                &mut |_: ChannelId, _t: u8, _d: u32, _s: u32| true,
+                &|_: ChannelId| false,
+            )
+            .into_iter()
+            .map(|(id, _tier)| id)
+            .collect();
+        if due.is_empty() {
+            return Value::Int(0);
+        }
+        self.apply_reap(due, now)
+    }
+
+    /// Keep the in-memory due index in step with the committed record.
+    pub(crate) fn sync_due(
+        &mut self,
+        id: ChannelId,
+        now: u32,
+    ) -> std::io::Result<()> {
+        match self.store.get(id) {
+            Some(channel)
+                if channel.rec.state == State::SoftUnavailable
+                    && channel.rec.next_retry > 0 =>
+            {
+                self.due.add(0, id, channel.rec.next_retry, 0, now)
+            }
+            _ => {
+                self.due.cancel(0, id);
+                Ok(())
+            }
+        }
+    }
+
     /// Commit one `REAPSOFT` group, then add its schedule entries.
     fn commit_reap(
         &mut self,
         batch: &[(ChannelId, Record, u8, u32, u32)],
         now: u32,
     ) -> Result<i64, Value> {
-        let mut entries: Vec<Entry> = Vec::with_capacity(batch.len() * 2);
+        let mut entries: Vec<Entry> = Vec::with_capacity(batch.len() * 3);
         for &(id, rec, tier, due, seq) in batch {
             entries.push(Entry::Put { id, rec });
             entries.push(Entry::Sched { tier, id, due, seq });
+            // The channel leaves the due index in the same group.
+            entries.push(Entry::Due { id, due: 0 });
         }
         match self.store.commit(entries) {
             Err(err) => Err(commit_error(err)),
@@ -650,6 +729,7 @@ impl Owner {
                     {
                         return Err(error_reply(err));
                     }
+                    self.due.cancel(0, id);
                 }
                 Ok(i64::try_from(batch.len()).unwrap_or(i64::MAX))
             }

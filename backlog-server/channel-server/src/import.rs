@@ -182,12 +182,30 @@ fn publish(
     let mut schedule: Schedule =
         Schedule::open(dir, &[], schedule_config, start)
             .map_err(|err| format!("opening the import schedule: {err}"))?;
+    let mut due_index: Schedule = Schedule::open(
+        dir,
+        &[],
+        ScheduleConfig {
+            tiers: 1,
+            near_prefix: "due",
+            ..ScheduleConfig::default()
+        },
+        start,
+    )
+    .map_err(|err| format!("opening the import due index: {err}"))?;
     let mut written: Vec<u8> = Vec::new();
     let mut total: u64 = 0;
     for partition in 0..PARTITIONS {
         let p: u8 = u8::try_from(partition).expect("a partition number fits");
-        let outcome: Result<u64, String> =
-            publish_partition(dir, spool, p, last_lsn, &pacer, &mut schedule);
+        let outcome: Result<u64, String> = publish_partition(
+            dir,
+            spool,
+            p,
+            last_lsn,
+            &pacer,
+            &mut schedule,
+            &mut due_index,
+        );
         match outcome {
             Ok(0) => {}
             Ok(rows) => {
@@ -210,6 +228,14 @@ fn publish(
         }
     };
     drop(schedule);
+    let due_cursors = match due_index.checkpoint(&mut live, &leased) {
+        Ok(cursors) => cursors,
+        Err(err) => {
+            cleanup(dir, &written);
+            return Err(format!("rewriting the import due index: {err}"));
+        }
+    };
+    drop(due_index);
     let mut manifest: Manifest = Manifest::empty(usize::from(tiers));
     for p in &written {
         manifest.partitions[usize::from(*p)] = PartitionRef {
@@ -218,6 +244,7 @@ fn publish(
         };
     }
     manifest.tiers = cursors;
+    manifest.due = due_cursors.into_iter().next().unwrap_or_default();
     manifest.wal_start = last_lsn.saturating_add(1);
     manifest.sched_lsn = last_lsn;
     manifest.imported_at = Some(now);
@@ -237,6 +264,7 @@ fn publish_partition(
     last_lsn: u64,
     pacer: &Arc<Pacer>,
     schedule: &mut Schedule,
+    due_index: &mut Schedule,
 ) -> Result<u64, String> {
     let mut rows: Vec<PreparedRow> = read_spill(&spill_path(spool, p))
         .map_err(|err| format!("reading the import spool: {err}"))?;
@@ -257,14 +285,24 @@ fn publish_partition(
     write_generation(dir, p, 1, last_lsn, items, pacer)
         .map_err(|err| format!("writing partition {p}: {err}"))?;
     for row in &rows {
-        let Some(due) = row.due else {
-            continue;
-        };
-        if let Err(err) =
-            schedule.add(row.rec.tier, row.id, due, row.rec.sched_seq, 0)
+        if let Some(due) = row.due
+            && let Err(err) =
+                schedule.add(row.rec.tier, row.id, due, row.rec.sched_seq, 0)
         {
             remove_partition(dir, p);
             return Err(format!("writing the import schedule: {err}"));
+        }
+        if row.rec.state == State::SoftUnavailable && row.rec.next_retry > 0
+            && let Err(err) = due_index.add(
+                0,
+                row.id,
+                row.rec.next_retry,
+                0,
+                0,
+            )
+        {
+            remove_partition(dir, p);
+            return Err(format!("writing the import due index: {err}"));
         }
     }
     Ok(rows.len() as u64)
@@ -278,6 +316,7 @@ fn cleanup(dir: &Path, written: &[u8]) {
         remove_partition(dir, *p);
     }
     let _ = fs::remove_dir_all(dir.join("sched"));
+    let _ = fs::remove_dir_all(dir.join("due"));
 }
 
 fn remove_partition(dir: &Path, p: u8) {

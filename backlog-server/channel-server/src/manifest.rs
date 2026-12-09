@@ -39,8 +39,9 @@ use backlog_core::fsutil::write_atomic;
 
 use crate::id::{ChannelId, PARTITIONS};
 
-/// Version byte of the [`write`] format.
-pub const FORMAT_VERSION: u8 = 1;
+/// Version byte of the [`write`] format. Version 1 had no `due`
+/// cursor; [`Manifest::decode`] still reads it.
+pub const FORMAT_VERSION: u8 = 2;
 
 /// Upper bound on the number of tiers the manifest accepts.
 const MAX_TIERS: usize = 256;
@@ -77,6 +78,8 @@ pub struct Manifest {
     pub partitions: Vec<PartitionRef>,
     /// The schedule cursor of each tier.
     pub tiers: Vec<TierCursor>,
+    /// The cursor of the soft-unavailable due index.
+    pub due: TierCursor,
     /// Durable leases as `(id, tier, deadline, token)`.
     pub leases: Vec<(ChannelId, u8, u32, u64)>,
     /// The next lease token to hand out; never reused.
@@ -98,6 +101,7 @@ impl Manifest {
         Manifest {
             partitions: vec![PartitionRef::default(); PARTITIONS],
             tiers: (0..tiers).map(|_| TierCursor::default()).collect(),
+            due: TierCursor::default(),
             leases: Vec::new(),
             next_lease_token: 0,
             wal_start: 1,
@@ -141,6 +145,10 @@ impl Manifest {
                 body.extend_from_slice(&at.to_le_bytes());
             }
         }
+        body.extend_from_slice(&self.due.hour.to_le_bytes());
+        let due_name: &[u8] = self.due.near_file.as_bytes();
+        body.extend_from_slice(&(due_name.len() as u16).to_le_bytes());
+        body.extend_from_slice(due_name);
         let mut out: Vec<u8> = Vec::with_capacity(body.len() + 5);
         out.push(FORMAT_VERSION);
         out.extend_from_slice(&body);
@@ -156,7 +164,7 @@ impl Manifest {
         let Some(&version) = bytes.first() else {
             return Err(corrupt("the manifest is empty"));
         };
-        if version != FORMAT_VERSION {
+        if version != FORMAT_VERSION && version != 1 {
             return Err(corrupt(format!(
                 "manifest format version {version}, expected \
                  {FORMAT_VERSION}"
@@ -231,12 +239,23 @@ impl Manifest {
                 )));
             }
         };
+        let due: TierCursor = if version >= 2 {
+            let hour: u32 = cursor.u32()?;
+            let len: usize = usize::from(cursor.u16()?);
+            TierCursor {
+                hour,
+                near_file: cursor.string(len)?,
+            }
+        } else {
+            TierCursor::default()
+        };
         if !cursor.done() {
             return Err(corrupt("manifest has trailing bytes"));
         }
         Ok(Manifest {
             partitions: refs,
             tiers,
+            due,
             leases,
             next_lease_token,
             wal_start,
@@ -361,6 +380,10 @@ mod tests {
                     wal_cut: p as u64 * 2,
                 })
                 .collect(),
+            due: TierCursor {
+                hour: 7,
+                near_file: "due/0/near.0000000007".to_string(),
+            },
             tiers: vec![
                 TierCursor {
                     hour: 45,

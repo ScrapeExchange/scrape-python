@@ -428,7 +428,7 @@ impl Store {
         let wal_dir: PathBuf = self.dir.join("wal");
         let mut replayed: Vec<(u64, Entry)> = Vec::new();
         wal::replay(&wal_dir, from, |lsn, entry| match entry {
-            Entry::Sched { .. } => {
+            Entry::Sched { .. } | Entry::Due { .. } => {
                 // The last checkpoint's schedule files already hold
                 // everything up to `sched_lsn`.
                 if lsn <= sched_lsn {
@@ -518,6 +518,7 @@ impl Store {
                 self.apply_blob(id, field, value);
             }
             Entry::Sched { .. }
+            | Entry::Due { .. }
             | Entry::LeaseGrant { .. }
             | Entry::LeaseEnd { .. } => {}
         }
@@ -735,6 +736,7 @@ impl Store {
     pub fn checkpoint(
         &mut self,
         tiers: Vec<TierCursor>,
+        due: TierCursor,
         leases: Vec<(ChannelId, u8, u32, u64)>,
         next_lease_token: u64,
     ) -> StoreResult<()> {
@@ -763,6 +765,7 @@ impl Store {
             .unwrap_or(0);
         let wal_start: u64 = min_cut.min(last_lsn) + 1;
         self.manifest.tiers = tiers;
+        self.manifest.due = due;
         self.manifest.leases = leases;
         self.manifest.next_lease_token = next_lease_token;
         self.manifest.wal_start = wal_start;
@@ -969,7 +972,7 @@ mod tests {
             assert_eq!(store.commit(vec![put(ids[0], 2, 2_000)]).unwrap(), 2);
             assert_eq!(store.get(ids[0]).unwrap().rec.tier, 2);
             assert_eq!(store.get(ids[1]).unwrap().rec.tier, 1);
-            store.checkpoint(vec![], vec![], 0).unwrap();
+            store.checkpoint(vec![], Default::default(), vec![], 0).unwrap();
         }
         let store: Store = Store::open(d.path(), &cfg()).unwrap();
         assert_eq!(store.get(ids[0]).unwrap().rec.tier, 2);
@@ -1000,7 +1003,7 @@ mod tests {
                 store.publish(done).unwrap();
             }
             assert_eq!(*store.counts(), recount(&store, &ids));
-            store.checkpoint(vec![], vec![], 0).unwrap();
+            store.checkpoint(vec![], Default::default(), vec![], 0).unwrap();
         }
         let store: Store = Store::open(d.path(), &cfg()).unwrap();
         for id in &ids {
@@ -1223,7 +1226,7 @@ mod tests {
 
         let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
         assert_eq!(segment_firsts(&wal_dir).unwrap(), vec![1, 2, 3, 4, 5]);
-        store.checkpoint(vec![], vec![], 0).unwrap();
+        store.checkpoint(vec![], Default::default(), vec![], 0).unwrap();
         assert_eq!(store.wal_start(), 6);
         assert_eq!(
             segment_firsts(&wal_dir).unwrap(),
@@ -1250,12 +1253,12 @@ mod tests {
         let job: MergeJob = store.freeze(p).unwrap();
         let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
         store.publish(done).unwrap();
-        store.checkpoint(vec![], vec![], 0).unwrap();
+        store.checkpoint(vec![], Default::default(), vec![], 0).unwrap();
         assert_eq!(store.wal_start(), 4);
         assert_eq!(segment_firsts(&wal_dir).unwrap(), vec![3]);
         // A dirty partition still holds wal_start at its own cut.
         store.commit(vec![put(a, 2, 20)]).unwrap();
-        store.checkpoint(vec![], vec![], 0).unwrap();
+        store.checkpoint(vec![], Default::default(), vec![], 0).unwrap();
         assert_eq!(store.wal_start(), 4);
         drop(store);
         let store: Store = Store::open(d.path(), &small).unwrap();
@@ -1305,7 +1308,7 @@ mod tests {
             // holds the first entry after the checkpoint.
             store.commit(vec![put(ChannelId(5), 1, 10)]).unwrap();
             store.commit(vec![sched(1, 1)]).unwrap();
-            store.checkpoint(vec![], vec![], 0).unwrap();
+            store.checkpoint(vec![], Default::default(), vec![], 0).unwrap();
             store.commit(vec![sched(2, 1)]).unwrap();
         }
         let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
@@ -1371,7 +1374,7 @@ mod tests {
             let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
             // An old checkpoint holds one lease; a later grant touches
             // the other and bumps the counter past the manifest.
-            store.checkpoint(vec![], vec![(id, 0, 500, 3)], 4).unwrap();
+            store.checkpoint(vec![], Default::default(), vec![(id, 0, 500, 3)], 4).unwrap();
             store
                 .commit(vec![Entry::LeaseGrant {
                     id: ChannelId(79),
@@ -1401,7 +1404,7 @@ mod tests {
         let id: ChannelId = ChannelId(88);
         {
             let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
-            store.checkpoint(vec![], vec![], 3).unwrap();
+            store.checkpoint(vec![], Default::default(), vec![], 3).unwrap();
             // A grant after the last checkpoint: the manifest lags the
             // WAL, so the highest replayed token wins.
             store
@@ -1425,7 +1428,7 @@ mod tests {
             }])
             .unwrap();
         store
-            .checkpoint(vec![], vec![(id, 0, 400, 12)], 13)
+            .checkpoint(vec![], Default::default(), vec![(id, 0, 400, 12)], 13)
             .unwrap();
         drop(store);
 

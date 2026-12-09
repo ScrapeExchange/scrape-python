@@ -193,23 +193,12 @@ enum ScanTask {
         leased: Vec<u64>,
         tiers: usize,
     },
-    ReapSoft {
-        now: u32,
-    },
 }
 
 /// What a finished scan hands back.
 pub enum ScanOutcome {
     /// A ready RESP reply.
     Reply(Value),
-    /// `REAPSOFT` phase one: the channels due at `now`. The owner
-    /// applies the (re-checking) commit phase.
-    ReapDue {
-        /// Channels the scan saw as due.
-        due: Vec<ChannelId>,
-        /// The server clock the scan used.
-        now: u32,
-    },
 }
 
 impl ScanJob {
@@ -291,31 +280,15 @@ impl ScanJob {
         }
     }
 
-    /// The `REAPSOFT` scan phase.
-    pub fn reap_soft(view: ScanView, now: u32) -> ScanJob {
-        ScanJob {
-            view,
-            task: ScanTask::ReapSoft { now },
-            cancel: None,
-        }
-    }
-
     /// Let the server stop this job when its client goes away.
     pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
         self.cancel = Some(flag);
     }
 
     /// Run the job on the calling thread and return a RESP reply.
-    ///
-    /// For `REAPSOFT` the reply lists the due IDs; the server loop uses
-    /// [`ScanJob::run_outcome`] instead so it can apply the commit
-    /// phase on the owner.
     pub fn run(self) -> Value {
         match self.run_outcome() {
             ScanOutcome::Reply(value) => value,
-            ScanOutcome::ReapDue { due, .. } => Value::Array(Some(
-                due.iter().map(|id| bulk(&id.to_string())).collect(),
-            )),
         }
     }
 
@@ -357,10 +330,6 @@ impl ScanJob {
             } => ScanOutcome::Reply(sched_stats(
                 view, &stats, &leased, tiers, stop,
             )),
-            ScanTask::ReapSoft { now } => ScanOutcome::ReapDue {
-                due: reap_due(view, now, stop),
-                now,
-            },
         }
     }
 }
@@ -571,27 +540,6 @@ fn sched_stats(
         ));
     }
     Value::Map(pairs)
-}
-
-/// The `REAPSOFT` scan: every `soft_unavailable` channel due at *now*.
-fn reap_due(
-    view: &ScanView,
-    now: u32,
-    stop: Option<&AtomicBool>,
-) -> Vec<ChannelId> {
-    let mut due: Vec<ChannelId> = Vec::new();
-    for partition in 0..view.partitions() {
-        if stopped(stop) {
-            break;
-        }
-        view.for_each_in_partition(partition, None, |id, rec, _| {
-            if rec.state == State::SoftUnavailable && rec.next_retry <= now {
-                due.push(id);
-            }
-            true
-        });
-    }
-    due
 }
 
 /// One `TOPSTATE` candidate and its ranking key.

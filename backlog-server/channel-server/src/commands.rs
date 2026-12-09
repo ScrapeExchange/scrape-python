@@ -27,7 +27,7 @@ use crate::record::{
     self, DERIVED_FIELDS, FIELD_MAP, Flags, ForceMode, ForceSource,
     RESERVED_FIELDS, Record, Source, State,
 };
-use crate::scan::{Cursor, MetaField, ScanJob, ScanOutcome};
+use crate::scan::{Cursor, MetaField, ScanJob};
 use crate::store::{Channel, StoreError};
 use crate::wal::Entry;
 
@@ -932,10 +932,7 @@ impl Owner {
     pub fn handle(&mut self, req: Request, now: u32) -> Value {
         match self.dispatch(req, now) {
             Reply::Now(value) => value,
-            Reply::Scan(job) => match job.run_outcome() {
-                ScanOutcome::Reply(value) => value,
-                ScanOutcome::ReapDue { due, now } => self.apply_reap(due, now),
-            },
+            Reply::Scan(job) => job.run(),
         }
     }
 
@@ -979,9 +976,7 @@ impl Owner {
                 let tiers = usize::from(self.config().tiers);
                 Reply::Scan(ScanJob::sched_stats(view, stats, leased, tiers))
             }
-            Request::ReapSoft => {
-                Reply::Scan(ScanJob::reap_soft(self.store.scan_view(), now))
-            }
+            Request::ReapSoft => Reply::Now(self.reap_soft(now)),
             Request::IterState {
                 state,
                 cursor,

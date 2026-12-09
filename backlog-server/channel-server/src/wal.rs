@@ -46,6 +46,7 @@ const TAG_BLOB: u8 = 2;
 const TAG_SCHED: u8 = 3;
 const TAG_LEASE_GRANT: u8 = 4;
 const TAG_LEASE_END: u8 = 5;
+const TAG_DUE: u8 = 6;
 
 /// One physical change of a channel command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +76,10 @@ pub enum Entry {
     },
     /// End a channel's lease.
     LeaseEnd { id: ChannelId },
+    /// Put a soft-unavailable channel in the due index at `due`, or
+    /// take it out when `due` is `0`. `REAPSOFT` reads the index
+    /// instead of walking every partition.
+    Due { id: ChannelId, due: u32 },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,6 +182,11 @@ fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
             out.push(TAG_LEASE_END);
             out.extend_from_slice(&id.0.to_le_bytes());
         }
+        Entry::Due { id, due } => {
+            out.push(TAG_DUE);
+            out.extend_from_slice(&id.0.to_le_bytes());
+            out.extend_from_slice(&due.to_le_bytes());
+        }
     }
 }
 
@@ -220,6 +230,10 @@ fn decode_entry(cursor: &mut Cursor<'_>) -> Option<Entry> {
         },
         TAG_LEASE_END => Entry::LeaseEnd {
             id: ChannelId(cursor.u128()?),
+        },
+        TAG_DUE => Entry::Due {
+            id: ChannelId(cursor.u128()?),
+            due: cursor.u32()?,
         },
         _ => return None,
     })

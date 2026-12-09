@@ -30,7 +30,6 @@ use tracing::{error, info, warn};
 
 use crate::backpressure::over_soft;
 use crate::commands::{Reply, Request, error_reply};
-use crate::id::ChannelId;
 use crate::merge;
 use crate::metrics::{ChannelMetrics, Snapshot, process_stats};
 use crate::owner::Owner;
@@ -76,13 +75,6 @@ fn is_scan(args: &[Vec<u8>]) -> bool {
             | Request::SearchMeta { .. }
             | Request::ReapSoft)
     )
-}
-
-/// A finished `REAPSOFT` scan waiting for the owner's commit phase.
-struct ReapDone {
-    due: Vec<ChannelId>,
-    now: u32,
-    reply: oneshot::Sender<Value>,
 }
 
 /// What a merge thread hands back to the owner loop.
@@ -231,7 +223,6 @@ pub fn spawn_owner_with(
     rt: OwnerRuntime,
 ) -> (Arc<ChannelApp>, OwnerTask) {
     let (tx, mut rx) = mpsc::channel::<Command>(QUEUE_DEPTH);
-    let (scan_tx, mut scan_rx) = mpsc::channel::<ReapDone>(QUEUE_DEPTH);
     let (merge_tx, mut merge_rx) = mpsc::channel::<MergeResult>(4);
     let info: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let metrics_body: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -323,7 +314,7 @@ pub fn spawn_owner_with(
                         let _ = reply.send(value);
                     }
                     for (reply, job, abandon) in scans_ready {
-                        spawn_scan(job, reply, abandon, scan_tx.clone(), &scans);
+                        spawn_scan(job, reply, abandon, &scans);
                     }
                     let dirty: bool = owner.take_views_dirty();
                     if dirty || now != snapshot_at {
@@ -336,13 +327,6 @@ pub fn spawn_owner_with(
                         );
                         snapshot_at = now;
                     }
-                }
-                Some(done) = scan_rx.recv() => {
-                    let value: Value = owner.apply_reap(done.due, done.now);
-                    if let Err(err) = owner.store.sync_pending() {
-                        fatal_sync(&err);
-                    }
-                    let _ = done.reply.send(value);
                 }
                 Some(done) = merge_rx.recv() => {
                     finish_merge(&mut owner, &metrics, done);
@@ -600,13 +584,11 @@ fn unfreeze(owner: &mut Owner, partition: u8) {
     }
 }
 
-/// Run one scan on the blocking pool, then reply from there or hand
-/// `REAPSOFT`'s due list back to the owner.
+/// Run one scan on the blocking pool and reply from there.
 fn spawn_scan(
     mut job: ScanJob,
     reply: oneshot::Sender<Value>,
     abandon: Option<Arc<AtomicBool>>,
-    scan_tx: mpsc::Sender<ReapDone>,
     running: &Arc<std::sync::atomic::AtomicUsize>,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -630,10 +612,6 @@ fn spawn_scan(
         match outcome {
             Ok(ScanOutcome::Reply(value)) => {
                 let _ = reply.send(value);
-            }
-            Ok(ScanOutcome::ReapDue { due, now }) => {
-                let done: ReapDone = ReapDone { due, now, reply };
-                let _ = scan_tx.send(done).await;
             }
             Err(err) => {
                 let _ = reply.send(error_reply(format!("scan failed: {err}")));

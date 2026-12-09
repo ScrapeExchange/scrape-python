@@ -185,7 +185,10 @@ impl Leases {
             Entry::LeaseEnd { id } => {
                 self.leases.remove(id);
             }
-            Entry::Put { .. } | Entry::Blob { .. } | Entry::Sched { .. } => {}
+            Entry::Put { .. }
+            | Entry::Blob { .. }
+            | Entry::Sched { .. }
+            | Entry::Due { .. } => {}
         }
     }
 
@@ -255,9 +258,9 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::manifest::{self, Manifest};
+    use crate::manifest::{self, Manifest, TierCursor};
     use crate::record::Record;
-    use crate::schedule::{NEAR_HEAP_CAP, ScheduleConfig};
+    use crate::schedule::ScheduleConfig;
     use crate::store::{StoreConfig, StoreError};
 
     const TIERS: u8 = 1;
@@ -273,7 +276,7 @@ mod tests {
     fn sched_cfg() -> ScheduleConfig {
         ScheduleConfig {
             tiers: TIERS,
-            heap_cap: NEAR_HEAP_CAP,
+            ..ScheduleConfig::default()
         }
     }
 
@@ -374,7 +377,12 @@ mod tests {
         let cursors = schedule
             .checkpoint(&mut live, &|id| leases.is_leased(id))
             .unwrap();
-        store.checkpoint(cursors, leases.snapshot(), leases.next_token())
+        store.checkpoint(
+            cursors,
+            TierCursor::default(),
+            leases.snapshot(),
+            leases.next_token(),
+        )
     }
 
     fn seed(

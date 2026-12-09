@@ -55,6 +55,9 @@ pub struct ScheduleConfig {
     pub tiers: u8,
     /// Stop loading hour files once the heap holds this many entries.
     pub heap_cap: usize,
+    /// Directory prefix of a tier's files, `sched` for the schedule
+    /// and `due` for the soft-unavailable due index.
+    pub near_prefix: &'static str,
 }
 
 impl Default for ScheduleConfig {
@@ -62,6 +65,7 @@ impl Default for ScheduleConfig {
         ScheduleConfig {
             tiers: 0,
             heap_cap: NEAR_HEAP_CAP,
+            near_prefix: "sched",
         }
     }
 }
@@ -193,7 +197,10 @@ impl Schedule {
                 .cloned()
                 .unwrap_or_else(|| TierCursor {
                     hour: hour_now,
-                    near_file: format!("sched/{tier}/near.{hour_now:010}"),
+                    near_file: format!(
+                        "{}/{tier}/near.{hour_now:010}",
+                        config.near_prefix
+                    ),
                 });
             let near_path: PathBuf = dir.join(&cursor.near_file);
             let entries: Vec<Entry3> =
@@ -253,6 +260,16 @@ impl Schedule {
     pub fn requeue(&mut self, tier: u8, id: ChannelId, due: u32, seq: u32) {
         if let Some(state) = self.tiers.get_mut(usize::from(tier)) {
             state.push(due, id.0, seq);
+        }
+    }
+
+    /// Forget every waiting entry for *id*: the next `pop` skips the
+    /// heap entries, and the next checkpoint drops them from the near
+    /// segment. The due index uses this when a channel leaves
+    /// `soft_unavailable`.
+    pub fn cancel(&mut self, tier: u8, id: ChannelId) {
+        if let Some(state) = self.tiers.get_mut(usize::from(tier)) {
+            state.waiting.remove(&id);
         }
     }
 
@@ -687,7 +704,7 @@ mod tests {
     fn config(tiers: u8) -> ScheduleConfig {
         ScheduleConfig {
             tiers,
-            heap_cap: NEAR_HEAP_CAP,
+            ..ScheduleConfig::default()
         }
     }
 
@@ -932,6 +949,7 @@ mod tests {
         let cfg: ScheduleConfig = ScheduleConfig {
             tiers: 1,
             heap_cap: 100,
+            ..ScheduleConfig::default()
         };
         let mut sched: Schedule =
             Schedule::open(d.path(), &[], cfg, now).unwrap();

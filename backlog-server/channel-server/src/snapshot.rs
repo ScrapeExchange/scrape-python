@@ -136,22 +136,28 @@ pub fn link(data_dir: &Path) -> io::Result<PathBuf> {
         }
         fsync_dir(&dst)?;
     }
-    link_schedule(data_dir, &dest)?;
+    link_schedule(data_dir, &dest, "sched")?;
+    link_schedule(data_dir, &dest, "due")?;
     link_files(&data_dir.join("wal"), &dest.join("wal"), "log")?;
     fsync_dir(&dest)?;
     fsync_dir(&root)?;
     Ok(dest)
 }
 
-/// Link all near and hour segments under `sched/<tier>/`. Unlike the
-/// video lanes there is no single extension: near segments are named
+/// Link all near and hour segments under `<dir_name>/<tier>/`, the
+/// schedule's `sched/` and the due index's `due/`. Unlike the video
+/// lanes there is no single extension: near segments are named
 /// `near.<hour>`.
-fn link_schedule(data_dir: &Path, dest: &Path) -> io::Result<()> {
-    let src: PathBuf = data_dir.join("sched");
+fn link_schedule(
+    data_dir: &Path,
+    dest: &Path,
+    dir_name: &str,
+) -> io::Result<()> {
+    let src: PathBuf = data_dir.join(dir_name);
     if !src.exists() {
         return Ok(());
     }
-    let dst: PathBuf = dest.join("sched");
+    let dst: PathBuf = dest.join(dir_name);
     fs::create_dir_all(&dst)?;
     for tier in fs::read_dir(&src)?.flatten() {
         if !tier.file_type()?.is_dir() {
