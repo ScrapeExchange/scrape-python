@@ -1137,8 +1137,23 @@ the only target) (T8).
 1. Dry run: restore a Dragonfly snapshot copy to a scratch instance,
    run export (`--dry-run`, then real against a scratch channel-server),
    verify. Fix and repeat until verify passes.
+   *Done: 54,482,681 rows imported and verified — all seven checks PASS
+   (tier_queued_equation, terminal_counts_per_state, both
+   schedule_entries_equal_queued, pop_release_sample_per_tier,
+   field_sample, privacy_sample).*
 2. Deploy `channel-server` (empty) on hws; check metrics and backup.
+   Confirm before moving on: `/metrics` serves `channel_state_count`,
+   every published process metric is non-zero-length, the data dir is
+   on `/mnt/backlog` with the reserve free, and `files/backlog-backup.sh`
+   runs a `CHANNEL.SNAPSHOT` and rsyncs it without errors.
 3. Stop the channel scraper and channel tools; export; import; verify.
+   Then confirm the schedule half of the verify by hand:
+   `CHANNEL.SCHEDSTATS` must return (allow ~10 minutes at 25M entries —
+   it reads every schedule file) and `channel_scans_running` must fall
+   back to 0. A `backlog busy, retry` line in the server log means the
+   scan ran past `SCAN_WAIT` (30 min) and was abandoned: check
+   `channel_scans_running`, and run `CHANNEL.SCHEDSTATS` again before
+   accepting the import.
 4. Write-side cutover: `CHANNEL_QUEUE_BACKEND=server` on the channel
    scraper and tools; start; watch pop rate, leases, failures for 1 h.
 5. Read-side cutover: same setting on the video and RSS scrapers and
