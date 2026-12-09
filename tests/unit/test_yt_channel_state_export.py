@@ -286,7 +286,7 @@ class RowSchemaTest(unittest.TestCase):
 
     def test_oversized_listing_resume_is_dropped(self) -> None:
         row, conflicts = _build(MEMBER_A, {
-            'state': 'scheduled', 'listing_resume': 'x' * (48 * 1024 + 1),
+            'state': 'scheduled', 'listing_resume': 'x' * (256 * 1024 + 1),
         })
         assert row is not None
         self.assertNotIn('listing_resume', row['blobs'])
@@ -294,11 +294,11 @@ class RowSchemaTest(unittest.TestCase):
 
     def test_listing_resume_at_the_cap_is_kept(self) -> None:
         row, conflicts = _build(MEMBER_A, {
-            'state': 'scheduled', 'listing_resume': 'x' * (48 * 1024),
+            'state': 'scheduled', 'listing_resume': 'x' * (256 * 1024),
         })
         assert row is not None
         self.assertEqual(
-            len(row['blobs']['listing_resume']), 48 * 1024,
+            len(row['blobs']['listing_resume']), 256 * 1024,
         )
         self.assertNotIn('listing_resume_too_large', conflicts)
 

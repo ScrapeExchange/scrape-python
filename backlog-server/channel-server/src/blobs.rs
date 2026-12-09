@@ -28,24 +28,30 @@
 //! ## Encoding
 //!
 //! The encoding is compact and versioned: a leading format byte, then
-//! for every present field its id (`u8`), its length (`u16` little
+//! for every present field its id (`u8`), its length (`u32` little
 //! endian) and its UTF-8 bytes. Fields are written in [`BlobField`]
-//! order, so the encoding is deterministic.
+//! order, so the encoding is deterministic. Version 1 used a `u16`
+//! length, which capped every field at 64 KiB and could not hold the
+//! continuation token of a channel with more than half a million
+//! videos; version 2 is still read from and written as version 2,
+//! while version 1 values from an older store keep decoding.
 
 use std::collections::BTreeMap;
 
 use crate::id::ChannelId;
 
 /// Format version of the blob encoding, the first byte of [`Blobs::encode`].
-pub const FORMAT_VERSION: u8 = 1;
+pub const FORMAT_VERSION: u8 = 2;
+/// Version 1 wrote `u16` field lengths; only :func:`Blobs::decode`
+/// still knows it, so an older store keeps opening.
+const FORMAT_VERSION_U16: u8 = 1;
 
 /// Cap of [`BlobField::ListingResume`] in bytes; larger values are
-/// rejected. A continuation token grows with every page of a tab
-/// walked, so a million-video channel needs a token far larger than
-/// the 4 KiB this field used to allow. The client stores the value
-/// compressed (``pack_listing_resume``), which buys another 3-4x of
-/// depth; 48 KiB stays inside the u16 length prefix.
-const LISTING_RESUME_CAP: usize = 48 * 1024;
+/// rejected. A channel's continuation token grows by roughly 3.3 bytes
+/// per page, and a page holds 30 videos, so a million-video channel
+/// needs a token near 110 KiB (measured against a real deep channel).
+/// 256 KiB covers more than two million videos.
+const LISTING_RESUME_CAP: usize = 256 * 1024;
 /// Cap of [`BlobField::ChannelTitle`] and [`BlobField::Name`] in bytes.
 const TITLE_CAP: usize = 256;
 /// Cap of [`BlobField::Handle`] and [`BlobField::ChannelHandle`] in bytes.
@@ -235,8 +241,8 @@ impl Blobs {
         out.push(FORMAT_VERSION);
         for (&field, value) in &self.0 {
             out.push(field as u8);
-            let len: u16 = u16::try_from(value.len())
-                .expect("blob values are capped far below u16::MAX");
+            let len: u32 = u32::try_from(value.len())
+                .expect("blob values are capped far below u32::MAX");
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(value.as_bytes());
         }
@@ -251,27 +257,40 @@ impl Blobs {
         let Some(&version) = rest.first() else {
             return Err(BlobError::Corrupt("empty input".to_string()));
         };
-        if version != FORMAT_VERSION {
+        if version != FORMAT_VERSION && version != FORMAT_VERSION_U16 {
             return Err(BlobError::Corrupt(format!(
                 "unknown format version {version}"
             )));
         }
+        // Version 1 wrote a `u16` length; version 2 writes a `u32`.
+        let header: usize = if version == FORMAT_VERSION_U16 { 3 } else { 5 };
         rest = &rest[1..];
         let mut blobs: Blobs = Blobs::new();
         while !rest.is_empty() {
-            if rest.len() < 3 {
+            if rest.len() < header {
                 return Err(BlobError::Corrupt(
                     "truncated field header".to_string(),
                 ));
             }
             let id: u8 = rest[0];
-            let len: usize =
-                usize::from(u16::from_le_bytes([rest[1], rest[2]]));
-            rest = &rest[3..];
+            let len: usize = if version == FORMAT_VERSION_U16 {
+                usize::from(u16::from_le_bytes([rest[1], rest[2]]))
+            } else {
+                usize::try_from(u32::from_le_bytes([
+                    rest[1], rest[2], rest[3], rest[4],
+                ]))
+                .unwrap_or(usize::MAX)
+            };
+            rest = &rest[header..];
             if rest.len() < len {
                 return Err(BlobError::Corrupt(format!(
                     "field {id} needs {len} bytes, {} left",
                     rest.len()
+                )));
+            }
+            if len == 0 {
+                return Err(BlobError::Corrupt(format!(
+                    "field {id} has no value"
                 )));
             }
             let Some(field) = BlobField::from_id(id) else {
@@ -319,15 +338,15 @@ mod tests {
     #[test]
     fn listing_resume_over_cap_rejected() {
         let mut blobs: Blobs = Blobs::new();
-        let value: String = "x".repeat(48 * 1024 + 1);
+        let value: String = "x".repeat(256 * 1024 + 1);
         let err: BlobError = blobs
             .set(BlobField::ListingResume, &value)
-            .expect_err("49153 B accepted");
+            .expect_err("over the cap accepted");
         assert_eq!(
             err,
             BlobError::TooLarge {
                 field: BlobField::ListingResume,
-                len: 48 * 1024 + 1,
+                len: 256 * 1024 + 1,
             }
         );
         assert_eq!(blobs.get(BlobField::ListingResume), None);
@@ -337,7 +356,7 @@ mod tests {
     #[test]
     fn listing_resume_at_cap_accepted() {
         let mut blobs: Blobs = Blobs::new();
-        let value: String = "x".repeat(48 * 1024);
+        let value: String = "x".repeat(256 * 1024);
         blobs.set(BlobField::ListingResume, &value).unwrap();
         assert_eq!(blobs.get(BlobField::ListingResume), Some(&*value));
     }
@@ -457,6 +476,18 @@ mod tests {
         assert_eq!(Blobs::decode(&empty.encode()).unwrap(), empty);
     }
 
+    /// A value written by the `u16`-length format keeps decoding.
+    #[test]
+    fn version_one_values_still_decode() {
+        let case: Vec<u8> = vec![
+            FORMAT_VERSION_U16, 0, 6, 0, b'r', b'e', b's', b'u', b'm', b'e',
+            7, 4, 0, b'n', b'o', b't', b'e',
+        ];
+        let blobs: Blobs = Blobs::decode(&case).expect("version 1 rejected");
+        assert_eq!(blobs.get(BlobField::ListingResume), Some("resume"));
+        assert_eq!(blobs.get(BlobField::Note), Some("note"));
+    }
+
     #[test]
     fn encoding_is_in_field_order() {
         let mut blobs: Blobs = Blobs::new();
@@ -469,9 +500,11 @@ mod tests {
             let mut ids: Vec<u8> = Vec::new();
             while !rest.is_empty() {
                 ids.push(rest[0]);
-                let len: usize =
-                    usize::from(u16::from_le_bytes([rest[1], rest[2]]));
-                rest = &rest[3 + len..];
+                let len: usize = usize::try_from(u32::from_le_bytes([
+                    rest[1], rest[2], rest[3], rest[4],
+                ]))
+                .unwrap();
+                rest = &rest[5 + len..];
             }
             ids
         };
@@ -510,17 +543,21 @@ mod tests {
         let cases: Vec<Vec<u8>> = vec![
             Vec::new(),
             vec![0],
-            vec![2],
+            vec![7],
             vec![FORMAT_VERSION, 0],
             vec![FORMAT_VERSION, 0, 1],
             // Unknown field id 200.
-            vec![FORMAT_VERSION, 200, 1, b'x'],
+            vec![FORMAT_VERSION, 200, 1, 0, 0, 0, b'x'],
             // Length says 5, only one byte follows.
-            vec![FORMAT_VERSION, 0, 5, b'x'],
+            vec![FORMAT_VERSION, 0, 5, 0, 0, 0, b'x'],
             // Invalid UTF-8.
-            vec![FORMAT_VERSION, 0, 1, 0xFF],
+            vec![FORMAT_VERSION, 0, 1, 0, 0, 0, 0xFF],
             // Duplicate field id.
-            vec![FORMAT_VERSION, 0, 1, b'a', 0, 1, b'b'],
+            vec![
+                FORMAT_VERSION, 0, 1, 0, 0, 0, b'a', 0, 1, 0, 0, 0, b'b',
+            ],
+            // A version 2 length far beyond the input.
+            vec![FORMAT_VERSION, 0, 0xFF, 0xFF, 0xFF, 0x7F, b'x'],
         ];
         for case in cases {
             let err: BlobError =

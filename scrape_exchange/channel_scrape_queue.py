@@ -6,14 +6,12 @@ and ADR 0001. v1 ships RedisChannelScrapeQueue only; a
 FileChannelScrapeQueue is planned for v2.
 '''
 
-import base64
 import enum
 import json
 import logging
 import math
 import random
 import time
-import zlib
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -60,49 +58,11 @@ VIDEO_IDS_ENUMERATED_FIELD: str = 'video_ids_enumerated_at'
 LISTING_RESUME_FIELD: str = 'listing_resume'
 
 #: Longest ``listing_resume`` blob channel-server stores, in bytes
-#: (``blobs.rs`` ``LISTING_RESUME_CAP``). A longer token is refused by
-#: the server and costs the scraper a full re-walk, so the client drops
-#: it before sending and the walk restarts from the first page.
-LISTING_RESUME_MAX_BYTES: int = 48 * 1024
-
-#: Prefix marking a ``listing_resume`` value this module compressed. A
-#: value without it is the plain JSON an older scraper wrote.
-LISTING_RESUME_PACKED_PREFIX: str = 'z1:'
-
-
-def pack_listing_resume(value: str) -> str:
-    '''Compress a ``listing_resume`` value for storage.
-
-    A channel's continuation token grows with every page walked, and it
-    is the only handle that lets a listing continue in a later scrape;
-    a million-video channel needs thousands of pages, so the raw token
-    outgrows any practical blob cap. Continuation tokens are base64
-    protobuf and compress well (3-4x in practice), which buys that much
-    more depth for the same cap.
-    '''
-
-    raw: bytes = zlib.compress(value.encode('utf-8'), 9)
-    return LISTING_RESUME_PACKED_PREFIX + base64.b64encode(
-        raw,
-    ).decode('ascii')
-
-
-def unpack_listing_resume(value: str) -> str:
-    '''The inverse of :func:`pack_listing_resume`; a plain value is
-    returned unchanged, so a stored token written by an older scraper
-    keeps working.'''
-
-    if not value.startswith(LISTING_RESUME_PACKED_PREFIX):
-        return value
-    try:
-        raw: bytes = base64.b64decode(
-            value[len(LISTING_RESUME_PACKED_PREFIX):], validate=True,
-        )
-        return zlib.decompress(raw).decode('utf-8')
-    except (ValueError, zlib.error) as exc:
-        raise ValueError(
-            f'unreadable packed listing resume: {exc}'
-        ) from exc
+#: (``blobs.rs`` ``LISTING_RESUME_CAP``). A channel's continuation token
+#: grows by about 3.3 bytes per page and a page holds 30 videos, so a
+#: million-video channel needs roughly 110 KiB; 256 KiB covers more than
+#: two million videos and a few hundred such channels cost nothing.
+LISTING_RESUME_MAX_BYTES: int = 256 * 1024
 
 # Video listing status of an active (``scheduled``) channel, counted per
 # tier in the ``youtube:channel:listing_counts`` hash:

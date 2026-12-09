@@ -10,7 +10,6 @@ from scrape_exchange.channel_scrape_queue import (
     VIDEO_IDS_ENUMERATED_FIELD,
     ChannelScrapeProgress,
     ChannelState,
-    unpack_listing_resume,
 )
 from scrape_exchange.youtube.channel_identity import (
     ChannelNotFoundError,
@@ -2090,9 +2089,7 @@ class TestListingCheckpoint(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             json.loads(
-                unpack_listing_resume(
-                    queue.set_meta.await_args.kwargs[LISTING_RESUME_FIELD],
-                ),
+                queue.set_meta.await_args.kwargs[LISTING_RESUME_FIELD],
             ),
             {'shorts': '', 'videos': 't200'},
         )
