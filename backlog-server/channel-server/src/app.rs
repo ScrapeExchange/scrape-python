@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use backlog_core::conn::{self, AppHandler, BoxFuture, ConnState};
@@ -51,8 +52,31 @@ const GROUP_COMMIT_MAX: usize = 256;
 /// [`ScanView`]: crate::store::ScanView
 const MAX_SCANS: usize = 4;
 
-/// One command's argument vector and the channel its reply goes to.
-type Command = (Vec<Vec<u8>>, oneshot::Sender<Value>);
+/// How long a scan may run before the connection layer gives up on it.
+///
+/// A scan runs on a blocking thread rather than behind the owner, so
+/// it is not bounded by [`conn::OWNER_WAIT`]. `SCHEDSTATS` over the
+/// production schedule reads tens of millions of entries and needs
+/// many minutes; the bound is here so a wedged scan cannot hold a slot
+/// forever.
+const SCAN_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// One command's argument vector, the flag that abandons the work
+/// behind it, and the channel its reply goes to.
+type Command = (Vec<Vec<u8>>, Option<Arc<AtomicBool>>, oneshot::Sender<Value>);
+
+/// Whether *args* asks for a scan, the commands that run off the
+/// owner thread.
+fn is_scan(args: &[Vec<u8>]) -> bool {
+    matches!(
+        Request::parse(args),
+        Ok(Request::SchedStats
+            | Request::IterState { .. }
+            | Request::TopState { .. }
+            | Request::SearchMeta { .. }
+            | Request::ReapSoft)
+    )
+}
 
 /// A finished `REAPSOFT` scan waiting for the owner's commit phase.
 struct ReapDone {
@@ -266,12 +290,12 @@ pub fn spawn_owner_with(
                     let mut ready: Vec<(oneshot::Sender<Value>, Value)> =
                         Vec::with_capacity(size);
                     let mut scans_ready: Vec<ScanReady> = Vec::new();
-                    for (args, reply) in batch {
+                    for (args, abandon, reply) in batch {
                         match Request::parse(&args) {
                             Ok(request) => match owner.dispatch(request, now) {
                                 Reply::Now(value) => ready.push((reply, value)),
                                 Reply::Scan(job) => {
-                                    scans_ready.push((reply, job));
+                                    scans_ready.push((reply, job, abandon));
                                 }
                             },
                             Err(text) => ready.push((reply, error_reply(text))),
@@ -298,8 +322,8 @@ pub fn spawn_owner_with(
                     for (reply, value) in ready {
                         let _ = reply.send(value);
                     }
-                    for (reply, job) in scans_ready {
-                        spawn_scan(job, reply, scan_tx.clone(), &scans);
+                    for (reply, job, abandon) in scans_ready {
+                        spawn_scan(job, reply, abandon, scan_tx.clone(), &scans);
                     }
                     let dirty: bool = owner.take_views_dirty();
                     if dirty || now != snapshot_at {
@@ -431,8 +455,9 @@ pub fn spawn_owner_with(
     )
 }
 
-/// A scan whose reply waits for the batch's fsync.
-type ScanReady = (oneshot::Sender<Value>, ScanJob);
+/// A scan whose reply waits for the batch's fsync, with the flag the
+/// connection layer sets when the client goes away.
+type ScanReady = (oneshot::Sender<Value>, ScanJob, Option<Arc<AtomicBool>>);
 
 /// One fsync failure: the process must not acknowledge anything and
 /// must not keep RAM ahead of disk. The WAL replay on restart is the
@@ -578,8 +603,9 @@ fn unfreeze(owner: &mut Owner, partition: u8) {
 /// Run one scan on the blocking pool, then reply from there or hand
 /// `REAPSOFT`'s due list back to the owner.
 fn spawn_scan(
-    job: ScanJob,
+    mut job: ScanJob,
     reply: oneshot::Sender<Value>,
+    abandon: Option<Arc<AtomicBool>>,
     scan_tx: mpsc::Sender<ReapDone>,
     running: &Arc<std::sync::atomic::AtomicUsize>,
 ) {
@@ -593,6 +619,9 @@ fn spawn_scan(
         return;
     }
     let running: Arc<std::sync::atomic::AtomicUsize> = Arc::clone(running);
+    if let Some(flag) = abandon {
+        job.set_cancel(flag);
+    }
     tokio::spawn(async move {
         let outcome: Result<ScanOutcome, tokio::task::JoinError> =
             tokio::task::spawn_blocking(move || job.run_outcome()).await;
@@ -691,9 +720,19 @@ fn now_seconds() -> u32 {
 
 impl ChannelApp {
     /// Send one command to the owner task and wait for its reply.
-    async fn dispatch(&self, cmd: &[Vec<u8>]) -> Value {
+    async fn dispatch(&self, cmd: &[Vec<u8>], conn: &mut ConnState) -> Value {
+        // A scan can outlive the connection layer's wait; hand it a
+        // flag so the layer can stop the work when the client gives up.
+        let abandon: Option<Arc<AtomicBool>> = if is_scan(cmd) {
+            let flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+            conn.abandon = Some(Arc::clone(&flag));
+            Some(flag)
+        } else {
+            conn.abandon = None;
+            None
+        };
         let (tx, rx) = oneshot::channel();
-        if self.tx.send((cmd.to_vec(), tx)).await.is_err() {
+        if self.tx.send((cmd.to_vec(), abandon, tx)).await.is_err() {
             return error_reply("owner task is not running");
         }
         match rx.await {
@@ -707,7 +746,7 @@ impl AppHandler for ChannelApp {
     fn call<'a>(
         &'a self,
         cmd: &'a [Vec<u8>],
-        _conn: &'a mut ConnState,
+        conn: &'a mut ConnState,
     ) -> BoxFuture<'a, Value> {
         Box::pin(async move {
             let Some(first) = cmd.first() else {
@@ -718,8 +757,16 @@ impl AppHandler for ChannelApp {
             if !name.to_ascii_uppercase().starts_with("CHANNEL.") {
                 return Value::Error(format!("ERR unknown command '{name}'"));
             }
-            self.dispatch(cmd).await
+            self.dispatch(cmd, conn).await
         })
+    }
+
+    fn wait_timeout(&self, cmd: &[Vec<u8>]) -> Duration {
+        if is_scan(cmd) {
+            SCAN_WAIT
+        } else {
+            conn::OWNER_WAIT
+        }
     }
 
     fn info_sections(&self) -> String {

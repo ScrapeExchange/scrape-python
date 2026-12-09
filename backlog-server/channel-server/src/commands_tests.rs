@@ -1013,6 +1013,35 @@ fn counts_exclude_leased_from_tier() {
 }
 
 #[test]
+fn schedstats_stops_when_the_client_is_gone() {
+    // The connection layer sets this flag when it gives up on the
+    // request; the scan must stop instead of reading every schedule
+    // file for a reply nobody will read, so its slot comes back now
+    // rather than an hour later.
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    owner.handle(enqueue_scheduled(ChannelId(36), 0), NOW);
+    let Reply::Scan(job) = owner.dispatch(Request::SchedStats, NOW) else {
+        panic!("SCHEDSTATS is a scan");
+    };
+    let mut job: crate::scan::ScanJob = job;
+    job.set_cancel(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        true,
+    )));
+    match job.run_outcome() {
+        crate::scan::ScanOutcome::Reply(Value::Error(err)) => {
+            assert_eq!(err, "ERR scan cancelled");
+        }
+        crate::scan::ScanOutcome::Reply(other) => {
+            panic!("an abandoned scan answered {other:?}");
+        }
+        crate::scan::ScanOutcome::ReapDue { .. } => {
+            panic!("SCHEDSTATS does not reap");
+        }
+    }
+}
+
+#[test]
 fn schedstats_counts_live_entries() {
     let d: tempfile::TempDir = tempfile::tempdir().unwrap();
     let mut owner: Owner = owner(d.path());

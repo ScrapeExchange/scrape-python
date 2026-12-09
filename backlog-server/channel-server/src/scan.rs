@@ -15,6 +15,8 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use backlog_core::resp::Value;
 
@@ -160,6 +162,11 @@ pub struct IterFilter {
 pub struct ScanJob {
     view: ScanView,
     task: ScanTask,
+    /// Set by the server when the client that asked for this scan went
+    /// away. The scan stops at its next checkpoint instead of running
+    /// to the end for a reply nobody will read, and gives its slot
+    /// back.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 enum ScanTask {
@@ -224,6 +231,7 @@ impl ScanJob {
                 filter,
                 fields,
             },
+            cancel: None,
         }
     }
 
@@ -241,6 +249,7 @@ impl ScanJob {
                 n,
                 checked_before,
             },
+            cancel: None,
         }
     }
 
@@ -260,6 +269,7 @@ impl ScanJob {
                 cursor,
                 count,
             },
+            cancel: None,
         }
     }
 
@@ -277,6 +287,7 @@ impl ScanJob {
                 leased,
                 tiers,
             },
+            cancel: None,
         }
     }
 
@@ -285,7 +296,13 @@ impl ScanJob {
         ScanJob {
             view,
             task: ScanTask::ReapSoft { now },
+            cancel: None,
         }
+    }
+
+    /// Let the server stop this job when its client goes away.
+    pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
+        self.cancel = Some(flag);
     }
 
     /// Run the job on the calling thread and return a RESP reply.
@@ -305,8 +322,10 @@ impl ScanJob {
     /// Run the job and return its typed result. Pure and blocking-safe:
     /// the job owns every `Arc` it reads.
     pub fn run_outcome(self) -> ScanOutcome {
-        let view: &ScanView = &self.view;
-        match self.task {
+        let ScanJob { view, task, cancel } = self;
+        let stop: Option<&AtomicBool> = cancel.as_deref();
+        let view: &ScanView = &view;
+        match task {
             ScanTask::IterState {
                 state,
                 cursor,
@@ -314,32 +333,47 @@ impl ScanJob {
                 filter,
                 fields,
             } => ScanOutcome::Reply(iter_state(
-                view, state, &cursor, count, &filter, &fields,
+                view, state, &cursor, count, &filter, &fields, stop,
             )),
             ScanTask::TopState {
                 state,
                 n,
                 checked_before,
-            } => ScanOutcome::Reply(top_state(view, state, n, checked_before)),
+            } => ScanOutcome::Reply(top_state(
+                view, state, n, checked_before, stop,
+            )),
             ScanTask::SearchMeta {
                 field,
                 glob,
                 cursor,
                 count,
             } => ScanOutcome::Reply(search_meta(
-                view, field, &glob, &cursor, count,
+                view, field, &glob, &cursor, count, stop,
             )),
             ScanTask::SchedStats {
                 stats,
                 leased,
                 tiers,
-            } => ScanOutcome::Reply(sched_stats(view, &stats, &leased, tiers)),
+            } => ScanOutcome::Reply(sched_stats(
+                view, &stats, &leased, tiers, stop,
+            )),
             ScanTask::ReapSoft { now } => ScanOutcome::ReapDue {
-                due: reap_due(view, now),
+                due: reap_due(view, now, stop),
                 now,
             },
         }
     }
+}
+
+/// The reply an abandoned scan hands back; nobody reads it, the
+/// connection that asked has already been told to retry.
+fn cancelled_reply() -> Value {
+    Value::Error("ERR scan cancelled".to_string())
+}
+
+/// A stop predicate: `Some(flag)` when the server abandoned the scan.
+fn stopped(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
 }
 
 /// `CHANNEL.ITERSTATE`: one page of records in *state*.
@@ -350,6 +384,7 @@ fn iter_state(
     count: usize,
     filter: &IterFilter,
     fields: &[String],
+    stop: Option<&AtomicBool>,
 ) -> Value {
     if count == 0 {
         return page(&cursor.to_wire(), Vec::new());
@@ -358,6 +393,9 @@ fn iter_state(
     let mut last: Option<ChannelId> = None;
     let mut more: bool = false;
     'pages: for partition in cursor.start_partition()..view.partitions() {
+        if stopped(stop) {
+            break 'pages;
+        }
         let after: Option<ChannelId> = cursor.after(partition);
         let mut stop: bool = false;
         view.for_each_in_partition(partition, after, |id, rec, blobs| {
@@ -411,6 +449,7 @@ fn top_state(
     state: State,
     n: usize,
     checked_before: u32,
+    stop: Option<&AtomicBool>,
 ) -> Value {
     let mut items: Vec<Value> = Vec::new();
     if n == 0 {
@@ -420,6 +459,9 @@ fn top_state(
     // one, which the next push evicts. No full sort is needed.
     let mut heap: BinaryHeap<TopItem> = BinaryHeap::with_capacity(n + 1);
     for partition in 0..view.partitions() {
+        if stopped(stop) {
+            break;
+        }
         view.for_each_in_partition(partition, None, |id, rec, _| {
             if rec.state != state {
                 return true;
@@ -457,6 +499,7 @@ fn search_meta(
     glob: &str,
     cursor: &Cursor,
     count: usize,
+    stop: Option<&AtomicBool>,
 ) -> Value {
     if count == 0 {
         return page(&cursor.to_wire(), Vec::new());
@@ -466,6 +509,9 @@ fn search_meta(
     let mut last: Option<ChannelId> = None;
     let mut more: bool = false;
     'pages: for partition in cursor.start_partition()..view.partitions() {
+        if stopped(stop) {
+            break 'pages;
+        }
         let after: Option<ChannelId> = cursor.after(partition);
         let mut stop: bool = false;
         view.for_each_in_partition(partition, after, |id, _rec, blobs| {
@@ -494,13 +540,22 @@ fn sched_stats(
     stats: &[TierStats],
     leased: &[u64],
     tiers: usize,
+    stop: Option<&AtomicBool>,
 ) -> Value {
     let mut pairs: Vec<(Value, Value)> = Vec::new();
     for tier in 0..tiers {
         let mut live: u64 = 0;
         if let Some(tier_stats) = stats.get(tier) {
             for file in &tier_stats.files {
-                for (due, id, seq) in read_stats_entries(file) {
+                if stopped(stop) {
+                    return cancelled_reply();
+                }
+                for (seen, (due, id, seq)) in
+                    read_stats_entries(file).into_iter().enumerate()
+                {
+                    if seen % 65_536 == 0 && stopped(stop) {
+                        return cancelled_reply();
+                    }
                     if view.is_live(ChannelId(id), due, seq) {
                         live += 1;
                     }
@@ -519,9 +574,16 @@ fn sched_stats(
 }
 
 /// The `REAPSOFT` scan: every `soft_unavailable` channel due at *now*.
-fn reap_due(view: &ScanView, now: u32) -> Vec<ChannelId> {
+fn reap_due(
+    view: &ScanView,
+    now: u32,
+    stop: Option<&AtomicBool>,
+) -> Vec<ChannelId> {
     let mut due: Vec<ChannelId> = Vec::new();
     for partition in 0..view.partitions() {
+        if stopped(stop) {
+            break;
+        }
         view.for_each_in_partition(partition, None, |id, rec, _| {
             if rec.state == State::SoftUnavailable && rec.next_retry <= now {
                 due.push(id);

@@ -10,7 +10,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -29,7 +29,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// is stuck behind the queue owner never reads again, so a client that
 /// gave up is only noticed as a CLOSE-WAIT socket holding a descriptor
 /// it will never release.
-const OWNER_WAIT: Duration = Duration::from_secs(30);
+///
+/// A scan runs on a blocking thread, not behind the owner, so the app
+/// raises this bound for those commands ([`AppHandler::wait_timeout`]).
+pub const OWNER_WAIT: Duration = Duration::from_secs(30);
 /// Pause after `accept()` fails, so an exhausted descriptor table
 /// cannot turn the listener into a hot loop that writes ~1,500 log
 /// lines a second and rotates its own evidence away.
@@ -55,20 +58,16 @@ impl ServerName {
 }
 
 /// Per-connection protocol state.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ConnState {
     pub authed: bool,
     /// Negotiated protocol: 2 until a successful `HELLO 3`.
     pub proto: u8,
-}
-
-impl Default for ConnState {
-    fn default() -> ConnState {
-        ConnState {
-            authed: false,
-            proto: 2,
-        }
-    }
+    /// Set by the app for a request that may outlive [`OWNER_WAIT`].
+    /// The connection layer flips it when it gives up on the request,
+    /// so the work behind it stops instead of running to the end for a
+    /// client that is no longer there.
+    pub abandon: Option<Arc<AtomicBool>>,
 }
 
 /// The queue-specific half of a server.
@@ -87,6 +86,15 @@ pub trait AppHandler: Send + Sync + 'static {
 
     /// The whole `/metrics` body.
     fn metrics(&self) -> String;
+
+    /// How long the connection layer waits for *cmd* before it answers
+    /// "busy" and closes the socket. The default is [`OWNER_WAIT`]; an
+    /// app whose command runs outside the owner — a scan, say — asks
+    /// for the longer bound it actually needs.
+    fn wait_timeout(&self, cmd: &[Vec<u8>]) -> Duration {
+        let _ = cmd;
+        OWNER_WAIT
+    }
 }
 
 /// Everything [`serve`] needs to run.
@@ -208,19 +216,17 @@ async fn serve_conn(
                         continue;
                     }
                     let quit: bool = args[0].eq_ignore_ascii_case(b"QUIT");
-                    let v: Value = match tokio::time::timeout(
-                        OWNER_WAIT,
-                        handle_command(&args, &mut conn, &state),
-                    )
-                    .await
+                    let v: Value = match answer_command(&args, &mut conn, &state)
+                        .await
                     {
-                        Ok(v) => v,
-                        Err(_) => {
-                            // The owner never got to this command: the
-                            // client is told to retry and the socket is
-                            // closed here, so an abandoned connection
-                            // cannot hold a descriptor as CLOSE-WAIT
-                            // waiting for an owner that is stuck.
+                        Some(v) => v,
+                        None => {
+                            // The owner never got to this command, or a
+                            // scan outlived its bound: the client is
+                            // told to retry and the socket is closed
+                            // here, so an abandoned connection cannot
+                            // hold a descriptor as CLOSE-WAIT while the
+                            // work behind it keeps running.
                             warn!("request timed out waiting for the owner");
                             out.clear();
                             resp::encode(
@@ -348,8 +354,28 @@ fn hello(
     ])
 }
 
-/// Execute one command: the generic ones here, everything else in the
-/// application.
+/// Run one command under the wait its app asks for, and abandon the
+/// work behind it when the wait runs out.
+///
+/// `None` means the connection layer gave up: the caller answers
+/// "busy" and closes the socket.
+async fn answer_command(
+    args: &[Vec<u8>],
+    conn: &mut ConnState,
+    state: &State,
+) -> Option<Value> {
+    let wait: Duration = state.app.wait_timeout(args);
+    match tokio::time::timeout(wait, handle_command(args, conn, state)).await {
+        Ok(value) => Some(value),
+        Err(_) => {
+            if let Some(abandon) = conn.abandon.take() {
+                abandon.store(true, Ordering::Relaxed);
+            }
+            None
+        }
+    }
+}
+
 async fn handle_command(
     args: &[Vec<u8>],
     conn: &mut ConnState,
@@ -482,12 +508,70 @@ mod tests {
     }
 
     fn state(auth: Option<&str>) -> Arc<State> {
+        state_with(Arc::new(Dummy), auth)
+    }
+
+    fn state_with(app: Arc<dyn AppHandler>, auth: Option<&str>) -> Arc<State> {
         Arc::new(State {
             name: ServerName("test-server"),
             auth: auth.map(String::from),
             limits: crate::resp::AUTHED,
-            app: Arc::new(Dummy),
+            app,
         })
+    }
+
+    /// An app whose command outlives the wait it asks for.
+    struct Slow {
+        wait: Duration,
+    }
+
+    impl AppHandler for Slow {
+        fn call<'a>(
+            &'a self,
+            _cmd: &'a [Vec<u8>],
+            _conn: &'a mut ConnState,
+        ) -> BoxFuture<'a, Value> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Value::Simple("late".into())
+            })
+        }
+
+        fn info_sections(&self) -> String {
+            String::new()
+        }
+
+        fn metrics(&self) -> String {
+            String::new()
+        }
+
+        fn wait_timeout(&self, _cmd: &[Vec<u8>]) -> Duration {
+            self.wait
+        }
+    }
+
+    /// A command past its wait is answered with "busy", and the work
+    /// behind it is told to stop so a scan gives its slot back instead
+    /// of running for a client that is gone.
+    #[tokio::test]
+    async fn abandoned_command_sets_the_stop_flag() {
+        let app: Arc<dyn AppHandler> = Arc::new(Slow {
+            wait: Duration::from_millis(20),
+        });
+        let s: Arc<State> = state_with(app, None);
+        let mut conn: ConnState = ConnState::default();
+        let abandon: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        conn.abandon = Some(Arc::clone(&abandon));
+
+        let out: Option<Value> =
+            answer_command(&a(&["CHANNEL.SCHEDSTATS"]), &mut conn, &s).await;
+
+        assert!(out.is_none(), "the wait was not enforced");
+        assert!(
+            abandon.load(Ordering::Relaxed),
+            "the abandoned work was not told to stop",
+        );
+        assert!(conn.abandon.is_none(), "the flag was not consumed");
     }
 
     fn a(v: &[&str]) -> Vec<Vec<u8>> {
