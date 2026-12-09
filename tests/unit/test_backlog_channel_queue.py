@@ -24,6 +24,7 @@ from scrape_exchange.backlog_channel_queue import (
     ChannelStoreFull,
 )
 from scrape_exchange.channel_scrape_queue import (
+    LISTING_RESUME_MAX_BYTES,
     ChannelScrapeProgress,
     ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
@@ -723,6 +724,26 @@ class TestMetaAndSearch(_Base):
         self.assertEqual(meta['view_count'], '7')
         self.assertNotIn('parked_subscriber_count', meta)
         self.assertEqual(meta['checked_at'], '9')
+
+    async def test_set_meta_drops_an_oversized_listing_resume(self) -> None:
+        self.server.replies.append('OK')
+        await self.queue.set_meta(
+            f'i:{CID}',
+            listing_resume='x' * (LISTING_RESUME_MAX_BYTES + 1),
+            note='kept',
+        )
+        args: tuple[Any, ...] = self.server.calls[0]
+        self.assertNotIn('listing_resume', args)
+        self.assertIn('kept', args)
+        self.assertEqual(args[0], 'CHANNEL.SETMETA')
+
+    async def test_set_meta_keeps_a_token_at_the_cap(self) -> None:
+        self.server.replies.append('OK')
+        token: str = 'x' * LISTING_RESUME_MAX_BYTES
+        await self.queue.set_meta(f'i:{CID}', listing_resume=token)
+        args: tuple[Any, ...] = self.server.calls[0]
+        self.assertIn('listing_resume', args)
+        self.assertIn(token, args)
 
     async def test_mark_omits_derived_and_empty_extras(self) -> None:
         self.server.replies.append('OK')

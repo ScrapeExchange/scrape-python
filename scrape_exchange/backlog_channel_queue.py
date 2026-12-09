@@ -19,6 +19,7 @@ The command set and every argument and reply shape come from
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -28,6 +29,8 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from .channel_scrape_queue import (
     KEY_PREFIX,
+    LISTING_RESUME_FIELD,
+    LISTING_RESUME_MAX_BYTES,
     SCAN_PAGE_SIZE,
     ChannelScrapeProgress,
     ChannelScrapeQueue,
@@ -40,6 +43,12 @@ from .channel_state_reader import (
     is_valid_channel_id,
 )
 
+
+_LOGGER: logging.Logger = logging.getLogger(__name__)
+
+#: Set once the first oversized ``listing_resume`` is dropped, so a
+#: channel whose token will never fit does not log on every save.
+_OVERSIZED_RESUME_WARNED: bool = False
 
 #: One attempt may take at most this long.
 COMMAND_TIMEOUT_SECONDS: float = 2.0
@@ -168,6 +177,36 @@ def _optional_text(value: Any) -> str | None:
     if value is None:
         return None
     return _text(value)
+
+
+def _without_oversized_resume(
+    member: str, fields: dict[str, str],
+) -> dict[str, str]:
+    '''Drop a ``listing_resume`` the server would refuse.
+
+    The server rejects a token over ``LISTING_RESUME_MAX_BYTES``, and
+    that refusal used to fail the whole ``SETMETA``. Sending the rest of
+    the fields and dropping the token is harmless: the scraper re-walks
+    the tab from its first page, exactly as it does when the token was
+    never written.
+    '''
+    global _OVERSIZED_RESUME_WARNED
+    value: str | None = fields.get(LISTING_RESUME_FIELD)
+    if value is None:
+        return fields
+    size: int = len(value.encode('utf-8'))
+    if size <= LISTING_RESUME_MAX_BYTES:
+        return fields
+    if not _OVERSIZED_RESUME_WARNED:
+        _OVERSIZED_RESUME_WARNED = True
+        _LOGGER.warning(
+            'dropping oversized listing_resume (%d B, cap %d B) for %s; '
+            'the tab will be re-walked from its first page',
+            size, LISTING_RESUME_MAX_BYTES, member,
+        )
+    fields = dict(fields)
+    del fields[LISTING_RESUME_FIELD]
+    return fields
 
 
 def _int(value: Any) -> int:
@@ -868,6 +907,7 @@ class BacklogChannelScrapeQueue(ChannelScrapeQueue):
             return
         if not fields:
             return
+        fields = _without_oversized_resume(member, fields)
         args: list[Any] = [channel_id]
         for key, value in fields.items():
             args.extend((key, value))

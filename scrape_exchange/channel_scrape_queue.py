@@ -57,6 +57,12 @@ VIDEO_IDS_ENUMERATED_FIELD: str = 'video_ids_enumerated_at'
 # listed). Deleted when the listing completes.
 LISTING_RESUME_FIELD: str = 'listing_resume'
 
+#: Longest ``listing_resume`` blob channel-server stores, in bytes
+#: (``blobs.rs`` ``LISTING_RESUME_CAP``). A longer token is refused by
+#: the server and costs the scraper a full re-walk, so the client drops
+#: it before sending and the walk restarts from the first page.
+LISTING_RESUME_MAX_BYTES: int = 16 * 1024
+
 # Video listing status of an active (``scheduled``) channel, counted per
 # tier in the ``youtube:channel:listing_counts`` hash:
 #   complete      - a scrape paged every tab to the end

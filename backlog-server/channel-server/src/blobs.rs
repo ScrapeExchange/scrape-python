@@ -3,7 +3,7 @@
 //! Only channels with [`Flags::HAS_BLOBS`][crate::record::Flags] have a
 //! blob entry. Every field has a byte cap from the design's blob table:
 //!
-//! - [`BlobField::ListingResume`]: 4096 B, over the cap is rejected
+//! - [`BlobField::ListingResume`]: 16 KiB, over the cap is rejected
 //!   with [`BlobError::TooLarge`] (the client drops the resume point
 //!   and logs; the enumeration restarts, as it would without it);
 //! - [`BlobField::ChannelTitle`], [`BlobField::Name`]: 256 B,
@@ -39,8 +39,11 @@ use crate::id::ChannelId;
 /// Format version of the blob encoding, the first byte of [`Blobs::encode`].
 pub const FORMAT_VERSION: u8 = 1;
 
-/// Cap of [`BlobField::ListingResume`] in bytes; larger values are rejected.
-const LISTING_RESUME_CAP: usize = 4096;
+/// Cap of [`BlobField::ListingResume`] in bytes; larger values are
+/// rejected. Continuation tokens grow with the tab pagination, and a
+/// rejected token costs the scraper a whole re-walk, so this is set
+/// well above the largest token seen (~10 KiB).
+const LISTING_RESUME_CAP: usize = 16 * 1024;
 /// Cap of [`BlobField::ChannelTitle`] and [`BlobField::Name`] in bytes.
 const TITLE_CAP: usize = 256;
 /// Cap of [`BlobField::Handle`] and [`BlobField::ChannelHandle`] in bytes.
@@ -314,15 +317,15 @@ mod tests {
     #[test]
     fn listing_resume_over_cap_rejected() {
         let mut blobs: Blobs = Blobs::new();
-        let value: String = "x".repeat(4097);
+        let value: String = "x".repeat(16 * 1024 + 1);
         let err: BlobError = blobs
             .set(BlobField::ListingResume, &value)
-            .expect_err("4097 B accepted");
+            .expect_err("16385 B accepted");
         assert_eq!(
             err,
             BlobError::TooLarge {
                 field: BlobField::ListingResume,
-                len: 4097,
+                len: 16 * 1024 + 1,
             }
         );
         assert_eq!(blobs.get(BlobField::ListingResume), None);
@@ -332,7 +335,7 @@ mod tests {
     #[test]
     fn listing_resume_at_cap_accepted() {
         let mut blobs: Blobs = Blobs::new();
-        let value: String = "x".repeat(4096);
+        let value: String = "x".repeat(16 * 1024);
         blobs.set(BlobField::ListingResume, &value).unwrap();
         assert_eq!(blobs.get(BlobField::ListingResume), Some(&*value));
     }

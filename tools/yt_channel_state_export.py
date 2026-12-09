@@ -97,7 +97,7 @@ FORCE_MODE_CODES: frozenset[str] = frozenset({
 #: truncated, so the export sends exactly what the server stores and
 #: the verify sample compares equal.
 BLOB_CAPS: dict[str, int] = {
-    'listing_resume': 4096, 'channel_title': 256, 'name': 256,
+    'listing_resume': 16 * 1024, 'channel_title': 256, 'name': 256,
     'handle': 128, 'channel_handle': 128, 'redirected_to': 24,
     'moved_to': 24, 'note': 512, 'last_error': 512,
     'last_partial_error': 512, 'source': 256,
