@@ -465,6 +465,36 @@ class StreamingExportTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(written[0]['rows'], 1)
         self.assertEqual(order[-2:], ['REPORT', 'CHANNEL.IMPORT.END'])
 
+    async def test_a_tier_the_run_does_not_know_aborts(self) -> None:
+        '''A channel in a tier beyond the configured ones would be
+        imported scheduled with no due, so it would never be scraped
+        again: refuse instead of importing it silently.'''
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        settings = ChannelScrapeQueueSettings(
+            channel_priority_queues='7:100000,0:0',
+        )
+        await redis.hset(
+            f'youtube:channel:meta:{MEMBER_A}',
+            mapping={'state': 'scheduled'},
+        )
+        await redis.hset('youtube:channel:tiers', ID_A, '5')
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:5', {MEMBER_A: 500.0},
+        )
+        server = MagicMock()
+        server.execute_command = AsyncMock()
+        with self.assertRaises(ValueError):
+            await export.export(
+                settings, redis=redis, server=server, batch_size=10,
+            )
+        calls = [
+            call.args[0]
+            for call in server.execute_command.await_args_list
+        ]
+        self.assertNotIn('CHANNEL.IMPORT.END', calls)
+        self.assertIn('CHANNEL.IMPORT.ABORT', calls)
+
     async def test_a_failed_end_still_leaves_a_report(self) -> None:
         '''The endpoint that killed the last import was END itself.'''
         redis = fakeredis.aioredis.FakeRedis(decode_responses=True)

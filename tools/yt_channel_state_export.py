@@ -810,6 +810,20 @@ def _build_batch(
             tier_hash = int(tier_text)
         elif isinstance(tier_text, int):
             tier_hash = tier_text
+        if (
+            tier_hash is not None and tier_intervals
+            and tier_hash >= len(tier_intervals)
+        ):
+            # A channel in a tier this run does not know about has no
+            # interval, so it would be imported scheduled with no due
+            # and never be scraped again. That is a configuration
+            # mismatch, not data: the scrapers' CHANNEL_PRIORITY_QUEUES
+            # is what the tiers hash is keyed by.
+            raise ValueError(
+                f'{channel_id} is in tier {tier_hash} but this run has '
+                f'{len(tier_intervals)} tiers; export with the same '
+                'CHANNEL_PRIORITY_QUEUES the scrapers use',
+            )
         row, conflicts = build_row(
             f'i:{channel_id}', metas[index], parked, tier_hash,
             zsets[index], list(tier_intervals or []), now,
