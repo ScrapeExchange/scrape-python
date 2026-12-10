@@ -871,7 +871,13 @@ class ChannelScrapeQueueSettings(BaseSettings):
         ),
     )
     channel_unavailable_soft_retry_seconds: int = Field(
-        default=3 * 86400,
+        default=7 * 86400,
+        description=(
+            'Delay before retrying a channel whose scrape found no '
+            'content. Most of these are abandoned or empty channels, so '
+            'a retry costs a scrape slot whenever it comes due; a week '
+            'keeps them out of the way without giving up on them.'
+        ),
     )
     channel_partial_retry_seconds: int = Field(
         default=6 * 3600,
