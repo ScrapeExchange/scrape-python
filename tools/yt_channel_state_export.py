@@ -16,6 +16,7 @@ Usage::
 '''
 
 import asyncio
+import contextlib
 import json
 import sys
 import time
@@ -960,21 +961,30 @@ async def export(
     reply: Any = None
     if not dry_run:
         await server.execute_command('CHANNEL.IMPORT.BEGIN')
-    scheduled: dict[str, tuple[int, float]] | None = await _scheduled_index(
-        redis, len(tiers),
-    )
-    async for batch in _batches(
-        redis, len(tiers), batch_size, scheduled,
-        intervals, cutoffs, stamp,
-    ):
-        tally.add(batch)
-        if not dry_run and batch.rows:
-            await server.execute_command(
-                'CHANNEL.IMPORT.BATCH',
-                *(json.dumps(row, sort_keys=True) for row in batch.rows),
-            )
-    if not dry_run:
-        reply = await server.execute_command('CHANNEL.IMPORT.END')
+    try:
+        scheduled: dict[str, tuple[int, float]] | None = (
+            await _scheduled_index(redis, len(tiers))
+        )
+        async for batch in _batches(
+            redis, len(tiers), batch_size, scheduled,
+            intervals, cutoffs, stamp,
+        ):
+            tally.add(batch)
+            if not dry_run and batch.rows:
+                await server.execute_command(
+                    'CHANNEL.IMPORT.BATCH',
+                    *(json.dumps(row, sort_keys=True) for row in batch.rows),
+                )
+        if not dry_run:
+            reply = await server.execute_command('CHANNEL.IMPORT.END')
+    except BaseException:
+        # The spool is only useful to the run that wrote it, and a run
+        # that died would otherwise hold the server in "import in
+        # progress" until it is restarted.
+        if not dry_run:
+            with contextlib.suppress(Exception):
+                await server.execute_command('CHANNEL.IMPORT.ABORT')
+        raise
     report: dict[str, Any] = tally.report(dry_run)
     if reply is not None:
         report['server'] = reply if isinstance(reply, dict) else repr(reply)

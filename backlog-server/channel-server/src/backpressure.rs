@@ -166,7 +166,8 @@ impl Request {
             Request::Snapshot
             | Request::ImportBegin
             | Request::ImportBatch { .. }
-            | Request::ImportEnd => CommandKind::Admin,
+            | Request::ImportEnd
+            | Request::ImportAbort => CommandKind::Admin,
         }
     }
 }

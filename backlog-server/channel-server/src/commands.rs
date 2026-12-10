@@ -200,6 +200,8 @@ pub enum Request {
     ImportBatch { rows: Vec<String> },
     /// `CHANNEL.IMPORT.END`
     ImportEnd,
+    /// `CHANNEL.IMPORT.ABORT`
+    ImportAbort,
 }
 
 impl Request {
@@ -245,6 +247,9 @@ impl Request {
             "CHANNEL.IMPORT.BEGIN" => parse_no_args(rest, Request::ImportBegin),
             "CHANNEL.IMPORT.BATCH" => parse_import_batch(rest),
             "CHANNEL.IMPORT.END" => parse_no_args(rest, Request::ImportEnd),
+            "CHANNEL.IMPORT.ABORT" => {
+                parse_no_args(rest, Request::ImportAbort)
+            }
             _ => Err(format!("unknown command {name}")),
         }
     }
@@ -389,6 +394,7 @@ fn parse_no_args(
         Request::Snapshot => "CHANNEL.SNAPSHOT",
         Request::ImportBegin => "CHANNEL.IMPORT.BEGIN",
         Request::ImportEnd => "CHANNEL.IMPORT.END",
+        Request::ImportAbort => "CHANNEL.IMPORT.ABORT",
         _ => "CHANNEL",
     };
     arity(args, 0, name)?;
@@ -946,6 +952,7 @@ impl Owner {
                 Request::ImportBegin
                     | Request::ImportBatch { .. }
                     | Request::ImportEnd
+                    | Request::ImportAbort
                     | Request::Info
                     | Request::Counts
                     | Request::SchedStats
@@ -1135,6 +1142,7 @@ impl Owner {
                 crate::import::batch(self, &rows, tiers)
             }
             Request::ImportEnd => crate::import::end(self, now),
+            Request::ImportAbort => crate::import::abort(self),
             Request::SchedStats
             | Request::ReapSoft
             | Request::IterState { .. }

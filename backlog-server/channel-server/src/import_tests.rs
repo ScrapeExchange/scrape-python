@@ -221,6 +221,53 @@ mod tests {
         assert_eq!(map_int(&reply, "tier:1"), Some(1));
     }
 
+    /// `ABORT` drops the spool, so the export can start over without a
+    /// server restart, and the store never sees the abandoned rows.
+    #[test]
+    fn abort_drops_the_spool_and_reopens() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut owner: Owner = open(d.path());
+        assert_eq!(begin(&mut owner), Value::Simple("OK".to_string()));
+        let rows: Vec<String> = vec![
+            row(&id(1), "scheduled", 0, Some(10), "{}", "{}"),
+            row(&id(2), "scheduled", 1, Some(20), "{}", "{}"),
+        ];
+        assert_eq!(batch(&mut owner, &rows), Value::Int(2));
+        let dir: PathBuf = d.path().join(IMPORT_DIR);
+        assert!(fs::read_dir(&dir).unwrap().count() > 0, "nothing spooled");
+        assert_eq!(owner.handle(Request::ImportAbort, NOW), Value::Int(2));
+        assert_eq!(
+            fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0),
+            0,
+            "the spool survived the abort"
+        );
+        assert_eq!(
+            owner.handle(Request::ImportAbort, NOW),
+            Value::Int(0),
+            "a second abort has nothing to drop"
+        );
+        // A fresh import starts from zero rows.
+        assert_eq!(begin(&mut owner), Value::Simple("OK".to_string()));
+        assert_eq!(batch(&mut owner, &rows[..1]), Value::Int(1));
+        let reply: Value = end(&mut owner);
+        assert_eq!(map_int(&reply, "rows"), Some(1), "{reply:?}");
+    }
+
+    /// A run that died mid-import used to wedge the server: `BEGIN`
+    /// answered "import in progress" for ever and the only way out was a
+    /// restart. `ABORT` is that way out.
+    #[test]
+    fn abort_clears_an_import_a_dead_client_left_behind() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut owner: Owner = open(d.path());
+        assert_eq!(begin(&mut owner), Value::Simple("OK".to_string()));
+        assert!(owner.import_in_progress());
+        // The client goes away; its import stays open.
+        assert_eq!(owner.handle(Request::ImportAbort, NOW), Value::Int(0));
+        assert!(!owner.import_in_progress());
+        assert_eq!(begin(&mut owner), Value::Simple("OK".to_string()));
+    }
+
     #[test]
     fn import_rejects_unknown_field() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();

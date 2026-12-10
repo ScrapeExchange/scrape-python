@@ -102,6 +102,19 @@ pub(crate) fn begin(owner: &mut Owner) -> Value {
     ok_reply()
 }
 
+/// Abandon an import: close the spool and delete it, returning the
+/// number of rows that were dropped. Nothing reached the store, so this
+/// costs only the export being fed; a client whose connection died can
+/// start over without a server restart.
+pub(crate) fn abort(owner: &mut Owner) -> Value {
+    let discarded: u64 = owner.take_import().map_or(0, |state| state.rows);
+    let dir: PathBuf = owner.store.dir().join(IMPORT_DIR);
+    if let Err(err) = reset_dir(&dir) {
+        return error_reply(format!("import directory: {err}"));
+    }
+    Value::Int(i64::try_from(discarded).unwrap_or(i64::MAX))
+}
+
 /// Validate and spool one batch. No row of a rejected batch is kept.
 pub(crate) fn batch(owner: &mut Owner, rows: &[String], tiers: u8) -> Value {
     let Some(state) = owner.import_mut() else {

@@ -395,6 +395,39 @@ class StreamingExportTest(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(rows, {ID_A, ID_B})
 
+    async def test_a_failed_export_aborts_the_import(self) -> None:
+        '''A run that dies must not leave the server mid-import.'''
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        settings = ChannelScrapeQueueSettings(
+            channel_priority_queues='7:100000,0:0',
+        )
+        await redis.hset(
+            f'youtube:channel:meta:{MEMBER_A}',
+            mapping={'state': 'scheduled'},
+        )
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:0', {MEMBER_A: 1.0},
+        )
+
+        async def _fail(name: str, *args: Any) -> str:
+            if name == 'CHANNEL.IMPORT.BATCH':
+                raise ConnectionError('reset by peer')
+            return 'OK'
+
+        server = MagicMock()
+        server.execute_command = AsyncMock(side_effect=_fail)
+        with self.assertRaises(ConnectionError):
+            await export.export(
+                settings, redis=redis, server=server, batch_size=10,
+            )
+        calls: list[Any] = [
+            call.args[0]
+            for call in server.execute_command.await_args_list
+        ]
+        self.assertIn('CHANNEL.IMPORT.ABORT', calls)
+        self.assertNotIn('CHANNEL.IMPORT.END', calls)
+
     async def _export_rows(self, redis: Any) -> dict[str, Any]:
         settings = ChannelScrapeQueueSettings(
             channel_priority_queues='7:100000,0:0',
