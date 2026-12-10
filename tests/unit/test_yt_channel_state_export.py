@@ -428,6 +428,74 @@ class StreamingExportTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('CHANNEL.IMPORT.ABORT', calls)
         self.assertNotIn('CHANNEL.IMPORT.END', calls)
 
+    async def test_the_tally_arrives_before_the_import_ends(self) -> None:
+        '''END commits the import, so the report must already be out:
+        a crash after END would otherwise leave a committed store with
+        nothing for the verify tool to compare against.'''
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        settings = ChannelScrapeQueueSettings(
+            channel_priority_queues='7:100000,0:0',
+        )
+        await redis.hset(
+            f'youtube:channel:meta:{MEMBER_A}',
+            mapping={'state': 'scheduled'},
+        )
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:0', {MEMBER_A: 1.0},
+        )
+        order: list[str] = []
+        written: list[dict[str, Any]] = []
+
+        async def _record(name: str, *args: Any) -> str:
+            order.append(name)
+            return 'OK'
+
+        server = MagicMock()
+        server.execute_command = AsyncMock(side_effect=_record)
+
+        def _tally(report: dict[str, Any]) -> None:
+            written.append(report)
+            order.append('REPORT')
+
+        await export.export(
+            settings, redis=redis, server=server, batch_size=10,
+            on_tally=_tally,
+        )
+        self.assertEqual(written[0]['rows'], 1)
+        self.assertEqual(order[-2:], ['REPORT', 'CHANNEL.IMPORT.END'])
+
+    async def test_a_failed_end_still_leaves_a_report(self) -> None:
+        '''The endpoint that killed the last import was END itself.'''
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        self.addCleanup(redis.aclose)
+        settings = ChannelScrapeQueueSettings(
+            channel_priority_queues='7:100000,0:0',
+        )
+        await redis.hset(
+            f'youtube:channel:meta:{MEMBER_A}',
+            mapping={'state': 'scheduled'},
+        )
+        await redis.zadd(
+            'youtube:channel:queue:scheduled:0', {MEMBER_A: 1.0},
+        )
+
+        async def _fail(name: str, *args: Any) -> str:
+            if name == 'CHANNEL.IMPORT.END':
+                raise ConnectionError('reset by peer')
+            return 'OK'
+
+        server = MagicMock()
+        server.execute_command = AsyncMock(side_effect=_fail)
+        written: list[dict[str, Any]] = []
+        with self.assertRaises(ConnectionError):
+            await export.export(
+                settings, redis=redis, server=server, batch_size=10,
+                on_tally=written.append,
+            )
+        self.assertEqual(written[0]['rows'], 1)
+        self.assertNotIn('server', written[0])
+
     async def _export_rows(self, redis: Any) -> dict[str, Any]:
         settings = ChannelScrapeQueueSettings(
             channel_priority_queues='7:100000,0:0',

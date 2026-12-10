@@ -21,7 +21,7 @@ import json
 import sys
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -945,11 +945,18 @@ async def export(
     dry_run: bool = False,
     batch_size: int = 1000,
     now: int | None = None,
+    on_tally: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     '''Stream the rows into the server, unless *dry_run*, and report.
 
     Each batch is sent as it is built, so peak memory is one batch plus
     the counters and samples, not the whole store.
+
+    *on_tally* is handed the report before ``CHANNEL.IMPORT.END`` is
+    sent. The tally is the only baseline the verify tool has, and END
+    commits the import, so a crash after END must not be able to leave
+    a committed store with no report: callers that persist the report
+    do it from here, not from the return value.
     '''
     tiers: list[Any] = parse_channel_priority_queues(
         settings.channel_priority_queues,
@@ -975,6 +982,9 @@ async def export(
                     'CHANNEL.IMPORT.BATCH',
                     *(json.dumps(row, sort_keys=True) for row in batch.rows),
                 )
+        report: dict[str, Any] = tally.report(dry_run)
+        if on_tally is not None:
+            on_tally(report)
         if not dry_run:
             reply = await server.execute_command('CHANNEL.IMPORT.END')
     except BaseException:
@@ -985,7 +995,7 @@ async def export(
             with contextlib.suppress(Exception):
                 await server.execute_command('CHANNEL.IMPORT.ABORT')
         raise
-    report: dict[str, Any] = tally.report(dry_run)
+    report = tally.report(dry_run)
     if reply is not None:
         report['server'] = reply if isinstance(reply, dict) else repr(reply)
     return report
@@ -1021,23 +1031,30 @@ def main() -> int:
         decode_responses=True, connect_retry=False,
     )
 
+    def write_report(report: dict[str, Any]) -> None:
+        '''Persist *report*, if a path was given. Called twice: once
+        before END commits the import, once after it answers.'''
+        if settings.report is None:
+            return
+        settings.report.write_text(
+            json.dumps(report, indent=2, sort_keys=True) + '\n',
+            encoding='utf-8',
+        )
+
     async def run() -> dict[str, Any]:
         try:
             return await export(
                 queue_settings, redis=redis, server=server,
                 dry_run=settings.dry_run,
                 batch_size=settings.batch_size,
+                on_tally=write_report,
             )
         finally:
             await redis.aclose()
             await server.aclose()
 
     report: dict[str, Any] = asyncio.run(run())
-    if settings.report is not None:
-        settings.report.write_text(
-            json.dumps(report, indent=2, sort_keys=True) + '\n',
-            encoding='utf-8',
-        )
+    write_report(report)
     _print_summary(report)
     return 0
 
