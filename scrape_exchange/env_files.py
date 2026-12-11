@@ -1,50 +1,41 @@
-'''
-The dotenv files every settings class reads.
+'''Layered ``.env`` files shared by every settings class.
 
-Configuration is split over several files so the shared part, the
-secrets and the per-host overrides can be managed separately:
+A scraper host loads four layers, later files overriding earlier
+ones:
 
-* ``.env``          legacy single file, for hosts not yet migrated
-* ``.env.base``     settings shared by every host
-* ``.env.secrets``  passwords, API keys and DSNs with credentials
-* ``.env.host``     overrides for this host
+1. ``.env.base``    fleet-wide settings, identical on every host.
+2. ``.env.secrets`` credentials and DSNs, normally identical on
+                    every host. Keep this file mode 0600.
+3. ``.env.host``    per-host capacity knobs, metrics ports and
+                    host-side paths.
+4. ``.env``         single-file fallback and local developer
+                    override.
 
-Each file is looked for in the repository root and in the current
-working directory. All files are optional. pydantic-settings gives
-later files priority over earlier ones, so the order of precedence
-is, lowest first::
+Real environment variables override all four, and command line
+flags override those. A missing file is ignored, so a host only
+needs the layers it uses and an unmigrated host keeps working from
+``.env`` alone.
 
-    .env < .env.base < .env.secrets < .env.host
-         < environment variables < command line flags
-
-For each name the repository root comes before the current
-directory, so a file in the current directory overrides the file
-with the same name in the repository root. docker-compose.yml lists
-the same files in the same order under ``env_file``.
+Every settings class must point ``env_file`` at :data:`ENV_FILES`
+rather than at a literal ``'.env'``; a literal one silently skips
+the other layers for that class.
 '''
 
 from pathlib import Path
 
+REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 
-#: Dotenv file names, lowest priority first.
-ENV_FILE_NAMES: tuple[str, ...] = (
-    '.env',
+ENV_LAYERS: tuple[str, ...] = (
     '.env.base',
     '.env.secrets',
     '.env.host',
+    '.env',
 )
 
-_REPO_ROOT: Path = Path(__file__).resolve().parent.parent
-
-
-def _env_files() -> tuple[str, ...]:
-    files: list[str] = []
-    name: str
-    for name in ENV_FILE_NAMES:
-        files.append(str(_REPO_ROOT / name))
-        files.append(name)
-    return tuple(files)
-
-
-#: Value for ``SettingsConfigDict(env_file=...)``.
-ENV_FILES: tuple[str, ...] = _env_files()
+# Absolute paths first so the layers are found from any working
+# directory, then the same names relative to the working directory,
+# which keeps a container run from /app and a host-side run from the
+# repository root behaving identically.
+ENV_FILES: tuple[str, ...] = tuple(
+    str(REPO_ROOT / layer) for layer in ENV_LAYERS
+) + ENV_LAYERS

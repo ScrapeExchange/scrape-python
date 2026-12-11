@@ -100,8 +100,8 @@ import pyarrow.parquet as pq
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from scrape_exchange.env_files import ENV_FILES
 
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.settings import normalize_log_level
 

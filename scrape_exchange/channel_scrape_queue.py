@@ -26,6 +26,7 @@ from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
+
 from scrape_exchange.env_files import ENV_FILES
 
 KEY_PREFIX: str = 'youtube:channel'

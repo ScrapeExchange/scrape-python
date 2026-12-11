@@ -42,13 +42,13 @@ from innertube.errors import ResponseError as InnerTubeResponseError
 from prometheus_client import Counter, Gauge, Histogram
 from pydantic import AliasChoices, Field
 from pydantic_settings import CliPositionalArg, SettingsConfigDict
-from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeQueueSettings,
     RedisChannelScrapeQueue,
 )
 from scrape_exchange.creator_map import CreatorMap, RedisCreatorMap
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.metrics_server import start_metrics_server
 from scrape_exchange.redis_client import redis_from_url

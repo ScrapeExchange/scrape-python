@@ -1122,9 +1122,10 @@ class TestRequeueCutoffEnvFile(unittest.TestCase):
             )
         self.assertEqual(settings.video_publish_cutoff, date(2012, 1, 1))
 
-    def test_default_env_files_are_the_shared_set(self) -> None:
+    def test_default_env_file_is_the_layer_tuple(self) -> None:
         from scrape_exchange.env_files import ENV_FILES
         from tools.yt_video_queue import _CutoffSettings
         self.assertEqual(
             _CutoffSettings.model_config['env_file'], ENV_FILES,
         )
+        self.assertEqual(ENV_FILES[-1], '.env')

@@ -37,7 +37,6 @@ from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
-from scrape_exchange.env_files import ENV_FILES
 from httpx2 import Response
 
 from scrape_exchange.channel_queue_reconcile import (
@@ -85,6 +84,7 @@ from scrape_exchange.creator_queue import (
     parse_priority_queues,
     tier_for_subscriber_count,
 )
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.metrics_server import start_metrics_server

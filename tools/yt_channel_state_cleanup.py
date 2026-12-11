@@ -27,12 +27,12 @@ from typing import Any
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.channel_scrape_queue import (
     ChannelState,
     parse_channel_priority_queues,
 )
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.redis_client import redis_from_url
 
 #: The rollback window: switching back after this loses later changes.

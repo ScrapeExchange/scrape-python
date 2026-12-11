@@ -13,9 +13,9 @@ from typing import Literal
 import redis.asyncio as aioredis
 from pydantic import Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from scrape_exchange.env_files import ENV_FILES
 from redis.exceptions import RedisError
 
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.video_queue_retention import (
     RetentionStats,
     VideoQueueRetention,

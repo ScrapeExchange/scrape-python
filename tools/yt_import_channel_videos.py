@@ -28,9 +28,9 @@ from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
-from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.brotli import brotli_read
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.video_queue_factory import make_video_scrape_queue
 from scrape_exchange.video_scrape_queue import (

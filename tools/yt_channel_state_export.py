@@ -28,13 +28,13 @@ from typing import Any
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeQueueSettings,
     ChannelState,
     parse_channel_priority_queues,
 )
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.redis_client import redis_from_url
 
 #: Base64url alphabet, the same as ``ChannelId::parse`` (no padding).

@@ -19,8 +19,8 @@ from urllib.parse import quote_plus, urljoin, urlparse
 import httpx2 as httpx  # word-source fetches migrated to httpx2
 from pydantic import AliasChoices, Field
 from pydantic_settings import SettingsConfigDict
-from scrape_exchange.env_files import ENV_FILES
 
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.rate_limiter import RateLimiter, _BucketConfig
 from scrape_exchange.settings import ScraperSettings

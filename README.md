@@ -62,14 +62,6 @@ cp .env-example .env
 # comments in .env-example for what each one does.
 ```
 
-   Instead of one `.env` you can split the settings over
-   `.env.base` (shared by all your hosts), `.env.secrets`
-   (credentials) and `.env.host` (overrides for this host). The
-   scrapers, the tools and docker-compose.yml read all four files if
-   they exist, in this order, with later files winning:
-   `.env`, `.env.base`, `.env.secrets`, `.env.host`. Environment
-   variables and command line flags override all of them.
-
 4. If you do not have a Redis instance running, you can uncomment the Redis section in docker-compose.yml to run a Redis container alongside the scrapers. If you have a Redis instance running on the host or on another machine, you can leave the Redis section commented out and set `REDIS_DSN` in your `.env` file to point at that instance.
 
 5. Copy docker-compose.override.yml-example to docker-compose.override.yml and edit it to map the host directories you created above into the containers.
@@ -178,6 +170,49 @@ uv run tools/yt_channel_state_cleanup.py --redis-dsn … --channel-server-dsn �
 The cleanup refuses until 14 days after the import (or after
 `--cutover-at`), because switching back after that loses every change
 made since the cutover.
+
+## Splitting settings across hosts
+
+One `.env` file is all a single host needs. When several hosts run the
+same scraper fleet, the settings can be layered instead, so a
+fleet-wide change is edited once and copied everywhere:
+
+| File | Contents | Same on every host |
+| --- | --- | --- |
+| `.env.base` | fleet-wide settings, default for everything | yes |
+| `.env.secrets` | API credentials, DSNs, tokens (mode 0600) | yes |
+| `.env.host` | `*_NUM_PROCESSES`, `*_CONCURRENCY`, host paths | no |
+| `.env` | single-file fallback and local developer override | no |
+
+Later layers override earlier ones, and the real environment
+overrides all of them. Any layer may be absent, so adding one does not
+break the single-file setup.
+
+Split an existing `.env` (it writes nothing until it has verified that
+the three files reproduce every setting):
+
+```bash
+uv run python tools/split_env.py --source .env --check   # classification
+uv run python tools/split_env.py --source .env           # write layers
+```
+
+Then edit `.env.host` to keep only this host's capacity knobs — see
+`.env.host.example` and `HARDWARE-SIZING.md` — and delete `.env`.
+Ship the canonical base to each host with:
+
+```bash
+scripts/push_env.sh <ssh-host> --restart
+```
+
+Compose reads the layers through `env_file` in `docker-compose.yml`;
+`${...}` interpolation in that file needs the same files passed
+explicitly:
+
+```bash
+docker compose --env-file .env.secrets --env-file .env.host up -d
+```
+
+`docs/operator/env-layering.md` has the per-host migration steps.
 
 ## Mapping host directories into containers
 

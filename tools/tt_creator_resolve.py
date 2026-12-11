@@ -85,7 +85,6 @@ from typing import Any
 import httpx2
 from pydantic import AliasChoices, Field
 from pydantic_settings import SettingsConfigDict
-from scrape_exchange.env_files import ENV_FILES
 from redis.exceptions import RedisError
 
 from scrape_exchange.creator_queue import (
@@ -94,6 +93,7 @@ from scrape_exchange.creator_queue import (
     parse_priority_queues,
     tier_for_subscriber_count,
 )
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.tiktok import (

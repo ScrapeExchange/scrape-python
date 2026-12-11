@@ -59,9 +59,9 @@ from pydantic_settings import (
     CliPositionalArg,
     SettingsConfigDict,
 )
-from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.backlog_server_queue import normalize_reason
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.redis_client import (
     backlog_redis_from_url,
     redis_from_url,

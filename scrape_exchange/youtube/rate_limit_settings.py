@@ -40,9 +40,9 @@ limiter reads :data:`YT_RATE_LIMITS` once at module import
 so a config change requires a restart.
 '''
 
-
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
 from scrape_exchange.env_files import ENV_FILES
 
 

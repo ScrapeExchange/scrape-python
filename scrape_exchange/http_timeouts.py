@@ -35,9 +35,9 @@ Resolution map for the convenience aliases:
 import os
 import sys
 
-
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
 from scrape_exchange.env_files import ENV_FILES
 
 

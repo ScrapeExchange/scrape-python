@@ -21,8 +21,8 @@ from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
-from scrape_exchange.env_files import ENV_FILES
 
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.youtube.uploaded_video_ids import UploadedVideoIds
 
 KEY_PREFIX: str = 'youtube:video'

@@ -29,7 +29,6 @@ from typing import Any
 
 from pydantic import AliasChoices, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from scrape_exchange.env_files import ENV_FILES
 from redis.exceptions import RedisError
 
 from scrape_exchange.channel_scrape_queue import (
@@ -41,6 +40,7 @@ from scrape_exchange.channel_state_reader import (
     channel_state_reader_from_settings,
 )
 from scrape_exchange.creator_queue import RedisCreatorQueue
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.youtube.privacy import parse_count
 from scrape_exchange.youtube.settings import (
     DEFAULT_CHANNEL_MIN_SUBSCRIBERS,

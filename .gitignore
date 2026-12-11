@@ -10,12 +10,12 @@ tests/collateral/youtube_videos
 tests/collateral/local
 
 .env
+.env.base
+.env.host
+.env.secrets
 .env-dev
 .env-prod
-.env.base
-.env.secrets
-.env.host
-.env.bak
+!.env.host.example
 
 *.swp
 
