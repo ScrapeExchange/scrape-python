@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from collections.abc import AsyncIterator
@@ -12,6 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from scrape_exchange.file_management import AssetFileManagement
+from scrape_exchange.redis_client import redis_slowdown_settings
 from scrape_exchange.onlyfans.endpoints import PROFILE_BASE_URL
 from scrape_exchange.onlyfans.onlyfans_browser import (
     ProfileBlockedError,
@@ -279,8 +281,17 @@ class TestOnlyFansLimiter(unittest.IsolatedAsyncioTestCase):
         )
         config: OnlyFansScraperSettings = settings()
         config.redis_dsn = 'redis://localhost:6379/0'
-        with patch('scrape_exchange.rate_limiter.redis_from_url',
-                   return_value=client):
+        # Give up on the first connection error instead of retrying
+        # for the default 600 s outage window.
+        redis_slowdown_settings.cache_clear()
+        self.addCleanup(redis_slowdown_settings.cache_clear)
+        with (
+            patch.dict(
+                os.environ, {'REDIS_SLOWDOWN_MAX_WAIT_SECONDS': '0'},
+            ),
+            patch('scrape_exchange.rate_limiter.redis_from_url',
+                  return_value=client),
+        ):
             first: OnlyFansRateLimiter = OnlyFansRateLimiter(config)
             second: OnlyFansRateLimiter = OnlyFansRateLimiter(config)
         try:

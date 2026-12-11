@@ -63,17 +63,19 @@ BASE_KEYS: tuple[str, ...] = (
 
 class TestEnvFilesOrder(unittest.TestCase):
 
-    def test_layers_load_base_then_secrets_then_host(self) -> None:
+    def test_layers_load_env_then_base_then_secrets_then_host(
+        self,
+    ) -> None:
         self.assertEqual(
             ENV_LAYERS,
-            ('.env.base', '.env.secrets', '.env.host', '.env'),
+            ('.env', '.env.base', '.env.secrets', '.env.host'),
         )
 
     def test_layers_are_absolute_then_relative(self) -> None:
         self.assertEqual(len(ENV_FILES), 2 * len(ENV_LAYERS))
         self.assertTrue(ENV_FILES[0].startswith('/'))
-        self.assertEqual(ENV_FILES[0].split('/')[-1], '.env.base')
-        self.assertEqual(ENV_FILES[-1], '.env')
+        self.assertEqual(ENV_FILES[0].split('/')[-1], '.env')
+        self.assertEqual(ENV_FILES[-1], '.env.host')
 
     def test_scraper_settings_use_the_layers(self) -> None:
         from scrape_exchange.settings import ScraperSettings

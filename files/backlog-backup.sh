@@ -7,7 +7,7 @@
 # the local snapshot and prunes backups older than the keep window.
 #
 # Settings (from the environment or the env layers next to the
-# docker-compose files, see docs/operator/env-layering.md):
+# docker-compose files
 #   BACKLOG_PASSWORD          RESP password of the server
 #   BACKLOG_PORT              RESP port (default 6390)
 #   BACKLOG_QUEUE             queue to back up (default youtube:video)
@@ -34,9 +34,10 @@
 set -euo pipefail
 
 ENV_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-# Layered settings, see docs/operator/env-layering.md. A missing layer
-# is skipped, so a host that still uses one .env file keeps working.
-for env_name in .env.base .env.secrets .env.host "${ENV_FILE:-.env}"; do
+# Layered settings, later overriding earlier, in the same order as
+# scrape_exchange/env_files.py. A missing layer is skipped, so a host
+# that still uses one .env file keeps working.
+for env_name in "${ENV_FILE:-.env}" .env.base .env.secrets .env.host; do
     env_path=${env_name}
     if [[ ${env_path} != /* ]]; then
         env_path="${ENV_DIR}/${env_path}"

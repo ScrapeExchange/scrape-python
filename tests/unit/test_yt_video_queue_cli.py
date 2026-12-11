@@ -1128,4 +1128,4 @@ class TestRequeueCutoffEnvFile(unittest.TestCase):
         self.assertEqual(
             _CutoffSettings.model_config['env_file'], ENV_FILES,
         )
-        self.assertEqual(ENV_FILES[-1], '.env')
+        self.assertEqual(ENV_FILES[-1], '.env.host')

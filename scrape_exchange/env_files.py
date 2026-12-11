@@ -3,13 +3,13 @@
 A scraper host loads four layers, later files overriding earlier
 ones:
 
-1. ``.env.base``    fleet-wide settings, identical on every host.
-2. ``.env.secrets`` credentials and DSNs, normally identical on
+1. ``.env``         single-file fallback for a host that has not
+                    been split yet; every other layer overrides it.
+2. ``.env.base``    fleet-wide settings, identical on every host.
+3. ``.env.secrets`` credentials and DSNs, normally identical on
                     every host. Keep this file mode 0600.
-3. ``.env.host``    per-host capacity knobs, metrics ports and
+4. ``.env.host``    per-host capacity knobs, metrics ports and
                     host-side paths.
-4. ``.env``         single-file fallback and local developer
-                    override.
 
 Real environment variables override all four, and command line
 flags override those. A missing file is ignored, so a host only
@@ -26,10 +26,10 @@ from pathlib import Path
 REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 
 ENV_LAYERS: tuple[str, ...] = (
+    '.env',
     '.env.base',
     '.env.secrets',
     '.env.host',
-    '.env',
 )
 
 # Absolute paths first so the layers are found from any working
