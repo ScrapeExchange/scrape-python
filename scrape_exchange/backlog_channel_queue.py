@@ -53,7 +53,8 @@ _OVERSIZED_RESUME_WARNED: bool = False
 #: One attempt may take at most this long.
 COMMAND_TIMEOUT_SECONDS: float = 2.0
 
-#: Delays before the second, third and fourth read attempt.
+#: Delays before the second, third and fourth attempt of a read or of
+#: a retry-safe write.
 RETRY_DELAYS: tuple[float, ...] = (0.2, 0.4, 0.8)
 
 #: The back-pressure reply ``-BUSY store full`` carries no seconds.
@@ -104,12 +105,14 @@ class ChannelStoreFull(Exception):
 
 
 class ChannelServerUnavailable(Exception):
-    '''A mutating command failed to reach the server, or a read
-    failed after its retries. The caller fails the item and retries
-    it later; a mutating command is never re-sent.'''
+    '''A mutating command failed to reach the server, or a read or
+    retry-safe write failed after its retries. The caller fails the
+    item and retries it later; any other mutating command is never
+    re-sent.'''
 
 
-#: The single read/write split: reads are retried, writes never are.
+#: The single read/write split: reads are retried, writes are not,
+#: except those in ``RETRY_SAFE_WRITES``.
 COMMAND_IS_READ: dict[str, bool] = {
     'CHANNEL.GETSTATE': True,
     'CHANNEL.GETMETA': True,
@@ -153,6 +156,20 @@ WRITE_COMMANDS: frozenset[str] = frozenset(
     for command, is_read in COMMAND_IS_READ.items()
     if not is_read
 )
+
+#: Writes re-sent after a timeout or a lost connection, like reads.
+#: Such a failure leaves the client unsure whether the server applied
+#: the command; these are safe to send again:
+#:
+#: * ``ENQUEUE scheduled`` on a channel already queued is a no-op that
+#:   replies 1. The one exception: if a scraper pops the channel
+#:   between the attempts, the retry requeues it and ends that lease.
+#: * ``ENQUEUE new`` on a channel the first attempt created replies
+#:   ``known`` instead of ``enqueued``; the channel is queued either
+#:   way.
+#:
+#: ``POP`` is not: a re-sent POP leases a second batch.
+RETRY_SAFE_WRITES: frozenset[str] = frozenset({'CHANNEL.ENQUEUE'})
 
 _CONNECTION_ERRORS: tuple[type[BaseException], ...] = (
     ConnectionError,
@@ -338,11 +355,14 @@ class BacklogChannelScrapeQueue(ChannelScrapeQueue):
         *args: Any,
         read: bool | None = None,
     ) -> Any:
-        '''Run one command with the split's retry policy.'''
+        '''Run one command with the split's retry policy: reads and
+        retry-safe writes are re-sent after a timeout or a lost
+        connection, other writes are sent once.'''
         is_read: bool = (
             COMMAND_IS_READ[command] if read is None else read
         )
-        attempts: int = len(RETRY_DELAYS) + 1 if is_read else 1
+        retried: bool = is_read or command in RETRY_SAFE_WRITES
+        attempts: int = len(RETRY_DELAYS) + 1 if retried else 1
         last: BaseException | None = None
         attempt: int
         for attempt in range(attempts):
@@ -357,7 +377,7 @@ class BacklogChannelScrapeQueue(ChannelScrapeQueue):
                 kind: str = _error_kind(exc)
                 if kind == 'store_full':
                     raise ChannelStoreFull() from exc
-                if is_read and kind in ('scan_busy', 'connection'):
+                if retried and kind in ('scan_busy', 'connection'):
                     last = exc
                     continue
                 if kind == 'error':
