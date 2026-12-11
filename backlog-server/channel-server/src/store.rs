@@ -208,6 +208,18 @@ impl ScanView {
         }
     }
 
+    /// The due index's liveness rule: the record is still
+    /// soft-unavailable and still waiting for exactly *when*.
+    pub fn is_due(&self, id: ChannelId, when: u32) -> bool {
+        match self.get(id) {
+            Some(channel) => {
+                channel.rec.state == State::SoftUnavailable
+                    && channel.rec.next_retry == when
+            }
+            None => false,
+        }
+    }
+
     /// The number of partitions in the view.
     pub fn partitions(&self) -> usize {
         self.bases.len()
@@ -740,11 +752,34 @@ impl Store {
         leases: Vec<(ChannelId, u8, u32, u64)>,
         next_lease_token: u64,
     ) -> StoreResult<()> {
+        let last_lsn: u64 = self.checkpoint_lsn()?;
+        self.checkpoint_at(last_lsn, tiers, due, leases, next_lease_token)
+    }
+
+    /// Make every commit durable and return the last LSN: the point a
+    /// checkpoint captured now describes.
+    pub fn checkpoint_lsn(&mut self) -> StoreResult<u64> {
         // A Deferred commit may still be in the kernel's page cache;
         // checkpointing computes cuts from its LSN, so make it durable
         // before the manifest refers to it.
         self.sync_pending()?;
-        let last_lsn: u64 = self.wal.next_lsn().saturating_sub(1);
+        Ok(self.wal.next_lsn().saturating_sub(1))
+    }
+
+    /// [`Store::checkpoint`] for schedule cursors and leases captured
+    /// at *last_lsn* (from [`Store::checkpoint_lsn`]), possibly with
+    /// later commits since. The manifest's `sched_lsn` is *last_lsn*
+    /// and the WAL is kept from at most `last_lsn + 1`, so a restart
+    /// replays every schedule and lease change made after the capture.
+    pub fn checkpoint_at(
+        &mut self,
+        last_lsn: u64,
+        tiers: Vec<TierCursor>,
+        due: TierCursor,
+        leases: Vec<(ChannelId, u8, u32, u64)>,
+        next_lease_token: u64,
+    ) -> StoreResult<()> {
+        self.sync_pending()?;
         // A partition with no live or frozen changes has every one of
         // its entries in its base, so its cut moves up to the last LSN.
         // Without this a partition that never changes (and so is never
@@ -770,7 +805,7 @@ impl Store {
         self.manifest.next_lease_token = next_lease_token;
         self.manifest.wal_start = wal_start;
         self.manifest.sched_lsn = last_lsn;
-        self.next_lease_token = next_lease_token;
+        self.next_lease_token = self.next_lease_token.max(next_lease_token);
         manifest::write(&self.dir, &self.manifest)?;
         self.wal.truncate_before(wal_start)?;
         Ok(())

@@ -414,6 +414,65 @@ mod tests {
         r.shutdown().await.unwrap();
     }
 
+    /// A checkpoint rewrites the schedule files on a blocking thread:
+    /// while one is held mid-run the owner still answers commands, and
+    /// what they changed survives a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commands_served_while_checkpoint_runs() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut cfg: ServeConfig = test_cfg(d.path());
+        let (entered_tx, mut entered_rx) =
+            tokio::sync::mpsc::unbounded_channel();
+        let gate: Arc<BatchGate> = Arc::new(BatchGate {
+            entered: entered_tx,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        cfg.hooks = TestHooks {
+            checkpoint_gate: Some(Arc::clone(&gate)),
+            ..TestHooks::default()
+        };
+        let r: Running = start(cfg).await.unwrap();
+        let mut s: TcpStream = TcpStream::connect(r.addr).await.unwrap();
+        // The first checkpoint tick fires at once; hold its run.
+        entered_rx.recv().await.expect("a checkpoint began");
+        for index in 1..=5u128 {
+            let id: String = ChannelId(index).to_string();
+            let request: Vec<u8> =
+                cmd(&["CHANNEL.ENQUEUE", &id, "scheduled", "test", "0", "0"]);
+            let reply: Vec<u8> = tokio::time::timeout(
+                Duration::from_secs(2),
+                roundtrip(&mut s, &request),
+            )
+            .await
+            .expect("ENQUEUE waited for the checkpoint");
+            assert_eq!(reply, b":1\r\n");
+        }
+        gate.release.add_permits(1);
+        wait_metrics(
+            r.metrics_addr,
+            |body| {
+                body.contains("channel_checkpoint_run_seconds_count{} ")
+                    && !body
+                        .contains("channel_checkpoint_run_seconds_count{} 0")
+            },
+            "a finished checkpoint",
+        )
+        .await;
+        // Let every later checkpoint, and the shutdown's, run freely.
+        gate.release.add_permits(1_000);
+        drop(s);
+        r.shutdown().await.unwrap();
+
+        let r: Running = start(test_cfg(d.path())).await.unwrap();
+        wait_metrics(
+            r.metrics_addr,
+            |body| body.contains("channel_queued{tier=\"0\"} 5"),
+            "five queued channels after the restart",
+        )
+        .await;
+        r.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_reply_before_sync() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();

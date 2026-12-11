@@ -3708,3 +3708,105 @@ fn scan_page_sizes_must_be_positive() {
         assert!(err.contains("above 0"), "{err}");
     }
 }
+
+/// Every `*.tmp` file under *dir*, recursively.
+fn tmp_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path: std::path::PathBuf = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(tmp_files(&path));
+        } else if path.extension().is_some_and(|ext| ext == "tmp") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The server runs a checkpoint's file rewrite off the owner task, so
+/// commands keep changing the schedule and the leases between its
+/// begin and its finish. None of those changes may be lost on restart.
+#[test]
+fn background_checkpoint_keeps_changes_made_while_it_runs() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let before: ChannelId = ChannelId(1);
+    let popped: ChannelId = ChannelId(2);
+    let during: ChannelId = ChannelId(3);
+    let after_run: ChannelId = ChannelId(4);
+    {
+        let mut owner: Owner = owner(d.path());
+        for id in [before, popped] {
+            assert_eq!(
+                owner.handle(enqueue_scheduled(id, 0), NOW),
+                Value::Int(1)
+            );
+        }
+        let job: crate::owner::CheckpointJob =
+            owner.begin_checkpoint().unwrap();
+        assert_eq!(
+            owner.handle(enqueue_scheduled(during, 0), NOW),
+            Value::Int(1)
+        );
+        let leased: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 2, &[0], NOW);
+        assert_eq!(
+            leased.iter().map(|lease| lease.0).collect::<Vec<_>>(),
+            vec![before, popped]
+        );
+        assert_eq!(
+            owner.handle(
+                Request::Release {
+                    id: before,
+                    token: leased[0].2,
+                },
+                NOW,
+            ),
+            Value::Int(1)
+        );
+        let done: crate::owner::CheckpointDone = job.run().unwrap();
+        assert_eq!(
+            owner.handle(enqueue_scheduled(after_run, 0), NOW),
+            Value::Int(1)
+        );
+        assert!(owner.finish_checkpoint(done).unwrap());
+        assert!(tmp_files(d.path()).is_empty());
+    }
+    let mut owner: Owner = owner(d.path());
+    assert!(
+        owner.leases.is_leased(popped),
+        "a lease granted during the checkpoint was lost"
+    );
+    let mut queued: Vec<ChannelId> = pop(&mut owner, 10, &[0], NOW + 1)
+        .into_iter()
+        .map(|lease| lease.0)
+        .collect();
+    queued.sort();
+    assert_eq!(queued, vec![before, during, after_run]);
+}
+
+/// A checkpoint that finishes while a background one runs makes the
+/// background one stale: its finish must publish nothing and remove
+/// its temporary files.
+#[test]
+fn superseded_background_checkpoint_is_discarded() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let first: ChannelId = ChannelId(1);
+    let second: ChannelId = ChannelId(2);
+    {
+        let mut owner: Owner = owner(d.path());
+        owner.handle(enqueue_scheduled(first, 0), NOW);
+        let job: crate::owner::CheckpointJob =
+            owner.begin_checkpoint().unwrap();
+        owner.handle(enqueue_scheduled(second, 0), NOW);
+        owner.checkpoint().unwrap();
+        let done: crate::owner::CheckpointDone = job.run().unwrap();
+        assert!(!owner.finish_checkpoint(done).unwrap());
+        assert!(tmp_files(d.path()).is_empty());
+    }
+    let mut owner: Owner = owner(d.path());
+    let mut queued: Vec<ChannelId> = pop(&mut owner, 10, &[0], NOW + 1)
+        .into_iter()
+        .map(|lease| lease.0)
+        .collect();
+    queued.sort();
+    assert_eq!(queued, vec![first, second]);
+}

@@ -32,11 +32,12 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use backlog_core::fileformat::{FileKind, HEADER_LEN, Header, KeyType, MAGIC};
-use backlog_core::fsutil::{fsync_dir, write_atomic};
+use backlog_core::fsutil::fsync_dir;
 
 use crate::id::ChannelId;
 use crate::manifest::TierCursor;
@@ -175,6 +176,13 @@ impl TierState {
 pub struct Schedule {
     config: ScheduleConfig,
     tiers: Vec<TierState>,
+    /// The id of the last checkpoint job begun, naming its temporary
+    /// files.
+    next_job: u64,
+    /// Hour-file handles taken by a begun checkpoint whose finish has
+    /// not run. Every later job fsyncs them again, so a checkpoint
+    /// that finishes first still covers them.
+    unsynced: Vec<Arc<File>>,
 }
 
 impl Schedule {
@@ -218,7 +226,12 @@ impl Schedule {
             }
             tiers.push(state);
         }
-        Ok(Schedule { config, tiers })
+        Ok(Schedule {
+            config,
+            tiers,
+            next_job: 0,
+            unsynced: Vec::new(),
+        })
     }
 
     /// Append an entry: a non-zero `due` is clamped to *now* with the
@@ -469,61 +482,267 @@ impl Schedule {
     /// Rewrite each near segment with its live, still-wanted entries,
     /// fsync the hour files written since the last checkpoint, delete
     /// hour files behind the cursor and return the new cursors.
+    ///
+    /// This is [`Schedule::begin_checkpoint`],
+    /// [`ScheduleCheckpoint::run`] and [`Schedule::finish_checkpoint`]
+    /// in one call. The server runs the middle step on a blocking
+    /// thread instead, so the owner task is not held for it.
     pub fn checkpoint(
         &mut self,
         live: &mut dyn FnMut(ChannelId, u8, u32, u32) -> bool,
         leased: &dyn Fn(ChannelId) -> bool,
     ) -> io::Result<Vec<TierCursor>> {
-        let mut cursors: Vec<TierCursor> = Vec::with_capacity(self.tiers.len());
+        let job: ScheduleCheckpoint = self.begin_checkpoint()?;
+        let done: ScheduleCheckpointDone = job.run(live, leased)?;
+        self.finish_checkpoint(done)
+    }
+
+    /// Capture what a checkpoint needs, without reading or writing a
+    /// schedule file: each near segment's path and current length, a
+    /// copy of each heap's waiting entries and the hour-file handles
+    /// written since the last checkpoint.
+    ///
+    /// Entries appended to a near segment after this call lie past the
+    /// captured length; [`Schedule::finish_checkpoint`] copies them
+    /// into the rewritten segment.
+    pub fn begin_checkpoint(&mut self) -> io::Result<ScheduleCheckpoint> {
+        self.next_job = self.next_job.wrapping_add(1);
+        let job_id: u64 = self.next_job;
+        let mut tiers: Vec<TierJob> = Vec::with_capacity(self.tiers.len());
+        let mut taken: Vec<File> = Vec::new();
         for (tier, state) in self.tiers.iter_mut().enumerate() {
-            let tier_u8: u8 = u8::try_from(tier).unwrap_or(u8::MAX);
-            let on_disk: Vec<Entry3> =
-                read_entries(&state.near_path, FileKind::SchedNear)?;
-            let mut kept: Vec<Entry3> = Vec::with_capacity(on_disk.len());
-            let mut seen: HashSet<Entry3> =
-                HashSet::with_capacity(on_disk.len() + state.waiting.len());
-            for (due, id, seq) in on_disk {
-                let key: ChannelId = ChannelId(id);
-                let in_heap: bool =
-                    state.waiting.get(&key) == Some(&(due, seq));
-                if !in_heap && !leased(key) {
-                    continue;
+            let near_len: u64 = match fs::metadata(&state.near_path) {
+                Ok(meta) => meta.len(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+                Err(err) => return Err(err),
+            };
+            tiers.push(TierJob {
+                tier: u8::try_from(tier).unwrap_or(u8::MAX),
+                near_path: state.near_path.clone(),
+                near_len,
+                tmp_path: job_tmp_path(&state.near_path, job_id),
+                waiting: state.waiting.clone(),
+            });
+            taken.extend(std::mem::take(&mut state.hour_files).into_values());
+        }
+        self.unsynced.extend(taken.into_iter().map(Arc::new));
+        Ok(ScheduleCheckpoint {
+            tiers,
+            hour_files: self.unsynced.clone(),
+        })
+    }
+
+    /// Publish a checkpoint whose [`ScheduleCheckpoint::run`]
+    /// succeeded: append to each rewritten near segment the entries
+    /// added since [`Schedule::begin_checkpoint`], rename it over the
+    /// live one, delete the hour files behind the cursor and return
+    /// the cursors for the manifest.
+    ///
+    /// The caller must make sure no other checkpoint finished since
+    /// the matching begin; [`crate::owner::Owner`] does with its
+    /// checkpoint generation.
+    pub fn finish_checkpoint(
+        &mut self,
+        done: ScheduleCheckpointDone,
+    ) -> io::Result<Vec<TierCursor>> {
+        if done.tiers.len() != self.tiers.len() {
+            done.discard();
+            return Err(io::Error::other(
+                "checkpoint was taken with a different tier count",
+            ));
+        }
+        let mut cursors: Vec<TierCursor> = Vec::with_capacity(self.tiers.len());
+        let mut rest = done.tiers.into_iter();
+        for state in self.tiers.iter_mut() {
+            let tier: TierDone = rest.next().expect("tier counts match");
+            if let Err(err) = publish_near(state, &tier) {
+                let _ = fs::remove_file(&tier.tmp_path);
+                for left in rest {
+                    let _ = fs::remove_file(&left.tmp_path);
                 }
-                if !live(key, tier_u8, due, seq) {
-                    continue;
-                }
-                if seen.insert((due, id, seq)) {
-                    kept.push((due, id, seq));
-                }
+                return Err(err);
             }
-            // A requeued entry may live only in the heap.
-            for (&id, &(due, seq)) in &state.waiting {
-                if !live(id, tier_u8, due, seq) {
-                    continue;
-                }
-                if seen.insert((due, id.0, seq)) {
-                    kept.push((due, id.0, seq));
-                }
-            }
-            kept.sort_unstable();
-            // A tier that never had an entry has no directory yet.
-            if let Some(parent) = state.near_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            write_atomic(
-                &state.near_path,
-                &encode_file(FileKind::SchedNear, &kept),
-            )?;
-            state.near_handle = None;
-            for file in state.hour_files.values() {
-                file.sync_all()?;
-            }
-            state.hour_files.clear();
             remove_hour_files_before(state)?;
             cursors.push(state.cursor.clone());
         }
+        // Every handle the job fsynced was taken before its begin; the
+        // ones opened since are in `hour_files` again.
+        self.unsynced.clear();
         Ok(cursors)
     }
+}
+
+/// One tier's part of a [`ScheduleCheckpoint`].
+struct TierJob {
+    tier: u8,
+    near_path: PathBuf,
+    /// The near segment's length at begin; later appends are copied
+    /// over by [`Schedule::finish_checkpoint`].
+    near_len: u64,
+    /// Where the rewritten segment is written before the rename.
+    tmp_path: PathBuf,
+    /// The heap's waiting entries at begin.
+    waiting: HashMap<ChannelId, (u32, u32)>,
+}
+
+/// The file work of one checkpoint, built by
+/// [`Schedule::begin_checkpoint`] on the owner task and run with
+/// [`ScheduleCheckpoint::run`] anywhere, typically a blocking thread.
+pub struct ScheduleCheckpoint {
+    tiers: Vec<TierJob>,
+    /// Hour files to fsync: every handle written to before the begin
+    /// that no finished checkpoint has fsynced yet.
+    hour_files: Vec<Arc<File>>,
+}
+
+/// One rewritten near segment, waiting to be published.
+struct TierDone {
+    near_len: u64,
+    tmp_path: PathBuf,
+}
+
+/// What [`ScheduleCheckpoint::run`] hands to
+/// [`Schedule::finish_checkpoint`].
+pub struct ScheduleCheckpointDone {
+    tiers: Vec<TierDone>,
+}
+
+impl ScheduleCheckpointDone {
+    /// Delete the rewritten segments of a checkpoint that will not be
+    /// published.
+    pub fn discard(self) {
+        for tier in self.tiers {
+            let _ = fs::remove_file(&tier.tmp_path);
+        }
+    }
+}
+
+impl ScheduleCheckpoint {
+    /// Rewrite each near segment, as it was at begin, into a fsynced
+    /// temporary file holding the live entries that were either in the
+    /// heap or leased, and fsync the hour files.
+    pub fn run(
+        self,
+        live: &mut dyn FnMut(ChannelId, u8, u32, u32) -> bool,
+        leased: &dyn Fn(ChannelId) -> bool,
+    ) -> io::Result<ScheduleCheckpointDone> {
+        let mut out: Vec<TierDone> = Vec::with_capacity(self.tiers.len());
+        for job in &self.tiers {
+            match rewrite_near(job, live, leased) {
+                Ok(()) => out.push(TierDone {
+                    near_len: job.near_len,
+                    tmp_path: job.tmp_path.clone(),
+                }),
+                Err(err) => {
+                    let _ = fs::remove_file(&job.tmp_path);
+                    ScheduleCheckpointDone { tiers: out }.discard();
+                    return Err(err);
+                }
+            }
+        }
+        let done: ScheduleCheckpointDone =
+            ScheduleCheckpointDone { tiers: out };
+        for file in &self.hour_files {
+            if let Err(err) = file.sync_all() {
+                done.discard();
+                return Err(err);
+            }
+        }
+        Ok(done)
+    }
+}
+
+/// Write *job*'s rewritten near segment to its temporary path.
+fn rewrite_near(
+    job: &TierJob,
+    live: &mut dyn FnMut(ChannelId, u8, u32, u32) -> bool,
+    leased: &dyn Fn(ChannelId) -> bool,
+) -> io::Result<()> {
+    let on_disk: Vec<Entry3> =
+        read_entries_upto(&job.near_path, FileKind::SchedNear, job.near_len)?;
+    let mut kept: Vec<Entry3> = Vec::with_capacity(on_disk.len());
+    let mut seen: HashSet<Entry3> =
+        HashSet::with_capacity(on_disk.len() + job.waiting.len());
+    for (due, id, seq) in on_disk {
+        let key: ChannelId = ChannelId(id);
+        let in_heap: bool = job.waiting.get(&key) == Some(&(due, seq));
+        if !in_heap && !leased(key) {
+            continue;
+        }
+        if !live(key, job.tier, due, seq) {
+            continue;
+        }
+        if seen.insert((due, id, seq)) {
+            kept.push((due, id, seq));
+        }
+    }
+    // A requeued entry may live only in the heap.
+    for (&id, &(due, seq)) in &job.waiting {
+        if !live(id, job.tier, due, seq) {
+            continue;
+        }
+        if seen.insert((due, id.0, seq)) {
+            kept.push((due, id.0, seq));
+        }
+    }
+    kept.sort_unstable();
+    // A tier that never had an entry has no directory yet.
+    if let Some(parent) = job.tmp_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file: File = File::create(&job.tmp_path)?;
+    file.write_all(&encode_file(FileKind::SchedNear, &kept))?;
+    file.sync_all()
+}
+
+/// Append to *tier*'s rewritten segment the whole entries the live
+/// segment gained past the captured length, fsync it and rename it
+/// over the live segment. The append handle on the old file is
+/// dropped, so the next add reopens the new one.
+fn publish_near(state: &mut TierState, tier: &TierDone) -> io::Result<()> {
+    let from: u64 = tier.near_len.max(HEADER_LEN as u64);
+    let tail: Vec<u8> = read_tail(&state.near_path, from)?;
+    if !tail.is_empty() {
+        let mut file: File =
+            OpenOptions::new().append(true).open(&tier.tmp_path)?;
+        file.write_all(&tail)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tier.tmp_path, &state.near_path)?;
+    state.near_handle = None;
+    fsync_dir(state.near_path.parent().unwrap_or(Path::new(".")))
+}
+
+/// The whole entries of *path* from byte *from* on; a missing file or
+/// one no longer than *from* has none.
+fn read_tail(path: &Path, from: u64) -> io::Result<Vec<u8>> {
+    let mut file: File = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    let len: u64 = file.metadata()?.len();
+    if len <= from {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(from))?;
+    let mut tail: Vec<u8> =
+        Vec::with_capacity(usize::try_from(len - from).unwrap_or(0));
+    file.read_to_end(&mut tail)?;
+    tail.truncate(tail.len() / ENTRY_LEN * ENTRY_LEN);
+    Ok(tail)
+}
+
+/// The temporary path checkpoint job *job_id* rewrites *near* into.
+/// Distinct per job, so a synchronous checkpoint never writes over
+/// the file of one still running; the `.tmp` suffix lets a restart
+/// remove a leftover.
+fn job_tmp_path(near: &Path, job_id: u64) -> PathBuf {
+    let mut name: std::ffi::OsString = near.as_os_str().to_owned();
+    name.push(format!(".{job_id}.tmp"));
+    PathBuf::from(name)
 }
 
 /// Delete `sched/<tier>/<hour>.seg` files with `hour < cursor.hour`.
@@ -609,13 +828,23 @@ pub fn read_stats_entries(file: &StatsFile) -> Vec<Entry3> {
 /// Read a schedule file. A missing file is empty; a bad header is an
 /// error; a torn final entry is ignored.
 fn read_entries(path: &Path, kind: FileKind) -> io::Result<Vec<Entry3>> {
-    let bytes: Vec<u8> = match fs::read(path) {
+    read_entries_upto(path, kind, u64::MAX)
+}
+
+/// [`read_entries`] over at most the first *limit* bytes of *path*.
+fn read_entries_upto(
+    path: &Path,
+    kind: FileKind,
+    limit: u64,
+) -> io::Result<Vec<Entry3>> {
+    let mut bytes: Vec<u8> = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Ok(Vec::new());
         }
         Err(err) => return Err(err),
     };
+    bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     decode_entries(&bytes, kind).map_err(|err| {
         io::Error::new(err.kind(), format!("{}: {err}", path.display()))
     })
@@ -1034,5 +1263,100 @@ mod tests {
         let got: Vec<u128> = popped.iter().map(|(id, _)| id.0).collect();
         let want: Vec<u128> = expected.iter().map(|(_, id)| *id).collect();
         assert_eq!(got, want);
+    }
+
+    fn tmp_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path: PathBuf = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(tmp_files(&path));
+            } else if path.extension().is_some_and(|ext| ext == "tmp") {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn adds_during_background_checkpoint_survive() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let now: u32 = 100 * H;
+        let mut sched: Schedule = open(d.path(), now);
+        sched.add(0, id(1), now, 1, now).unwrap();
+        let job: ScheduleCheckpoint = sched.begin_checkpoint().unwrap();
+        // The owner keeps adding while the job runs elsewhere.
+        sched.add(0, id(2), now, 1, now).unwrap();
+        sched.add(0, id(3), now + 2 * H, 1, now).unwrap();
+        let done: ScheduleCheckpointDone =
+            job.run(&mut always_live, &never_leased).unwrap();
+        sched.add(0, id(4), now, 1, now).unwrap();
+        let cursors: Vec<TierCursor> = sched.finish_checkpoint(done).unwrap();
+        // After the finish adds go to the published segment.
+        sched.add(0, id(5), now, 1, now).unwrap();
+        assert!(tmp_files(d.path()).is_empty());
+
+        let mut reopened: Schedule =
+            Schedule::open(d.path(), &cursors, config(1), now).unwrap();
+        for n in [1, 2, 4, 5] {
+            assert!(reopened.in_heap(0, id(n)), "entry {n} was lost");
+        }
+        assert!(!reopened.in_heap(0, id(3)));
+        let mut popped: Vec<ChannelId> = reopened
+            .pop(&[0], 10, now + 2 * H, &mut always_live, &never_leased)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        popped.sort();
+        assert_eq!(popped, vec![id(1), id(2), id(3), id(4), id(5)]);
+    }
+
+    #[test]
+    fn hour_loaded_during_background_checkpoint_survives() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let now: u32 = 100 * H;
+        let mut sched: Schedule = open(d.path(), now);
+        sched.add(0, id(1), 101 * H + 5, 1, now).unwrap();
+        sched.add(0, id(2), 101 * H + 6, 1, now).unwrap();
+        sched.add(0, id(3), 102 * H + 5, 1, now).unwrap();
+        let job: ScheduleCheckpoint = sched.begin_checkpoint().unwrap();
+        // While the job runs the clock passes two hours: pop loads both
+        // hour files into the heap and appends them to the near
+        // segment, past the length the job captured.
+        let later: u32 = 102 * H + 10;
+        let popped: Vec<(ChannelId, u8)> =
+            sched.pop(&[0], 3, later, &mut always_live, &never_leased);
+        assert_eq!(popped.len(), 3);
+        let done: ScheduleCheckpointDone =
+            job.run(&mut always_live, &never_leased).unwrap();
+        let cursors: Vec<TierCursor> = sched.finish_checkpoint(done).unwrap();
+        assert_eq!(cursors[0].hour, 102);
+        let hour_101: PathBuf = d.path().join("sched/0/101.seg");
+        assert!(!hour_101.exists(), "the hour file behind the cursor stayed");
+
+        // Popped but not yet re-scheduled: a restart re-delivers them,
+        // which needs them in the near segment, as hour 101's file is
+        // gone and hour 102's is behind the cursor.
+        let reopened: Schedule =
+            Schedule::open(d.path(), &cursors, config(1), later).unwrap();
+        for n in [1, 2, 3] {
+            assert!(reopened.in_heap(0, id(n)), "entry {n} was lost");
+        }
+    }
+
+    #[test]
+    fn discarded_checkpoint_leaves_no_files() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let now: u32 = 100 * H;
+        let mut sched: Schedule =
+            Schedule::open(d.path(), &[], config(2), now).unwrap();
+        sched.add(0, id(1), now, 1, now).unwrap();
+        sched.add(1, id(2), now, 1, now).unwrap();
+        let job: ScheduleCheckpoint = sched.begin_checkpoint().unwrap();
+        let done: ScheduleCheckpointDone =
+            job.run(&mut always_live, &never_leased).unwrap();
+        assert_eq!(tmp_files(d.path()).len(), 2);
+        done.discard();
+        assert!(tmp_files(d.path()).is_empty());
     }
 }
