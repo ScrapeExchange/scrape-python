@@ -27,6 +27,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from scrape_exchange.channel_scrape_queue import (
     parse_channel_priority_queues,
 )
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.youtube.privacy import (
     ChannelSize,
@@ -67,7 +68,7 @@ class Check:
 
 class VerifySettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix='CHANNEL_VERIFY_', env_file='.env', extra='ignore',
+        env_prefix='CHANNEL_VERIFY_', env_file=ENV_FILES, extra='ignore',
         cli_parse_args=True, cli_kebab_case=True,
         cli_implicit_flags=True,
     )

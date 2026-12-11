@@ -93,6 +93,7 @@ from scrape_exchange.creator_queue import (
     parse_priority_queues,
     tier_for_subscriber_count,
 )
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.tiktok import (
@@ -163,7 +164,7 @@ class ResolveSettings(TikTokScraperSettings):
     '''CLI / env settings for the video-to-creator resolver.'''
 
     model_config = SettingsConfigDict(
-        env_file=str(Path(__file__).parent.parent / '.env'),
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         cli_parse_args=True,
         cli_implicit_flags=True,

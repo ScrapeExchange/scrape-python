@@ -40,10 +40,10 @@ limiter reads :data:`YT_RATE_LIMITS` once at module import
 so a config change requires a restart.
 '''
 
-from pathlib import Path
-
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from scrape_exchange.env_files import ENV_FILES
 
 
 class YouTubeRateLimitSettings(BaseSettings):
@@ -51,9 +51,7 @@ class YouTubeRateLimitSettings(BaseSettings):
     requests per minute. Loaded once at module import.'''
 
     model_config = SettingsConfigDict(
-        env_file=(
-            str(Path(__file__).parent.parent.parent / '.env'),
-        ),
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         extra='ignore',
     )

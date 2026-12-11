@@ -84,6 +84,7 @@ from scrape_exchange.creator_queue import (
     parse_priority_queues,
     tier_for_subscriber_count,
 )
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.metrics_server import start_metrics_server
@@ -118,7 +119,7 @@ class YtChannelQueueSettings(BaseSettings):
     # importable on its own and does not pull in
     # scraper-level config (proxies, etc.).
     model_config = SettingsConfigDict(
-        env_file='.env',
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         extra='ignore',
     )

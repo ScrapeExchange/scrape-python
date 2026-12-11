@@ -20,6 +20,7 @@ import httpx2 as httpx  # word-source fetches migrated to httpx2
 from pydantic import AliasChoices, Field
 from pydantic_settings import SettingsConfigDict
 
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.rate_limiter import RateLimiter, _BucketConfig
 from scrape_exchange.settings import ScraperSettings
@@ -191,10 +192,7 @@ class TikTokDiscoverSearchSettings(ScraperSettings):
     '''Settings for ``tt_discover_search.py``.'''
 
     model_config = SettingsConfigDict(
-        env_file=(
-            str(Path(__file__).parent.parent / '.env'),
-            '.env',
-        ),
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         cli_parse_args=True,
         cli_kebab_case=True,

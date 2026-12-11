@@ -40,6 +40,7 @@ from scrape_exchange.channel_state_reader import (
     channel_state_reader_from_settings,
 )
 from scrape_exchange.creator_queue import RedisCreatorQueue
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.youtube.privacy import parse_count
 from scrape_exchange.youtube.settings import (
     DEFAULT_CHANNEL_MIN_SUBSCRIBERS,
@@ -75,7 +76,7 @@ class PruneSettings(BaseSettings):
     '''Tool configuration; CLI flags > environment > .env > defaults.'''
 
     model_config = SettingsConfigDict(
-        env_file='.env',
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         extra='ignore',
         cli_parse_args=True,

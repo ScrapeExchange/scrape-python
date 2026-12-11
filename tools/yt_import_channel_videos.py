@@ -30,6 +30,7 @@ from pydantic_settings import (
 )
 
 from scrape_exchange.brotli import brotli_read
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.video_queue_factory import make_video_scrape_queue
 from scrape_exchange.video_scrape_queue import (
@@ -50,9 +51,7 @@ class ImportChannelVideosSettings(BaseSettings):
     '''CLI / env / .env settings for the import script.'''
 
     model_config = SettingsConfigDict(
-        env_file=str(
-            Path(__file__).parent.parent / '.env',
-        ),
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         cli_parse_args=True,
         cli_kebab_case=True,
