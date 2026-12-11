@@ -7,7 +7,7 @@
 # the local snapshot and prunes backups older than the keep window.
 #
 # Settings (from the environment or the env layers next to the
-# docker-compose files, see docs/operator/env-layering.md):
+# docker-compose files
 #   BACKLOG_PASSWORD          RESP password of the server
 #   BACKLOG_PORT              RESP port (default 6390)
 #   BACKLOG_QUEUE             queue to back up (default youtube:video)
