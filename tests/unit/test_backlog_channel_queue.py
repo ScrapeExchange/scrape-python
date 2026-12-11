@@ -18,6 +18,7 @@ import fakeredis.aioredis
 from scrape_exchange.backlog_channel_queue import (
     COMMAND_IS_READ,
     READ_COMMANDS,
+    RETRY_SAFE_WRITES,
     WRITE_COMMANDS,
     BacklogChannelScrapeQueue,
     ChannelServerUnavailable,
@@ -651,6 +652,61 @@ class TestErrors(_Base):
             with self.assertRaises(ChannelServerUnavailable):
                 await self.queue.get_state(f'i:{CID}')
         self.assertEqual(len(self.server.calls), 4)
+
+    def test_only_enqueue_is_a_retry_safe_write(self) -> None:
+        self.assertEqual(RETRY_SAFE_WRITES, {'CHANNEL.ENQUEUE'})
+        self.assertLessEqual(RETRY_SAFE_WRITES, WRITE_COMMANDS)
+
+    async def test_enqueue_scheduled_retried_on_timeout(self) -> None:
+        self.server.replies.extend([TimeoutError(), 1])
+        with patch(
+            'scrape_exchange.backlog_channel_queue.asyncio.sleep',
+            new=AsyncMock(),
+        ):
+            queued: bool = await self.queue.enqueue_scheduled(
+                CID, source='cli',
+            )
+        self.assertTrue(queued)
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertEqual(self.server.calls[0], self.server.calls[1])
+
+    async def test_enqueue_new_retried_on_disconnect(self) -> None:
+        self.server.replies.extend([ConnectionError('down'), 'known'])
+        with patch(
+            'scrape_exchange.backlog_channel_queue.asyncio.sleep',
+            new=AsyncMock(),
+        ):
+            reply: str = await self.queue.enqueue_new(
+                CID, source='cli',
+            )
+        # The first attempt may have landed: the retry then finds the
+        # channel known, which still means it is queued.
+        self.assertEqual(reply, 'known')
+        self.assertEqual(len(self.server.calls), 2)
+
+    async def test_enqueue_gives_up_after_retries(self) -> None:
+        self.server.replies.extend([TimeoutError()] * 4)
+        with patch(
+            'scrape_exchange.backlog_channel_queue.asyncio.sleep',
+            new=AsyncMock(),
+        ):
+            with self.assertRaises(ChannelServerUnavailable):
+                await self.queue.enqueue_scheduled(
+                    CID, source='cli',
+                )
+        self.assertEqual(len(self.server.calls), 4)
+
+    async def test_enqueue_err_is_not_retried(self) -> None:
+        self.server.replies.append(RuntimeError('-ERR bad tier'))
+        with self.assertRaises(RuntimeError):
+            await self.queue.enqueue_scheduled(CID, source='cli')
+        self.assertEqual(len(self.server.calls), 1)
+
+    async def test_enqueue_store_full_is_not_retried(self) -> None:
+        self.server.replies.append(RuntimeError('-BUSY store full'))
+        with self.assertRaises(ChannelStoreFull):
+            await self.queue.enqueue_scheduled(CID, source='cli')
+        self.assertEqual(len(self.server.calls), 1)
 
     async def test_read_err_is_not_retried(self) -> None:
         self.server.replies.append(

@@ -7,6 +7,7 @@
 //! add the replayed `Sched` entries and take the leases. The command
 //! layer ([`crate::commands`]) drives it.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,8 +17,10 @@ use crate::import::ImportState;
 use crate::leases::{self, Leases};
 use crate::manifest::{self, Manifest, TierCursor};
 use crate::record::{Flags, State};
-use crate::schedule::{Schedule, ScheduleConfig};
-use crate::store::{Store, StoreConfig, StoreError};
+use crate::schedule::{
+    Schedule, ScheduleCheckpoint, ScheduleCheckpointDone, ScheduleConfig,
+};
+use crate::store::{ScanView, Store, StoreConfig, StoreError};
 use crate::wal::Entry;
 
 /// Default lease timeout in seconds.
@@ -73,6 +76,10 @@ pub struct Owner {
     /// Set when a command changed state the cached INFO/metrics must
     /// pick up before their next periodic refresh.
     pub(crate) views_dirty: bool,
+    /// Bumped by every finished checkpoint and every reopen; a
+    /// checkpoint job only publishes when it is unchanged since its
+    /// begin.
+    checkpoint_generation: u64,
 }
 
 impl Owner {
@@ -144,6 +151,7 @@ impl Owner {
             store_config: *store_config,
             import: None,
             views_dirty: false,
+            checkpoint_generation: 0,
         })
     }
 
@@ -227,6 +235,8 @@ impl Owner {
         // group-commit mode.
         fresh.store.set_sync_mode(self.store.sync_mode());
         fresh.views_dirty = true;
+        fresh.checkpoint_generation =
+            self.checkpoint_generation.wrapping_add(1);
         *self = fresh;
         Ok(())
     }
@@ -239,34 +249,76 @@ impl Owner {
     /// Persist the schedule cursors, the due index, the lease table and
     /// the store manifest in one checkpoint: schedule first, then the
     /// store with the lease snapshot and token counter.
+    ///
+    /// This runs [`Owner::begin_checkpoint`], [`CheckpointJob::run`]
+    /// and [`Owner::finish_checkpoint`] back to back on the caller's
+    /// thread. The server's periodic checkpoints run the middle step
+    /// on a blocking thread instead.
     pub fn checkpoint(&mut self) -> Result<(), StoreError> {
-        let Owner {
-            store,
+        let job: CheckpointJob = self.begin_checkpoint()?;
+        let done: CheckpointDone = job.run().map_err(StoreError::Io)?;
+        self.finish_checkpoint(done).map(|_| ())
+    }
+
+    /// Capture a checkpoint at the current LSN: the schedule and due
+    /// index files to rewrite, the lease table and a read-only view of
+    /// the store to test entries against. Cheap: no schedule file is
+    /// read or written here.
+    pub fn begin_checkpoint(&mut self) -> Result<CheckpointJob, StoreError> {
+        let lsn: u64 = self.store.checkpoint_lsn()?;
+        let schedule: ScheduleCheckpoint =
+            self.schedule.begin_checkpoint().map_err(StoreError::Io)?;
+        let due: ScheduleCheckpoint =
+            self.due.begin_checkpoint().map_err(StoreError::Io)?;
+        Ok(CheckpointJob {
+            generation: self.checkpoint_generation,
+            lsn,
+            leases: self.leases.snapshot(),
+            next_lease_token: self.leases.next_token(),
             schedule,
             due,
-            leases,
-            ..
-        } = self;
-        let mut live = |id: ChannelId, _tier: u8, due: u32, seq: u32| {
-            record_is_live(store, id, due, seq)
-        };
-        let cursors = schedule
-            .checkpoint(&mut live, &|id| leases.is_leased(id))
-            .map_err(StoreError::Io)?;
-        let mut due_live = |id: ChannelId, _tier: u8, when: u32, _seq: u32| {
-            record_is_due(store, id, when)
-        };
-        let due_cursors = due
-            .checkpoint(&mut due_live, &|_| false)
-            .map_err(StoreError::Io)?;
-        let due_cursor: TierCursor =
-            due_cursors.into_iter().next().unwrap_or_default();
-        store.checkpoint(
+            view: self.store.scan_view(),
+        })
+    }
+
+    /// Publish a checkpoint whose job ran: the rewritten schedule
+    /// files, then the manifest at the job's LSN. Returns `false`, and
+    /// publishes nothing, when another checkpoint finished or the
+    /// owner was reopened after the job began: its files no longer
+    /// describe the live ones.
+    pub fn finish_checkpoint(
+        &mut self,
+        done: CheckpointDone,
+    ) -> Result<bool, StoreError> {
+        if done.generation != self.checkpoint_generation {
+            done.schedule.discard();
+            done.due.discard();
+            return Ok(false);
+        }
+        self.checkpoint_generation = self.checkpoint_generation.wrapping_add(1);
+        let cursors: Vec<TierCursor> =
+            match self.schedule.finish_checkpoint(done.schedule) {
+                Ok(cursors) => cursors,
+                Err(err) => {
+                    done.due.discard();
+                    return Err(StoreError::Io(err));
+                }
+            };
+        let due_cursor: TierCursor = self
+            .due
+            .finish_checkpoint(done.due)
+            .map_err(StoreError::Io)?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        self.store.checkpoint_at(
+            done.lsn,
             cursors,
             due_cursor,
-            leases.snapshot(),
-            leases.next_token(),
-        )
+            done.leases,
+            done.next_lease_token,
+        )?;
+        Ok(true)
     }
 
     /// Expire every lease due at or before *now*, requeueing the
@@ -281,18 +333,6 @@ impl Owner {
             &mut self.leases,
             now,
         )
-    }
-}
-
-/// The due index's liveness rule: the record is still soft-unavailable
-/// and still waiting for exactly this time.
-pub(crate) fn record_is_due(store: &Store, id: ChannelId, when: u32) -> bool {
-    match store.get(id) {
-        Some(channel) => {
-            channel.rec.state == State::SoftUnavailable
-                && channel.rec.next_retry == when
-        }
-        None => false,
     }
 }
 
@@ -313,5 +353,79 @@ pub(crate) fn record_is_live(
                 && channel.rec.sched_seq == seq
         }
         None => false,
+    }
+}
+
+/// The part of a checkpoint that runs off the owner task, built by
+/// [`Owner::begin_checkpoint`].
+pub struct CheckpointJob {
+    generation: u64,
+    lsn: u64,
+    leases: Vec<(ChannelId, u8, u32, u64)>,
+    next_lease_token: u64,
+    schedule: ScheduleCheckpoint,
+    due: ScheduleCheckpoint,
+    /// The store as of the begin. Holding it makes the owner copy a
+    /// partition's live delta on its next write, as a scan does.
+    view: ScanView,
+}
+
+impl CheckpointJob {
+    /// Rewrite the schedule and due-index files, testing each entry
+    /// against the store and lease table as they were at the begin.
+    pub fn run(self) -> std::io::Result<CheckpointDone> {
+        let CheckpointJob {
+            generation,
+            lsn,
+            leases,
+            next_lease_token,
+            schedule,
+            due,
+            view,
+        } = self;
+        let leased: HashSet<ChannelId> =
+            leases.iter().map(|lease| lease.0).collect();
+        let mut live = |id: ChannelId, _tier: u8, due: u32, seq: u32| {
+            view.is_live(id, due, seq)
+        };
+        let schedule: ScheduleCheckpointDone =
+            schedule.run(&mut live, &|id| leased.contains(&id))?;
+        let mut due_live = |id: ChannelId, _tier: u8, when: u32, _seq: u32| {
+            view.is_due(id, when)
+        };
+        let due: ScheduleCheckpointDone =
+            match due.run(&mut due_live, &|_| false) {
+                Ok(due) => due,
+                Err(err) => {
+                    schedule.discard();
+                    return Err(err);
+                }
+            };
+        Ok(CheckpointDone {
+            generation,
+            lsn,
+            leases,
+            next_lease_token,
+            schedule,
+            due,
+        })
+    }
+}
+
+/// A checkpoint job's result, for [`Owner::finish_checkpoint`].
+pub struct CheckpointDone {
+    generation: u64,
+    lsn: u64,
+    leases: Vec<(ChannelId, u8, u32, u64)>,
+    next_lease_token: u64,
+    schedule: ScheduleCheckpointDone,
+    due: ScheduleCheckpointDone,
+}
+
+impl CheckpointDone {
+    /// Delete the files of a checkpoint that will not be published.
+    pub fn discard(self) {
+        self.schedule.discard();
+        self.due.discard();
     }
 }

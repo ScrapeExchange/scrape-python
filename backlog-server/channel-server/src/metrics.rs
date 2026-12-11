@@ -16,6 +16,11 @@ use crate::record::State;
 
 const MERGE_BUCKETS: &[f64] =
     &[0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0];
+/// Checkpoint step durations: the owner-side finish should stay in
+/// the millisecond buckets, the background run may take seconds.
+const CHECKPOINT_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0,
+];
 /// Group-commit batch sizes: 1, then powers of two to the batch cap.
 const BATCH_BUCKETS: &[f64] =
     &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
@@ -75,6 +80,8 @@ fn write_inf_bucket(out: &mut String, name: &str, labels: &str, n: u64) {
 #[derive(Debug)]
 struct Counters {
     merge: Histogram,
+    checkpoint_run: Histogram,
+    checkpoint_finish: Histogram,
     batch: Histogram,
     skipped: BTreeMap<&'static str, u64>,
 }
@@ -85,6 +92,7 @@ struct Counters {
 pub struct ChannelMetrics {
     inner: Mutex<Counters>,
     merge_failures: AtomicU64,
+    checkpoint_failures: AtomicU64,
     scans_running: Arc<AtomicUsize>,
     fs_free_bytes: AtomicU64,
 }
@@ -100,10 +108,13 @@ impl ChannelMetrics {
         ChannelMetrics {
             inner: Mutex::new(Counters {
                 merge: Histogram::new(MERGE_BUCKETS),
+                checkpoint_run: Histogram::new(CHECKPOINT_BUCKETS),
+                checkpoint_finish: Histogram::new(CHECKPOINT_BUCKETS),
                 batch: Histogram::new(BATCH_BUCKETS),
                 skipped: BTreeMap::new(),
             }),
             merge_failures: AtomicU64::new(0),
+            checkpoint_failures: AtomicU64::new(0),
             scans_running: Arc::new(AtomicUsize::new(0)),
             fs_free_bytes: AtomicU64::new(0),
         }
@@ -126,6 +137,21 @@ impl ChannelMetrics {
     /// Record a finished merge's duration.
     pub fn observe_merge(&self, seconds: f64) {
         self.lock().merge.observe(seconds);
+    }
+
+    /// Record a checkpoint's background run (file rewrite) duration.
+    pub fn observe_checkpoint_run(&self, seconds: f64) {
+        self.lock().checkpoint_run.observe(seconds);
+    }
+
+    /// Record a checkpoint's owner-side finish (publish) duration.
+    pub fn observe_checkpoint_finish(&self, seconds: f64) {
+        self.lock().checkpoint_finish.observe(seconds);
+    }
+
+    /// Count a checkpoint that failed or was discarded.
+    pub fn checkpoint_failed(&self) {
+        self.checkpoint_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count a failed merge.
@@ -257,6 +283,17 @@ impl ChannelMetrics {
         );
         family(
             &mut out,
+            "channel_checkpoint_failures_total",
+            "counter",
+            "Checkpoints that failed and were retried",
+        );
+        let _ = writeln!(
+            out,
+            "channel_checkpoint_failures_total {}",
+            self.checkpoint_failures.load(Ordering::Relaxed)
+        );
+        family(
+            &mut out,
             "channel_merge_skipped_total",
             "counter",
             "Merges not started, by reason",
@@ -274,6 +311,25 @@ impl ChannelMetrics {
             "Duration of a partition merge",
         );
         g.merge.render(&mut out, "channel_merge_seconds", "");
+        family(
+            &mut out,
+            "channel_checkpoint_run_seconds",
+            "histogram",
+            "Duration of a checkpoint's background file rewrite",
+        );
+        g.checkpoint_run
+            .render(&mut out, "channel_checkpoint_run_seconds", "");
+        family(
+            &mut out,
+            "channel_checkpoint_finish_seconds",
+            "histogram",
+            "Time a checkpoint holds the owner task to publish",
+        );
+        g.checkpoint_finish.render(
+            &mut out,
+            "channel_checkpoint_finish_seconds",
+            "",
+        );
         family(
             &mut out,
             "channel_group_commit_batch",
@@ -386,6 +442,9 @@ mod tests {
         m.observe_merge(0.5);
         m.merge_failed();
         m.merge_skipped("reserve");
+        m.observe_checkpoint_run(1.5);
+        m.observe_checkpoint_finish(0.003);
+        m.checkpoint_failed();
         m.set_fs_free(5_000);
         m.scans_running().store(2, Ordering::Relaxed);
         let proc: ProcessStats = ProcessStats {
@@ -411,6 +470,13 @@ mod tests {
             s.contains("channel_merge_skipped_total{reason=\"reserve\"} 1")
         );
         assert!(s.contains("channel_merge_seconds_bucket{le=\"+Inf\"} 1"));
+        assert!(
+            s.contains("channel_checkpoint_run_seconds_bucket{le=\"2\"} 1")
+        );
+        assert!(s.contains(
+            "channel_checkpoint_finish_seconds_bucket{le=\"0.005\"} 1"
+        ));
+        assert!(s.contains("channel_checkpoint_failures_total 1"));
         assert!(s.contains("channel_group_commit_batch_count{} 2"));
         assert!(s.contains("channel_connections 1"));
         assert_eq!(s.matches("# TYPE channel_wal_bytes gauge").count(), 1);

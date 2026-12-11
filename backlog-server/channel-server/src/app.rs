@@ -32,7 +32,7 @@ use crate::backpressure::over_soft;
 use crate::commands::{Reply, Request, error_reply};
 use crate::merge;
 use crate::metrics::{ChannelMetrics, Snapshot, process_stats};
-use crate::owner::Owner;
+use crate::owner::{CheckpointDone, CheckpointJob, Owner};
 use crate::scan::{ScanJob, ScanOutcome};
 use crate::store::{MergeDone, SyncMode};
 
@@ -105,6 +105,9 @@ pub struct TestHooks {
     /// Hold a command batch before it is drained, so a test can queue
     /// many commands into one batch.
     pub batch_gate: Option<Arc<BatchGate>>,
+    /// Hold a checkpoint's background run before it starts, so a test
+    /// can show the owner serves commands while one is in flight.
+    pub checkpoint_gate: Option<Arc<BatchGate>>,
     /// Lease-expiry tick override.
     pub lease_tick: Option<Duration>,
     /// WAL rollover threshold override (tests make truncation
@@ -230,6 +233,7 @@ pub fn spawn_owner_with(
 ) -> (Arc<ChannelApp>, OwnerTask) {
     let (tx, mut rx) = mpsc::channel::<Command>(QUEUE_DEPTH);
     let (merge_tx, mut merge_rx) = mpsc::channel::<MergeResult>(4);
+    let (ckpt_tx, mut ckpt_rx) = mpsc::channel::<CheckpointResult>(1);
     let info: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let metrics_body: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let cached_info: Arc<Mutex<String>> = Arc::clone(&info);
@@ -263,6 +267,11 @@ pub fn spawn_owner_with(
         }
         let mut merge_task: Option<JoinHandle<()>> = None;
         let mut last_partition: Option<u8> = None;
+        // At most one checkpoint runs at a time; a tick or merge that
+        // asks for one while it runs sets `ckpt_wanted`, and the next
+        // starts when it finishes.
+        let mut ckpt_task: Option<JoinHandle<()>> = None;
+        let mut ckpt_wanted: bool = false;
         let mut stop: watch::Receiver<bool> = rt.stop.clone();
         loop {
             tokio::select! {
@@ -336,7 +345,9 @@ pub fn spawn_owner_with(
                     }
                 }
                 Some(done) = merge_rx.recv() => {
-                    finish_merge(&mut owner, &metrics, done);
+                    if finish_merge(&mut owner, &metrics, done) {
+                        ckpt_wanted = true;
+                    }
                     merge_task = None;
                     // Past the soft caps merges run back to back.
                     let caps = owner.config().caps;
@@ -353,6 +364,37 @@ pub fn spawn_owner_with(
                             &mut merge_task,
                             &merge_tx,
                             &mut backup_budget,
+                        );
+                    }
+                    if ckpt_wanted && ckpt_task.is_none() {
+                        start_checkpoint(
+                            &mut owner,
+                            &rt,
+                            &metrics,
+                            &mut ckpt_task,
+                            &mut ckpt_wanted,
+                            &ckpt_tx,
+                        );
+                    }
+                    refresh_views(
+                        &cached_info,
+                        &cached_metrics,
+                        &owner,
+                        &rt,
+                        expired_total,
+                    );
+                }
+                Some(done) = ckpt_rx.recv() => {
+                    ckpt_task = None;
+                    complete_checkpoint(&mut owner, &metrics, done);
+                    if ckpt_wanted {
+                        start_checkpoint(
+                            &mut owner,
+                            &rt,
+                            &metrics,
+                            &mut ckpt_task,
+                            &mut ckpt_wanted,
+                            &ckpt_tx,
                         );
                     }
                     refresh_views(
@@ -388,16 +430,17 @@ pub fn spawn_owner_with(
                     }
                 }
                 _ = ckpt_tick.tick() => {
-                    if let Err(err) = owner.checkpoint() {
-                        error!(error = %err, "checkpoint failed");
+                    ckpt_wanted = true;
+                    if ckpt_task.is_none() {
+                        start_checkpoint(
+                            &mut owner,
+                            &rt,
+                            &metrics,
+                            &mut ckpt_task,
+                            &mut ckpt_wanted,
+                            &ckpt_tx,
+                        );
                     }
-                    refresh_views(
-                        &cached_info,
-                        &cached_metrics,
-                        &owner,
-                        &rt,
-                        expired_total,
-                    );
                 }
                 _ = merge_tick.tick(), if merge_task.is_none() => {
                     start_merge(
@@ -413,12 +456,18 @@ pub fn spawn_owner_with(
                 _ = stop.changed() => break,
             }
         }
-        // Shut down: finish an in-flight merge, fsync everything and
-        // write the final checkpoint before returning.
+        // Shut down: finish an in-flight merge and checkpoint, fsync
+        // everything and write the final checkpoint before returning.
         if let Some(task) = merge_task.take() {
             let _ = task.await;
             while let Ok(done) = merge_rx.try_recv() {
                 finish_merge(&mut owner, &metrics, done);
+            }
+        }
+        if let Some(task) = ckpt_task.take() {
+            let _ = task.await;
+            while let Ok(done) = ckpt_rx.try_recv() {
+                complete_checkpoint(&mut owner, &metrics, done);
             }
         }
         if let Err(err) = owner.store.sync_pending() {
@@ -539,12 +588,14 @@ fn next_partition(dirty: &[u8], last: Option<u8>) -> Option<u8> {
     after.or_else(|| dirty.first().copied())
 }
 
-/// Publish a finished merge or undo its freeze, then checkpoint.
+/// Publish a finished merge or undo its freeze. Returns whether the
+/// merge was published, so the caller starts a checkpoint to truncate
+/// the WAL behind it.
 fn finish_merge(
     owner: &mut Owner,
     metrics: &ChannelMetrics,
     done: MergeResult,
-) {
+) -> bool {
     metrics.observe_merge(done.seconds);
     match done.outcome {
         Ok(merge_done) => match owner.store.publish(merge_done) {
@@ -552,9 +603,7 @@ fn finish_merge(
                 if let Err(err) = owner.store.sync_pending() {
                     fatal_sync(&err);
                 }
-                if let Err(err) = owner.checkpoint() {
-                    error!(error = %err, "checkpoint after merge failed");
-                }
+                return true;
             }
             Err(err) => {
                 metrics.merge_failed();
@@ -576,6 +625,91 @@ fn finish_merge(
             unfreeze(owner, done.partition);
         }
     }
+    false
+}
+
+/// A checkpoint job's outcome and how long it ran off the owner task.
+struct CheckpointResult {
+    outcome: std::io::Result<CheckpointDone>,
+    seconds: f64,
+}
+
+/// Begin a checkpoint on the owner task and run its file rewrite on
+/// the blocking pool, so commands keep being served meanwhile.
+fn start_checkpoint(
+    owner: &mut Owner,
+    rt: &OwnerRuntime,
+    metrics: &ChannelMetrics,
+    task: &mut Option<JoinHandle<()>>,
+    wanted: &mut bool,
+    tx: &mpsc::Sender<CheckpointResult>,
+) {
+    *wanted = false;
+    let job: CheckpointJob = match owner.begin_checkpoint() {
+        Ok(job) => job,
+        Err(err) => {
+            metrics.checkpoint_failed();
+            error!(error = %err, "checkpoint failed");
+            return;
+        }
+    };
+    let tx: mpsc::Sender<CheckpointResult> = tx.clone();
+    #[cfg(test)]
+    let gate: Option<Arc<BatchGate>> = rt.hooks.checkpoint_gate.clone();
+    #[cfg(not(test))]
+    let _ = rt;
+    *task = Some(tokio::spawn(async move {
+        let started: Instant = Instant::now();
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            if let Ok(permit) = gate.release.acquire().await {
+                permit.forget();
+            }
+        }
+        let joined = tokio::task::spawn_blocking(move || job.run()).await;
+        let outcome: std::io::Result<CheckpointDone> = match joined {
+            Ok(result) => result,
+            Err(err) => Err(std::io::Error::other(format!(
+                "checkpoint task panicked: {err}"
+            ))),
+        };
+        let _ = tx
+            .send(CheckpointResult {
+                outcome,
+                seconds: started.elapsed().as_secs_f64(),
+            })
+            .await;
+    }));
+}
+
+/// Publish a checkpoint whose background run finished.
+fn complete_checkpoint(
+    owner: &mut Owner,
+    metrics: &ChannelMetrics,
+    done: CheckpointResult,
+) {
+    metrics.observe_checkpoint_run(done.seconds);
+    let result: CheckpointDone = match done.outcome {
+        Ok(result) => result,
+        Err(err) => {
+            metrics.checkpoint_failed();
+            error!(error = %err, "checkpoint failed");
+            return;
+        }
+    };
+    let started: Instant = Instant::now();
+    match owner.finish_checkpoint(result) {
+        Ok(true) => {}
+        Ok(false) => {
+            info!("checkpoint superseded by a newer one; discarded");
+        }
+        Err(err) => {
+            metrics.checkpoint_failed();
+            error!(error = %err, "publishing checkpoint failed");
+        }
+    }
+    metrics.observe_checkpoint_finish(started.elapsed().as_secs_f64());
 }
 
 /// Put a failed merge's frozen delta back into the live one, unless

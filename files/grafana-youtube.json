@@ -22,6 +22,9 @@
             "kind": "DataQuery",
             "spec": {},
             "version": "v0"
+          },
+          "legacyOptions": {
+            "type": "dashboard"
           }
         }
       }
@@ -2433,7 +2436,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 135,
           "links": [],
           "title": "Backlog ops rate by op",
@@ -2547,7 +2549,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 136,
           "links": [],
           "title": "Backlog op duration p95",
@@ -2889,7 +2890,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 139,
           "links": [],
           "title": "Backlog fsync p99",
@@ -3158,7 +3158,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 140,
           "links": [],
           "title": "Backlog time since last compaction",
@@ -3386,7 +3385,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 142,
           "links": [],
           "title": "Backlog disk usage",
@@ -4858,8 +4856,8 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "sum by (instance) (rate(scrape_failures_total{reason=\"bot_detection\"}[5m]))",
-                        "legendFormat": "Bot detection: {{scraper}} {{instance}}",
+                        "expr": "sum by (proxy_ip,proxy_port) (topk(5, rate(scrape_failures_total{reason=\"bot_detection\"}[5m])))",
+                        "legendFormat": "Bot detection: {{proxy_ip}}:{{proxy_port}}",
                         "range": true
                       },
                       "version": "v0"
@@ -4872,7 +4870,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 169,
           "links": [],
           "title": "Bot detection",
@@ -5008,7 +5005,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 17,
           "links": [],
           "title": "scrape.exchange API request p50/p95 by method × status_class",
@@ -5180,7 +5176,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 19,
           "links": [],
           "title": "Queue sizes by entity",
@@ -5298,7 +5293,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 2,
           "links": [],
           "title": "Scrapes (1h) by entity",
@@ -5377,7 +5371,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 24,
           "links": [],
           "title": "RSS tier population",
@@ -5512,7 +5505,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 25,
           "links": [],
           "title": "RSS tier SLA — on-time vs overdue rate",
@@ -5630,7 +5622,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 26,
           "links": [],
           "title": "RSS: seconds since channel last processed",
@@ -5803,7 +5794,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 27,
           "links": [],
           "title": "RSS — orphans / no-feed-limit / circuit-breaker",
@@ -5919,7 +5909,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 29,
           "links": [],
           "title": "Rate-limit acquired requests by api",
@@ -6035,7 +6024,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 30,
           "links": [],
           "title": "Rate-limit sleep p95 by api",
@@ -6151,7 +6139,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 31,
           "links": [],
           "title": "Bucket tokens (per api)",
@@ -6267,7 +6254,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 32,
           "links": [],
           "title": "Global bucket tokens (per proxy)",
@@ -6875,7 +6861,6 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 7,
           "links": [],
           "title": "Scrapes per second by entity",
@@ -9032,7 +9017,7 @@
                     "axisBorderShow": false,
                     "axisCenteredZero": false,
                     "axisColorMode": "text",
-                    "axisLabel": "",
+                    "axisLabel": "per second",
                     "axisPlacement": "auto",
                     "barAlignment": 0,
                     "barWidthFactor": 0.6,
@@ -9077,7 +9062,24 @@
                   },
                   "unit": "short"
                 },
-                "overrides": []
+                "overrides": [
+                  {
+                    "matcher": {
+                      "id": "byName",
+                      "options": "deferred"
+                    },
+                    "properties": [
+                      {
+                        "id": "custom.axisPlacement",
+                        "value": "right"
+                      },
+                      {
+                        "id": "custom.axisLabel",
+                        "value": "deferred videos"
+                      }
+                    ]
+                  }
+                ]
               },
               "options": {
                 "legend": {
@@ -9119,7 +9121,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "sum(rate(redis_commands_total{service=\"scraper\"} [5m])) by (cmd)",
+                        "expr": "sum(rate(dragonfly_commands_total{instance=\"hws:6380\"}[5m])) by (cmd)",
                         "format": "time_series",
                         "interval": "",
                         "intervalFactor": 2,
@@ -9138,10 +9140,9 @@
               "transformations": []
             }
           },
-          "description": "",
           "id": 93,
           "links": [],
-          "title": "Redis: Total Commands / sec",
+          "title": "Dragonfly (scraper Redis): Total Commands / sec",
           "vizConfig": {
             "group": "timeseries",
             "kind": "VizConfig",
@@ -10092,7 +10093,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "sum by (state) (channel_state_count{job=~\"$job\",instance=~\"$instance\"})",
+                        "expr": "sum by (state) (channel_state_count{job=\"channel_server\"})",
                         "legendFormat": "{{state}}",
                         "range": true
                       },
@@ -10206,7 +10207,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "channel_queued{job=~\"$job\",instance=~\"$instance\"}",
+                        "expr": "channel_queued{job=\"channel_server\"}",
                         "legendFormat": "tier {{tier}}",
                         "range": true
                       },
@@ -10320,7 +10321,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "channel_leases{job=~\"$job\",instance=~\"$instance\"}",
+                        "expr": "channel_leases{job=\"channel_server\"}",
                         "legendFormat": "{{kind}}",
                         "range": true
                       },
@@ -10434,7 +10435,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "channel_near_heap{job=~\"$job\",instance=~\"$instance\"}",
+                        "expr": "channel_near_heap{job=\"channel_server\"}",
                         "legendFormat": "tier {{tier}}",
                         "range": true
                       },
@@ -10548,7 +10549,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "channel_delta_bytes{job=~\"$job\",instance=~\"$instance\"}",
+                        "expr": "channel_delta_bytes{job=\"channel_server\"}",
                         "legendFormat": "delta",
                         "range": true
                       },
@@ -10569,7 +10570,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "channel_delta_cap_bytes{job=~\"$job\",instance=~\"$instance\"}",
+                        "expr": "channel_delta_cap_bytes{job=\"channel_server\"}",
                         "legendFormat": "delta cap",
                         "range": true
                       },
@@ -10590,7 +10591,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "channel_wal_bytes{job=~\"$job\",instance=~\"$instance\"}",
+                        "expr": "channel_wal_bytes{job=\"channel_server\"}",
                         "legendFormat": "WAL",
                         "range": true
                       },
@@ -10611,7 +10612,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "channel_wal_cap_bytes{job=~\"$job\",instance=~\"$instance\"}",
+                        "expr": "channel_wal_cap_bytes{job=\"channel_server\"}",
                         "legendFormat": "WAL cap",
                         "range": true
                       },
@@ -10725,7 +10726,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "histogram_quantile(0.99, sum by (le) (rate(channel_merge_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[5m])))",
+                        "expr": "histogram_quantile(0.99, sum by (le) (rate(channel_merge_seconds_bucket{job=\"channel_server\"}[5m])))",
                         "legendFormat": "p99 merge",
                         "range": true
                       },
@@ -10746,7 +10747,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "sum(rate(channel_merge_failures_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
+                        "expr": "sum(rate(channel_merge_failures_total{job=\"channel_server\"}[5m]))",
                         "legendFormat": "failures/s",
                         "range": true
                       },
@@ -10860,7 +10861,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "sum(rate(channel_busy_replies_total{job=~\"$job\",instance=~\"$instance\"}[5m]))",
+                        "expr": "sum(rate(channel_busy_replies_total{job=\"channel_server\"}[5m]))",
                         "legendFormat": "busy/s",
                         "range": true
                       },
@@ -10974,7 +10975,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "channel_fs_free_bytes{job=~\"$job\",instance=~\"$instance\"}",
+                        "expr": "channel_fs_free_bytes{job=\"channel_server\"}",
                         "legendFormat": "free",
                         "range": true
                       },
@@ -11045,6 +11046,323 @@
                     ]
                   },
                   "unit": "bytes"
+                },
+                "overrides": []
+              },
+              "options": {
+                "legend": {
+                  "calcs": [
+                    "last",
+                    "max"
+                  ],
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true
+                },
+                "tooltip": {
+                  "hideZeros": false,
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              }
+            },
+            "version": "13.3.0"
+          }
+        }
+      },
+      "panel-180": {
+        "kind": "Panel",
+        "spec": {
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum(rate(channel_checkpoint_run_seconds_sum{job=\"channel_server\"}[5m])) / sum(rate(channel_checkpoint_run_seconds_count{job=\"channel_server\"}[5m]))",
+                        "legendFormat": "avg run (background)",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "A"
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "histogram_quantile(0.99, sum by (le) (rate(channel_checkpoint_run_seconds_bucket{job=\"channel_server\"}[5m])))",
+                        "legendFormat": "p99 run (background)",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "B"
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum(rate(channel_checkpoint_finish_seconds_sum{job=\"channel_server\"}[5m])) / sum(rate(channel_checkpoint_finish_seconds_count{job=\"channel_server\"}[5m]))",
+                        "legendFormat": "avg finish (owner held)",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "C"
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "histogram_quantile(0.99, sum by (le) (rate(channel_checkpoint_finish_seconds_bucket{job=\"channel_server\"}[5m])))",
+                        "legendFormat": "p99 finish (owner held)",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "D"
+                  }
+                }
+              ],
+              "queryOptions": {},
+              "transformations": []
+            }
+          },
+          "description": "Each checkpoint rewrites the schedule files on a blocking thread (run) and then holds the owner task briefly to publish them (finish). Commands wait only for the finish, so it must stay far below the 2 s client timeout (red dashed line); the run may take seconds. Averages are exact; p99 is interpolated from coarse buckets.",
+          "id": 180,
+          "links": [],
+          "title": "Checkpoint duration: background run vs owner hold",
+          "vizConfig": {
+            "group": "timeseries",
+            "kind": "VizConfig",
+            "spec": {
+              "fieldConfig": {
+                "defaults": {
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "axisBorderShow": false,
+                    "axisCenteredZero": false,
+                    "axisColorMode": "text",
+                    "axisLabel": "",
+                    "axisPlacement": "auto",
+                    "barAlignment": 0,
+                    "barWidthFactor": 0.6,
+                    "drawStyle": "line",
+                    "fillOpacity": 10,
+                    "gradientMode": "none",
+                    "hideFrom": {
+                      "legend": false,
+                      "tooltip": false,
+                      "viz": false
+                    },
+                    "insertNulls": false,
+                    "lineInterpolation": "linear",
+                    "lineWidth": 1,
+                    "pointSize": 5,
+                    "scaleDistribution": {
+                      "type": "log",
+                      "log": 10
+                    },
+                    "showPoints": "never",
+                    "showValues": false,
+                    "spanNulls": false,
+                    "stacking": {
+                      "group": "A",
+                      "mode": "none"
+                    },
+                    "thresholdsStyle": {
+                      "mode": "dashed"
+                    }
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "green",
+                        "value": 0
+                      },
+                      {
+                        "color": "red",
+                        "value": 2
+                      }
+                    ]
+                  },
+                  "unit": "s"
+                },
+                "overrides": []
+              },
+              "options": {
+                "legend": {
+                  "calcs": [
+                    "last",
+                    "max"
+                  ],
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true
+                },
+                "tooltip": {
+                  "hideZeros": false,
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              }
+            },
+            "version": "13.3.0"
+          }
+        }
+      },
+      "panel-181": {
+        "kind": "Panel",
+        "spec": {
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum(rate(channel_checkpoint_run_seconds_count{job=\"channel_server\"}[5m])) * 60",
+                        "legendFormat": "checkpoints/min",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "A"
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum(rate(channel_checkpoint_failures_total{job=\"channel_server\"}[5m])) * 60",
+                        "legendFormat": "failures/min",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "B"
+                  }
+                }
+              ],
+              "queryOptions": {},
+              "transformations": []
+            }
+          },
+          "description": "Checkpoints completed per minute (one per checkpoint interval plus one after each merge; about 2/min with the 60 s defaults) and checkpoints that failed and will be retried. A failing checkpoint stops WAL truncation, so channel_wal_bytes grows.",
+          "id": 181,
+          "links": [],
+          "title": "Checkpoints and failures per minute",
+          "vizConfig": {
+            "group": "timeseries",
+            "kind": "VizConfig",
+            "spec": {
+              "fieldConfig": {
+                "defaults": {
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "axisBorderShow": false,
+                    "axisCenteredZero": false,
+                    "axisColorMode": "text",
+                    "axisLabel": "per minute",
+                    "axisPlacement": "auto",
+                    "barAlignment": 0,
+                    "barWidthFactor": 0.6,
+                    "drawStyle": "line",
+                    "fillOpacity": 10,
+                    "gradientMode": "none",
+                    "hideFrom": {
+                      "legend": false,
+                      "tooltip": false,
+                      "viz": false
+                    },
+                    "insertNulls": false,
+                    "lineInterpolation": "linear",
+                    "lineWidth": 1,
+                    "pointSize": 5,
+                    "scaleDistribution": {
+                      "type": "linear"
+                    },
+                    "showPoints": "never",
+                    "showValues": false,
+                    "spanNulls": false,
+                    "stacking": {
+                      "group": "A",
+                      "mode": "none"
+                    },
+                    "thresholdsStyle": {
+                      "mode": "off"
+                    }
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "green",
+                        "value": 0
+                      }
+                    ]
+                  },
+                  "unit": "short"
                 },
                 "overrides": []
               },
@@ -11195,7 +11513,7 @@
                           "kind": "ElementReference",
                           "name": "panel-169"
                         },
-                        "height": 8,
+                        "height": 9,
                         "width": 12,
                         "x": 0,
                         "y": 0
@@ -11224,7 +11542,7 @@
                         "height": 9,
                         "width": 12,
                         "x": 0,
-                        "y": 8
+                        "y": 9
                       }
                     },
                     {
@@ -11250,7 +11568,7 @@
                         "height": 7,
                         "width": 12,
                         "x": 0,
-                        "y": 17
+                        "y": 18
                       }
                     },
                     {
@@ -12475,6 +12793,32 @@
                         "width": 12,
                         "x": 12,
                         "y": 24
+                      }
+                    },
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "panel-180"
+                        },
+                        "height": 8,
+                        "width": 12,
+                        "x": 0,
+                        "y": 32
+                      }
+                    },
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "panel-181"
+                        },
+                        "height": 8,
+                        "width": 12,
+                        "x": 12,
+                        "y": 32
                       }
                     }
                   ]
