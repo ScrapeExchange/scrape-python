@@ -4,23 +4,24 @@
 #   docker compose --env-file .env.secrets --env-file .env.host \
 #     -f docker-compose.yml -f docker-compose.<your-host>.yml up -d
 #
-# Settings come in layers (see scrape_exchange/env_files.py):
+# Settings come in layers, later overriding earlier (see
+# scrape_exchange/env_files.py):
+#   .env          single-file fallback for an unsplit host
 #   .env.base     fleet-wide settings, identical on every host
 #   .env.secrets  credentials and DSNs
 #   .env.host     capacity knobs and host-side paths
-#   .env          single-file fallback and local developer override
 # All services use the ghcr.io image. Host bind mounts belong in the
 # override file. The --env-file flags feed ${...} interpolation only;
 # the services below inject the same files into the containers.
 
 x-env-files: &env-files
+  - path: .env
+    required: false
   - path: .env.base
     required: false
   - path: .env.secrets
     required: false
   - path: .env.host
-    required: false
-  - path: .env
     required: false
 
 x-scraper-common: &scraper-common

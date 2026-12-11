@@ -179,13 +179,14 @@ fleet-wide change is edited once and copied everywhere:
 
 | File | Contents | Same on every host |
 | --- | --- | --- |
+| `.env` | single-file fallback for a host not yet split | no |
 | `.env.base` | fleet-wide settings, default for everything | yes |
 | `.env.secrets` | API credentials, DSNs, tokens (mode 0600) | yes |
 | `.env.host` | `*_NUM_PROCESSES`, `*_CONCURRENCY`, host paths | no |
-| `.env` | single-file fallback and local developer override | no |
 
-Later layers override earlier ones, and the real environment
-overrides all of them. Any layer may be absent, so adding one does not
+Files are loaded in the order of the table and later layers override
+earlier ones, so a leftover `.env` never overrides the split files.
+The real environment and command line flags override all of them. Any layer may be absent, so adding one does not
 break the single-file setup.
 
 Split an existing `.env` (it writes nothing until it has verified that

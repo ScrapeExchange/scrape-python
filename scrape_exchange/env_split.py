@@ -74,7 +74,7 @@ SECRET_KEY_EXACT: frozenset[str] = frozenset({
 
 BASE_HEADER: str = (
     '# Fleet-wide scraper settings: identical on every scraper host.\n'
-    '# Loaded first, so .env.secrets and .env.host override these.\n'
+    '# Loaded after .env; .env.secrets and .env.host override these.\n'
     '# Comments here document every setting the scrapers understand.\n'
 )
 
