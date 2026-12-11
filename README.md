@@ -171,6 +171,49 @@ The cleanup refuses until 14 days after the import (or after
 `--cutover-at`), because switching back after that loses every change
 made since the cutover.
 
+## Splitting settings across hosts
+
+One `.env` file is all a single host needs. When several hosts run the
+same scraper fleet, the settings can be layered instead, so a
+fleet-wide change is edited once and copied everywhere:
+
+| File | Contents | Same on every host |
+| --- | --- | --- |
+| `.env.base` | fleet-wide settings, default for everything | yes |
+| `.env.secrets` | API credentials, DSNs, tokens (mode 0600) | yes |
+| `.env.host` | `*_NUM_PROCESSES`, `*_CONCURRENCY`, host paths | no |
+| `.env` | single-file fallback and local developer override | no |
+
+Later layers override earlier ones, and the real environment
+overrides all of them. Any layer may be absent, so adding one does not
+break the single-file setup.
+
+Split an existing `.env` (it writes nothing until it has verified that
+the three files reproduce every setting):
+
+```bash
+uv run python tools/split_env.py --source .env --check   # classification
+uv run python tools/split_env.py --source .env           # write layers
+```
+
+Then edit `.env.host` to keep only this host's capacity knobs — see
+`.env.host.example` and `HARDWARE-SIZING.md` — and delete `.env`.
+Ship the canonical base to each host with:
+
+```bash
+scripts/push_env.sh <ssh-host> --restart
+```
+
+Compose reads the layers through `env_file` in `docker-compose.yml`;
+`${...}` interpolation in that file needs the same files passed
+explicitly:
+
+```bash
+docker compose --env-file .env.secrets --env-file .env.host up -d
+```
+
+`docs/operator/env-layering.md` has the per-host migration steps.
+
 ## Mapping host directories into containers
 
 By default the containers store scraped data inside the

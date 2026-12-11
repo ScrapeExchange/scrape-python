@@ -27,6 +27,8 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from scrape_exchange.env_files import ENV_FILES
+
 KEY_PREFIX: str = 'youtube:channel'
 
 # Redis set of channel IDs the channel re-check moved out of
@@ -930,7 +932,7 @@ class ChannelScrapeQueueSettings(BaseSettings):
     # consumed by ``yt_channel_queue.py`` (CLI) which has
     # no need for scraper-level config.
     model_config = SettingsConfigDict(
-        env_file='.env',
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         extra='ignore',
     )

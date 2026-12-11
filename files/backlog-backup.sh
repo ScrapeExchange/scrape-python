@@ -6,8 +6,8 @@
 # (hard-linking unchanged files against the previous backup), deletes
 # the local snapshot and prunes backups older than the keep window.
 #
-# Settings (from the environment or the .env file next to the
-# docker-compose files; see docs/operator/ for the runbook):
+# Settings (from the environment or the env layers next to the
+# docker-compose files, see docs/operator/env-layering.md):
 #   BACKLOG_PASSWORD          RESP password of the server
 #   BACKLOG_PORT              RESP port (default 6390)
 #   BACKLOG_QUEUE             queue to back up (default youtube:video)
@@ -33,13 +33,21 @@
 # checkpoint like after a crash.
 set -euo pipefail
 
-ENV_FILE="${ENV_FILE:-$(dirname "$0")/../.env}"
-if [[ -f "$ENV_FILE" ]]; then
-    set -a
-    # shellcheck disable=SC1090
-    . "$ENV_FILE"
-    set +a
-fi
+ENV_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# Layered settings, see docs/operator/env-layering.md. A missing layer
+# is skipped, so a host that still uses one .env file keeps working.
+for env_name in .env.base .env.secrets .env.host "${ENV_FILE:-.env}"; do
+    env_path=${env_name}
+    if [[ ${env_path} != /* ]]; then
+        env_path="${ENV_DIR}/${env_path}"
+    fi
+    if [[ -f ${env_path} ]]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "${env_path}"
+        set +a
+    fi
+done
 
 : "${BACKLOG_PASSWORD:?BACKLOG_PASSWORD is not set}"
 : "${BACKLOG_DATA_DIR_HOST:?BACKLOG_DATA_DIR_HOST is not set}"

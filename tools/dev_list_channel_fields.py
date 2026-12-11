@@ -31,6 +31,8 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from scrape_exchange.env_files import ENV_FILES
+
 REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 QUEUE_MODULE: Path = REPO_ROOT / 'scrape_exchange/channel_scrape_queue.py'
 SOURCE_DIRS: tuple[str, ...] = ('scrape_exchange', 'tools')
@@ -66,7 +68,7 @@ HASH_CALLS: frozenset[str] = frozenset({'hset', 'hsetnx', 'hincrby'})
 
 class FieldsSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix='YT_CHANNEL_FIELDS_', env_file='.env',
+        env_prefix='YT_CHANNEL_FIELDS_', env_file=ENV_FILES,
         extra='ignore', cli_parse_args=True, cli_kebab_case=True,
     )
 

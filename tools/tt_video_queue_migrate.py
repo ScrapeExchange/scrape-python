@@ -61,6 +61,7 @@ from pydantic_settings import (
 )
 
 from scrape_exchange.backlog_server_queue import normalize_reason
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.redis_client import (
     backlog_redis_from_url,
     redis_from_url,
@@ -96,7 +97,7 @@ _U64_MAX: int = 2**64 - 1
 
 class MigrateSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file='.env', extra='ignore', cli_parse_args=True,
+        env_file=ENV_FILES, extra='ignore', cli_parse_args=True,
         cli_kebab_case=True, cli_implicit_flags=True,
         hide_input_in_errors=True, populate_by_name=True,
     )
