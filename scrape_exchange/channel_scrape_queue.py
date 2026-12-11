@@ -7,24 +7,25 @@ FileChannelScrapeQueue is planned for v2.
 '''
 
 import enum
+import hashlib
 import json
 import logging
 import math
 import random
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Self
 
 import redis.asyncio as aioredis
+from prometheus_client import Counter
 from redis.exceptions import WatchError
 from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
-
 
 KEY_PREFIX: str = 'youtube:channel'
 
@@ -45,6 +46,39 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 # 10 per round trip without a COUNT hint, far too few for hashes with
 # millions of members.
 SCAN_PAGE_SIZE: int = 1000
+
+# A worker heals a scheduled member that was popped without channel
+# metadata, so drift left by older enqueue paths stays visible.
+CHANNEL_META_STATE_HEALED: Counter = Counter(
+    'channel_meta_state_healed_total',
+    'Scheduled channel members healed with missing state metadata.',
+)
+
+# Inventory keys are defined here rather than imported from another
+# module: channel_queue_reconcile imports this module (a cycle), and
+# youtube/derived_metadata pulls in HTTP and exchange-client code the
+# CLI and the worker must not depend on.
+KnownScope = Literal['queue', 'inventories']
+
+INVENTORY_KEYS: tuple[tuple[str, Literal['hash', 'set']], ...] = (
+    ('youtube:creator_map', 'hash'),
+    ('rss:youtube:creators', 'hash'),
+    ('rss:youtube:suppressed', 'hash'),
+    ('rss:youtube:tiers', 'hash'),
+    ('youtube:channel_country', 'hash'),
+    ('youtube:channel_no_country', 'hash'),
+    ('youtube:channels_with_category_counts', 'set'),
+)
+
+
+def _encoded_command_len(*parts: str) -> int:
+    '''RESP byte length of one command with *parts* arguments.'''
+    total: int = len(f'*{len(parts)}\r\n')
+    part: str
+    for part in parts:
+        total += len(f'${len(part)}\r\n')
+        total += len(part) + 2
+    return total
 
 # Channel meta field set (to a unix timestamp) once a scrape has paged
 # every video, short and live broadcast of the channel to the end.
@@ -549,6 +583,59 @@ end
 return members
 '''
 
+_PROMOTE_LUA: str = '''
+-- KEYS[1] = meta of the channel ID member
+-- KEYS[2] = meta of the unresolved handle member
+-- KEYS[3] = unresolved ZSET
+-- KEYS[4] = target scheduled tier ZSET
+-- KEYS[5..4+S] = every scheduled tier ZSET, tier 0 first
+-- KEYS[5+S..#KEYS] = every terminal-state hash
+-- ARGV[1] = channel ID member, ARGV[2] = handle member
+-- ARGV[3] = channel_id, ARGV[4] = canonical handle
+-- ARGV[5] = S, ARGV[6..] = carried field/value pairs
+local meta = KEYS[1]
+local old_meta = KEYS[2]
+local unresolved = KEYS[3]
+local target = KEYS[4]
+local member = ARGV[1]
+local old_member = ARGV[2]
+local channel_id = ARGV[3]
+local handle = ARGV[4]
+local tiers = tonumber(ARGV[5])
+
+redis.call('ZREM', unresolved, old_member)
+redis.call('DEL', old_meta)
+
+local function is_existing()
+    if redis.call('HEXISTS', meta, 'state') == 1 then
+        return true
+    end
+    for i = 5, 4 + tiers do
+        if redis.call('ZSCORE', KEYS[i], member) then
+            return true
+        end
+    end
+    for i = 5 + tiers, #KEYS do
+        if redis.call('HEXISTS', KEYS[i], member) == 1 then
+            return true
+        end
+    end
+    return false
+end
+
+if is_existing() then
+    redis.call('HSETNX', meta, 'handle', handle)
+    return 'existing'
+end
+redis.call('ZADD', target, 'NX', 0, member)
+redis.call('HSET', meta, 'channel_id', channel_id,
+           'handle', handle, 'state', 'scheduled')
+for i = 6, #ARGV, 2 do
+    redis.call('HSETNX', meta, ARGV[i], ARGV[i + 1])
+end
+return 'promoted'
+'''
+
 _REAP_LUA: str = '''
 -- KEYS[1] = soft_unavailable hash
 -- KEYS[2] = queue:scheduled:0 ZSET
@@ -707,6 +794,65 @@ redis.call('HSETNX', KEYS[1], 'state', ARGV[6])
 return 1
 '''
 
+
+_ADMIT_NEW_LUA: str = '''
+-- KEYS[1] = meta hash
+-- KEYS[2] = tier map hash
+-- KEYS[3] = target scheduled queue (tier 0)
+-- KEYS[4..3+S] = every scheduled queue, tier 0 first
+-- KEYS[4+S..#KEYS] = every terminal-state hash
+-- ARGV[1] = member, ARGV[2] = channel_id
+-- ARGV[3] = score, ARGV[4] = source, ARGV[5] = created_at
+-- ARGV[6] = initial state, ARGV[7] = S
+local function type_of(key)
+    local reply = redis.call('TYPE', key)
+    if type(reply) == 'table' then
+        return reply['ok']
+    end
+    return reply
+end
+
+local meta = KEYS[1]
+local target = KEYS[3]
+local member = ARGV[1]
+local channel_id = ARGV[2]
+local scheduled = ARGV[6]
+local tiers = tonumber(ARGV[7])
+
+local meta_type = type_of(meta)
+if meta_type ~= 'none' and meta_type ~= 'hash' then
+    return redis.error_reply('WRONGTYPE meta key is not a hash')
+end
+local target_type = type_of(target)
+if target_type ~= 'none' and target_type ~= 'zset' then
+    return redis.error_reply('WRONGTYPE tier queue is not a sorted set')
+end
+local state = redis.call('HGET', meta, 'state')
+if state then
+    return state
+end
+if redis.call('EXISTS', meta) == 1 then
+    return 'no_state'
+end
+for i = 4, 3 + tiers do
+    if redis.call('ZSCORE', KEYS[i], member) then
+        return 'orphan'
+    end
+end
+for i = 4 + tiers, #KEYS do
+    if redis.call('HEXISTS', KEYS[i], member) == 1 then
+        return 'orphan'
+    end
+end
+if redis.call('HEXISTS', KEYS[2], channel_id) == 1 then
+    return 'orphan'
+end
+redis.call('ZADD', target, 'NX', ARGV[3], member)
+redis.call('HSET', meta,
+    'channel_id', channel_id, 'source', ARGV[4],
+    'created_at', ARGV[5], 'state', scheduled)
+return 'new'
+'''
 
 _ENQUEUE_NEW_LUA: str = '''
 -- KEYS[1] = meta hash
@@ -982,7 +1128,7 @@ class ChannelScrapeQueue(ABC):
     @abstractmethod
     async def promote_to_scheduled(
         self, handle: str, channel_id: str,
-    ) -> None: ...
+    ) -> str: ...
 
     @abstractmethod
     async def update_tier(
@@ -1228,6 +1374,12 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         self._rng: random.Random = rng or random.Random()
         self._recount_script: Any = redis.register_script(
             _RECOUNT_LISTING_LUA,
+        )
+        self._promote_script: Any = redis.register_script(
+            _PROMOTE_LUA,
+        )
+        self._admit_script: Any = redis.register_script(
+            _ADMIT_NEW_LUA,
         )
 
     @property
@@ -1691,6 +1843,128 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
             await self.recount_listing(member)
         return outcome
 
+    def admission_request_bytes(self, channel_id: str) -> int:
+        '''RESP bytes one channel ID costs in a precheck or admission.
+
+        The larger of the seven precheck commands and the admission
+        script call, which sends 20 keys (19 unique) and the ARGV
+        list. The score, source and created_at arguments are sized
+        with one-character placeholders, so the batch record cap,
+        not this estimate, bounds the batches in practice.
+        '''
+        precheck: int = 0
+        key: str
+        kind: str
+        for key, kind in INVENTORY_KEYS:
+            command: str = 'HEXISTS' if kind == 'hash' else 'SISMEMBER'
+            precheck += _encoded_command_len(
+                command, key, channel_id,
+            )
+        member: str = f'i:{channel_id}'
+        tiers: list[str] = self._k_all_scheduled()
+        admit_keys: list[str] = self._admit_keys(member, tiers)
+        admission: int = _encoded_command_len(
+            'EVALSHA',
+            hashlib.sha1(_ADMIT_NEW_LUA.encode()).hexdigest(),
+            str(len(admit_keys)),
+            *admit_keys,
+            member, channel_id, '0', '', '0',
+            ChannelState.SCHEDULED.value,
+            str(len(tiers)),
+        )
+        return max(precheck, admission)
+
+    def _admit_keys(self, member: str, tiers: list[str]) -> list[str]:
+        '''The KEYS list of the admission script, in order.'''
+        return [
+            self._k_meta(member),
+            self._k_tiers(),
+            self._k_scheduled(0),
+            *tiers,
+            *self._k_terminal_states(),
+        ]
+
+    async def precheck_inventories(
+        self,
+        channel_ids: Sequence[str],
+    ) -> set[str]:
+        '''Return the channel IDs already present in any inventory.'''
+        hits: set[str] = set()
+        if not channel_ids:
+            return hits
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        key: str
+        kind: str
+        channel_id: str
+        for key, kind in INVENTORY_KEYS:
+            for channel_id in channel_ids:
+                if kind == 'hash':
+                    pipe.hexists(key, channel_id)
+                else:
+                    pipe.sismember(key, channel_id)
+        replies: list[Any] = await pipe.execute(
+            raise_on_error=True,
+        )
+        index: int = 0
+        for _key, _kind in INVENTORY_KEYS:
+            for channel_id in channel_ids:
+                if replies[index]:
+                    hits.add(channel_id)
+                index += 1
+        return hits
+
+    async def enqueue_new_many(
+        self,
+        channel_ids: Sequence[str],
+        *,
+        source: str,
+        priority: bool,
+    ) -> dict[str, str]:
+        '''Admit every channel ID the queue has never seen.
+
+        One Lua script call per unique ID, all in one pipeline, so a
+        batch is one round trip. The result maps each unique ID to
+        ``'new'``, a terminal or non-terminal state value, ``'no_state'``
+        or ``'orphan'``; only ``'new'`` writes anything.
+        '''
+        unique: list[str] = list(dict.fromkeys(channel_ids))
+        now: float = time.time()
+        score: str = '0' if priority else str(now)
+        created_at: str = str(int(now))
+        tiers: list[str] = self._k_all_scheduled()
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        channel_id: str
+        for channel_id in unique:
+            member: str = f'i:{channel_id}'
+            await self._admit_script(
+                keys=self._admit_keys(member, tiers),
+                args=[
+                    member,
+                    channel_id,
+                    score,
+                    source,
+                    created_at,
+                    ChannelState.SCHEDULED.value,
+                    str(len(tiers)),
+                ],
+                client=pipe,
+            )
+        results: list[Any] = await pipe.execute(
+            raise_on_error=True,
+        )
+        outcomes: dict[str, str] = {}
+        raw: Any
+        for index, channel_id in enumerate(unique):
+            raw = results[index]
+            outcomes[channel_id] = (
+                raw.decode() if isinstance(raw, bytes) else str(raw)
+            )
+        return outcomes
+
     async def pop_unresolved(
         self, batch: int,
     ) -> list[str]:
@@ -1705,7 +1979,18 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
 
     async def promote_to_scheduled(
         self, handle: str, channel_id: str,
-    ) -> None:
+    ) -> str:
+        '''Promote an unresolved handle onto its channel ID.
+
+        Returns ``'promoted'`` for a channel the queue has not seen
+        and ``'existing'`` for a channel ID that is already stateful,
+        already scheduled in a tier, or already in a terminal state.
+        An existing channel keeps its state, tier and score; only a
+        new one is scheduled, in the tier from the tier map. Fields
+        from the handle record are copied only into fields the channel
+        record does not already have. The unresolved member and its
+        metadata are removed in both cases.
+        '''
         if not channel_id.startswith('UC'):
             raise ValueError(
                 f'channel_id must start with UC: '
@@ -1726,36 +2011,34 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         fields: dict[str, str] = (
             await self._redis.hgetall(old_meta)
         )
-        fields['channel_id'] = channel_id
-        fields['handle'] = canonical
-        fields['state'] = ChannelState.SCHEDULED.value
-        pipe: aioredis.client.Pipeline = (
-            self._redis.pipeline(transaction=True)
-        )
-        # Fields that always reflect the new identity.
         forced: dict[str, str] = {
             'channel_id': channel_id,
             'handle': canonical,
             'state': ChannelState.SCHEDULED.value,
         }
-        # Old-meta fields we want to carry forward only
-        # if the destination doesn't already have them.
         carried: dict[str, str] = {
-            k: v for k, v in fields.items()
-            if k not in forced
+            key: value for key, value in fields.items()
+            if key not in forced
         }
-        pipe.zrem(self._k_unresolved(), old_member)
-        pipe.zadd(
+        keys: list[str] = [
+            new_meta, old_meta, self._k_unresolved(),
             self._k_scheduled(tier),
-            {new_member: 0.0},
-            nx=True,
-        )
-        pipe.hset(new_meta, mapping=forced)
+            *self._k_all_scheduled(),
+            *self._k_terminal_states(),
+        ]
+        args: list[str] = [
+            new_member, old_member, channel_id, canonical,
+            str(len(self._k_all_scheduled())),
+        ]
+        field: str
+        value: str
         for field, value in carried.items():
-            pipe.hsetnx(new_meta, field, value)
-        pipe.delete(old_meta)
-        await pipe.execute()
+            args.extend([field, value])
+        outcome: str = await self._promote_script(
+            keys=keys, args=args,
+        )
         await self.recount_listing(new_member)
+        return outcome
 
     async def pop_scheduled(
         self, batch: int, *, now: float,
@@ -1798,13 +2081,33 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
 
         Existing channels start with an initial-scrape baseline; their
         tenth successful refresh after rollout performs full enumeration.
+
+        The same transaction heals a popped member that lost its
+        metadata: ``state``, ``channel_id`` and ``created_at`` are
+        written with HSETNX, so a normal record is left untouched.
+        Without the state the scrape commit cannot reschedule the
+        channel.
         '''
         key: str = self._k_meta(f'i:{channel_id}')
         async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.hsetnx(
+                key, 'state', ChannelState.SCHEDULED.value,
+            )
+            pipe.hsetnx(key, 'channel_id', channel_id)
+            pipe.hsetnx(
+                key, 'created_at', str(int(time.time())),
+            )
             pipe.hsetnx(key, 'successful_scrapes', '1' if existing else '0')
             pipe.hsetnx(key, 'next_full_scrape', '11' if existing else '1')
             pipe.hmget(key, ['successful_scrapes', 'next_full_scrape'])
             results: list[Any] = await pipe.execute()
+        state_reply: int = int(results[0])
+        if state_reply == 1:
+            _LOGGER.warning(
+                f'Healed stateless scheduled channel member {channel_id}',
+                extra={'channel_id': channel_id},
+            )
+            CHANNEL_META_STATE_HEALED.inc()
         await self.recount_listing(f'i:{channel_id}')
         return ChannelScrapeProgress(
             successful_scrapes=int(results[-1][0]),
