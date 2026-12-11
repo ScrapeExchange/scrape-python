@@ -5,7 +5,7 @@ use uv for python package management
 use unittest for testing instead of pytest
 use pydantic-settings for environment variables and command line arguments
 use f-strings instead of strings with '%s %d'
-This is a public repository, so do not include any sensitive information in the code or in the commit messages. If you need to include sensitive information, please use environment variables or a secure vault. The only hostnames that should be mentioned in the code is localhost, scrape.exchange, appserver.scrape.exchange, www.scrape.exchange, files.scrape.exchange and api.scrape.exchange. IP addresses should not be mentioned in the code
+This is a public repository, so do not include any sensitive information in the code or in the commit messages. If you need to include sensitive information, please use environment variables or a secure vault. The only hostnames that should be mentioned in the code is localhost, scrape.exchange, appserver.scrape.exchange, www.scrape.exchange, files.scrape.exchange and api.scrape.exchange. IP addresses should not be mentioned in the code except for loopback addresses
 Do not make any changes until you have 95% confidence that the change is correct. Ask me follow-up questions until you reach that confidence level.
 Code layout: All unit tests under tests/unit, all integration tests under tests/integration.
 After writing database scripts (MongoDB, Postgres), always test with a dry-run or LIMIT/findOne query first to verify field names and null handling before running full operations.
