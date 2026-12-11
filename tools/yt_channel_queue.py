@@ -37,6 +37,7 @@ from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
+from scrape_exchange.env_files import ENV_FILES
 from httpx2 import Response
 
 from scrape_exchange.channel_queue_reconcile import (
@@ -118,7 +119,7 @@ class YtChannelQueueSettings(BaseSettings):
     # importable on its own and does not pull in
     # scraper-level config (proxies, etc.).
     model_config = SettingsConfigDict(
-        env_file='.env',
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         extra='ignore',
     )

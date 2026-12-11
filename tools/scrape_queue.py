@@ -25,6 +25,7 @@ from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
+from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.backlog_server_queue import BacklogServerUnsupported
 from scrape_exchange.onlyfans.settings import DEFAULT_PRIORITY_QUEUES
@@ -41,7 +42,7 @@ class QueueToolSettings(BaseSettings):
     '''Minimal env-driven config for the operator CLI.'''
 
     model_config = SettingsConfigDict(
-        env_file='.env',
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         extra='ignore',
     )

@@ -85,6 +85,7 @@ from typing import Any
 import httpx2
 from pydantic import AliasChoices, Field
 from pydantic_settings import SettingsConfigDict
+from scrape_exchange.env_files import ENV_FILES
 from redis.exceptions import RedisError
 
 from scrape_exchange.creator_queue import (
@@ -163,7 +164,7 @@ class ResolveSettings(TikTokScraperSettings):
     '''CLI / env settings for the video-to-creator resolver.'''
 
     model_config = SettingsConfigDict(
-        env_file=str(Path(__file__).parent.parent / '.env'),
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         cli_parse_args=True,
         cli_implicit_flags=True,

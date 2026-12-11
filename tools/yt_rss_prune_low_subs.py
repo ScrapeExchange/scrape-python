@@ -29,6 +29,7 @@ from typing import Any
 
 from pydantic import AliasChoices, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from scrape_exchange.env_files import ENV_FILES
 from redis.exceptions import RedisError
 
 from scrape_exchange.channel_scrape_queue import (
@@ -75,7 +76,7 @@ class PruneSettings(BaseSettings):
     '''Tool configuration; CLI flags > environment > .env > defaults.'''
 
     model_config = SettingsConfigDict(
-        env_file='.env',
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         extra='ignore',
         cli_parse_args=True,

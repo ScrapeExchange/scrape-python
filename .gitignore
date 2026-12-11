@@ -12,6 +12,10 @@ tests/collateral/local
 .env
 .env-dev
 .env-prod
+.env.base
+.env.secrets
+.env.host
+.env.bak
 
 *.swp
 

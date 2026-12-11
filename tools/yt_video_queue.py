@@ -30,6 +30,7 @@ from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
+from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.backlog_server_queue import (
     BacklogServerUnsupported,
@@ -72,7 +73,7 @@ _Handler = Callable[
 
 class YtVideoQueueSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file='.env',
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         populate_by_name=True,
         extra='ignore',
@@ -975,7 +976,7 @@ class _CutoffSettings(YouTubeVideoAgeSettings):
     '''Reads only the cutoff; the shared ``.env`` holds many other
     scraper settings, which are ignored here.'''
 
-    model_config = SettingsConfigDict(env_file='.env', extra='ignore')
+    model_config = SettingsConfigDict(env_file=ENV_FILES, extra='ignore')
 
 
 def _requeue_cutoff(ns: argparse.Namespace) -> date:

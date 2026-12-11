@@ -13,6 +13,7 @@ from typing import Literal
 import redis.asyncio as aioredis
 from pydantic import Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from scrape_exchange.env_files import ENV_FILES
 from redis.exceptions import RedisError
 
 from scrape_exchange.video_queue_retention import (
@@ -23,7 +24,7 @@ from scrape_exchange.video_queue_retention import (
 
 class RetentionSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file='.env', extra='ignore', cli_parse_args=True,
+        env_file=ENV_FILES, extra='ignore', cli_parse_args=True,
         cli_kebab_case=True, cli_implicit_flags=True,
         hide_input_in_errors=True,
     )

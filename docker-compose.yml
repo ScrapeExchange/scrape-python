@@ -9,7 +9,15 @@
 
 x-scraper-common: &scraper-common
   image: ghcr.io/scrapeexchange/scrape-python:latest
-  env_file: .env
+  env_file:
+    - path: .env
+      required: false
+    - path: .env.base
+      required: false
+    - path: .env.secrets
+      required: false
+    - path: .env.host
+      required: false
   environment:
     # Cap glibc malloc arenas. Scrapers run many worker threads
     # (thread-pool extract_info, to_thread I/O); each thread otherwise
@@ -66,7 +74,15 @@ services:
     build: ./backlog-server
     profiles: ["backlog"]
     container_name: backlog-server
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.base
+        required: false
+      - path: .env.secrets
+        required: false
+      - path: .env.host
+        required: false
     environment:
       BACKLOG_DATA_DIR: /data
     user: "1002:1002"
@@ -110,7 +126,15 @@ services:
     build: ./backlog-server
     profiles: ["backlog"]
     container_name: channel-server
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.base
+        required: false
+      - path: .env.secrets
+        required: false
+      - path: .env.host
+        required: false
     entrypoint: ["channel-server"]
     command: ["serve"]
     environment:

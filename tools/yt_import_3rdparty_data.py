@@ -100,6 +100,7 @@ import pyarrow.parquet as pq
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.settings import normalize_log_level
@@ -304,7 +305,7 @@ _KAGGLE_SLUG_RX: re.Pattern[str] = re.compile(
 
 class ImportKaggleTrendingSettings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=str(Path(__file__).parent.parent / '.env'),
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         cli_parse_args=True,
         cli_kebab_case=True,

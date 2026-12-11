@@ -62,6 +62,14 @@ cp .env-example .env
 # comments in .env-example for what each one does.
 ```
 
+   Instead of one `.env` you can split the settings over
+   `.env.base` (shared by all your hosts), `.env.secrets`
+   (credentials) and `.env.host` (overrides for this host). The
+   scrapers, the tools and docker-compose.yml read all four files if
+   they exist, in this order, with later files winning:
+   `.env`, `.env.base`, `.env.secrets`, `.env.host`. Environment
+   variables and command line flags override all of them.
+
 4. If you do not have a Redis instance running, you can uncomment the Redis section in docker-compose.yml to run a Redis container alongside the scrapers. If you have a Redis instance running on the host or on another machine, you can leave the Redis section commented out and set `REDIS_DSN` in your `.env` file to point at that instance.
 
 5. Copy docker-compose.override.yml-example to docker-compose.override.yml and edit it to map the host directories you created above into the containers.

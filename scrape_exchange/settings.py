@@ -13,6 +13,7 @@ from pydantic import (
     AliasChoices, Field, field_validator, model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.proxy_loader import (
     load_proxy_catalog, load_proxy_entries, set_active_catalog,
 )
@@ -46,10 +47,7 @@ class ScraperSettings(BaseSettings):
     '''
 
     model_config = SettingsConfigDict(
-        env_file=(
-            str(Path(__file__).parent.parent / '.env'),
-            '.env',
-        ),
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         cli_parse_args=True,
         cli_kebab_case=True,

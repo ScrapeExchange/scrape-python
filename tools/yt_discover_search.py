@@ -42,6 +42,7 @@ from innertube.errors import ResponseError as InnerTubeResponseError
 from prometheus_client import Counter, Gauge, Histogram
 from pydantic import AliasChoices, Field
 from pydantic_settings import CliPositionalArg, SettingsConfigDict
+from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeQueueSettings,
@@ -491,10 +492,7 @@ class DiscoverSearchSettings(ScraperSettings):
     '''Settings for ``yt_discover_search.py``.'''
 
     model_config = SettingsConfigDict(
-        env_file=(
-            str(Path(__file__).parent.parent / '.env'),
-            '.env',
-        ),
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         cli_parse_args=True,
         cli_kebab_case=True,

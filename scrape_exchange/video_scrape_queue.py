@@ -21,6 +21,7 @@ from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
 )
+from scrape_exchange.env_files import ENV_FILES
 
 from scrape_exchange.youtube.uploaded_video_ids import UploadedVideoIds
 
@@ -312,7 +313,7 @@ class VideoScrapeQueueSettings(BaseSettings):
     # tools/yt_rss_scrape.py (producer), neither of
     # which needs scraper-level config.
     model_config = SettingsConfigDict(
-        env_file='.env',
+        env_file=ENV_FILES,
         env_file_encoding='utf-8',
         extra='ignore',
     )
