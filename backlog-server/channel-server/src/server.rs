@@ -119,6 +119,7 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
         data_dir: cfg.data_dir.clone(),
         metrics,
         connection_limit: cfg.max_connections as u64,
+        scan_wait: Duration::from_secs(cfg.scan_wait_secs),
         free_space,
         stop: stop_rx.clone(),
         stop_tx: stop.clone(),

@@ -22,6 +22,10 @@ pub const DEFAULT_METRICS_LISTEN: &str = "127.0.0.1:9397";
 pub const DEFAULT_TIERS: u8 = 5;
 /// Default lease timeout in seconds.
 pub const DEFAULT_LEASE_TIMEOUT: u64 = 1_800;
+
+/// How long a scan may run before the connection layer gives up
+/// on it, unless `--scan-wait-secs` says otherwise.
+pub const DEFAULT_SCAN_WAIT_SECS: u64 = 30 * 60;
 /// Default merge scheduler period.
 pub const DEFAULT_MERGE_INTERVAL: u64 = 60;
 /// Default checkpoint period.
@@ -68,6 +72,16 @@ pub struct ServeConfig {
         default_value_t = DEFAULT_LEASE_TIMEOUT
     )]
     pub lease_timeout: u64,
+    /// How long `SCHEDSTATS` and the other scans may run before the
+    /// connection layer gives up on them. A schedule scan reads every
+    /// entry and looks up every record, so a store of tens of millions
+    /// of channels needs more than the 30-minute default.
+    #[arg(
+        long,
+        env = "CHANNEL_SERVER_SCAN_WAIT_SECS",
+        default_value_t = DEFAULT_SCAN_WAIT_SECS
+    )]
+    pub scan_wait_secs: u64,
     /// Delta hard cap in bytes.
     #[arg(
         long,

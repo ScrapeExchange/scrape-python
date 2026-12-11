@@ -51,14 +51,15 @@ const GROUP_COMMIT_MAX: usize = 256;
 /// [`ScanView`]: crate::store::ScanView
 const MAX_SCANS: usize = 4;
 
-/// How long a scan may run before the connection layer gives up on it.
+/// How long a scan may run before the connection layer gives up on
+/// it, when the caller does not say otherwise.
 ///
 /// A scan runs on a blocking thread rather than behind the owner, so
 /// it is not bounded by [`conn::OWNER_WAIT`]. `SCHEDSTATS` over the
-/// production schedule reads tens of millions of entries and needs
-/// many minutes; the bound is here so a wedged scan cannot hold a slot
-/// forever.
-const SCAN_WAIT: Duration = Duration::from_secs(30 * 60);
+/// production schedule reads tens of millions of entries and looks up
+/// every one of their records, which needs far more than the default;
+/// the bound is here so a wedged scan cannot hold a slot forever.
+const DEFAULT_SCAN_WAIT: Duration = Duration::from_secs(30 * 60);
 
 /// One command's argument vector, the flag that abandons the work
 /// behind it, and the channel its reply goes to.
@@ -155,6 +156,8 @@ pub struct OwnerRuntime {
     pub connection_limit: u64,
     /// Free-space reader.
     pub free_space: FreeSpace,
+    /// How long a scan may run before the connection layer gives up.
+    pub scan_wait: Duration,
     /// Stop signal; the server flips it on SIGTERM/SIGINT.
     pub stop: watch::Receiver<bool>,
     /// The sender for [`OwnerRuntime::stop`], kept alive so the owner
@@ -179,6 +182,7 @@ impl OwnerRuntime {
             data_dir: PathBuf::new(),
             metrics: Arc::new(ChannelMetrics::new()),
             connection_limit: 4_096,
+            scan_wait: DEFAULT_SCAN_WAIT,
             free_space: Arc::new(|_: &Path| u64::MAX),
             stop,
             stop_tx,
@@ -193,6 +197,8 @@ pub struct ChannelApp {
     tx: mpsc::Sender<Command>,
     info: Arc<Mutex<String>>,
     metrics: Arc<Mutex<String>>,
+    /// How long a scan may run before the connection layer gives up.
+    scan_wait: Duration,
 }
 
 /// The owner task's join handle, for a graceful shutdown.
@@ -228,6 +234,7 @@ pub fn spawn_owner_with(
     let metrics_body: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let cached_info: Arc<Mutex<String>> = Arc::clone(&info);
     let cached_metrics: Arc<Mutex<String>> = Arc::clone(&metrics_body);
+    let scan_wait: Duration = rt.scan_wait;
     let handle: JoinHandle<()> = tokio::spawn(async move {
         let mut owner: Owner = owner;
         // The server runs Deferred: one fsync per batch, not per
@@ -434,6 +441,7 @@ pub fn spawn_owner_with(
             tx,
             info,
             metrics: metrics_body,
+            scan_wait,
         }),
         OwnerTask { join: handle },
     )
@@ -741,7 +749,7 @@ impl AppHandler for ChannelApp {
 
     fn wait_timeout(&self, cmd: &[Vec<u8>]) -> Duration {
         if is_scan(cmd) {
-            SCAN_WAIT
+            self.scan_wait
         } else {
             conn::OWNER_WAIT
         }
@@ -783,6 +791,25 @@ mod tests {
             ..StoreConfig::default()
         };
         Owner::open(dir, &store_config, config, 1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_scan_waits_for_as_long_as_the_runtime_says() {
+        // SCHEDSTATS over tens of millions of entries needs well over
+        // the default; the wait is a startup setting, not a constant.
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let mut rt: OwnerRuntime = OwnerRuntime::standalone();
+        rt.scan_wait = Duration::from_secs(7_200);
+        let (app, task) = spawn_owner_with(owner, rt);
+        let scan: Vec<Vec<u8>> = vec![b"CHANNEL.SCHEDSTATS".to_vec()];
+        let pop: Vec<Vec<u8>> = vec![
+            b"CHANNEL.INFO".to_vec(),
+        ];
+        assert_eq!(app.wait_timeout(&scan), Duration::from_secs(7_200));
+        assert_eq!(app.wait_timeout(&pop), conn::OWNER_WAIT);
+        drop(app);
+        task.join.await.unwrap();
     }
 
     #[test]
