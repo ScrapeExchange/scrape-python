@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 from argparse import Namespace
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -65,12 +66,19 @@ def _dsn() -> str:
     return dsn
 
 
+def _iter_ids(count: int) -> Iterator[str]:
+    '''*count* distinct 24-character channel IDs, one at a time.'''
+    n: int
+    for n in range(count):
+        yield f'UC{n:022d}'
+
+
 def _ids(count: int) -> list[str]:
     '''*count* distinct 24-character channel IDs.'''
-    return [f'UC{n:022d}' for n in range(count)]
+    return list(_iter_ids(count))
 
 
-def _write(path: str, ids: list[str]) -> None:
+def _write(path: str, ids: Iterable[str]) -> None:
     with open(path, 'w', encoding='utf-8') as handle:
         handle.writelines(f'{cid}\n' for cid in ids)
 
@@ -104,15 +112,11 @@ def _command_stats(
     calls: int = 0
     weighted: float = 0.0
     name: str
-    line: str
-    for name, line in raw.items():
+    value: Any
+    for name, value in raw.items():
         if not name.startswith('cmdstat_'):
             continue
-        parts: dict[str, str] = dict(
-            piece.split('=', 1)
-            for piece in line.split(',')
-            if '=' in piece
-        )
+        parts: dict[str, str] = _stat_fields(value)
         count: int = int(parts.get('calls', '0'))
         per_call: float = float(parts.get('usec_per_call', '0'))
         calls += count
@@ -215,26 +219,33 @@ async def _scenario(
     )
 
 
+def _stat_fields(value: Any) -> dict[str, str]:
+    '''Fields of one commandstats entry.
+
+    redis-py parses ``INFO commandstats`` entries into dicts; a raw
+    ``calls=..,usec=..`` string is accepted too.
+    '''
+    if isinstance(value, dict):
+        return {str(key): str(item) for key, item in value.items()}
+    return dict(
+        piece.split('=', 1)
+        for piece in str(value or '').split(',')
+        if '=' in piece
+    )
+
+
 def _delta(
     before: dict[str, Any], after: dict[str, Any],
 ) -> dict[str, Any]:
     '''Per-commandstats string with calls and usec replaced by deltas.'''
     out: dict[str, Any] = {}
     name: str
-    line: str
-    for name, line in after.items():
+    value: Any
+    for name, value in after.items():
         if not name.startswith('cmdstat_'):
             continue
-        parts: dict[str, str] = dict(
-            piece.split('=', 1)
-            for piece in line.split(',')
-            if '=' in piece
-        )
-        old: dict[str, str] = dict(
-            piece.split('=', 1)
-            for piece in str(before.get(name, '')).split(',')
-            if '=' in piece
-        )
+        parts: dict[str, str] = _stat_fields(value)
+        old: dict[str, str] = _stat_fields(before.get(name))
         calls: int = int(parts.get('calls', '0')) - int(
             old.get('calls', '0'),
         )
@@ -257,7 +268,9 @@ async def _measure_rss(
     await _clear(redis)
     with tempfile.TemporaryDirectory() as directory:
         path: str = os.path.join(directory, 'ids.txt')
-        _write(path, _ids(count))
+        # Streamed, so the ID list does not count towards the
+        # runner's RSS.
+        _write(path, _iter_ids(count))
         await _run_new(queue, path)
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
