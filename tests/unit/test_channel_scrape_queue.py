@@ -1355,9 +1355,12 @@ class TestMarkSoftUnavailable(_RedisQueueTestBase):
         )
         self.assertEqual(state, 'hard_unavailable')
 
-    async def test_next_retry_at_one_day_later(
+    async def test_next_retry_a_week_later(
         self,
     ) -> None:
+        '''A no-content channel waits a week: these are the abandoned
+        and empty channels that otherwise eat a scrape slot every few
+        days.'''
         await self.queue.enqueue_scheduled(
             'UCa', source='cli',
         )
@@ -1371,10 +1374,9 @@ class TestMarkSoftUnavailable(_RedisQueueTestBase):
         )
         assert raw is not None
         decoded: dict[str, Any] = json.loads(raw)
-        self.assertGreaterEqual(
-            decoded['next_retry_at'],
-            before + 86400 - 1,
-        )
+        retry_at: float = decoded['next_retry_at']
+        self.assertGreaterEqual(retry_at, before + 7 * 86400 - 1)
+        self.assertLessEqual(retry_at, time.time() + 7 * 86400 + 1)
 
 
 class TestUnmark(_RedisQueueTestBase):
@@ -2773,12 +2775,13 @@ class TestParkedRecords(_RedisQueueTestBase):
             extra={'subscriber_count': '50'},
         )
         await self.queue.mark('i:UCb', state=ChannelState.LOW_SUBS)
-        entries: list[tuple[str, str | None]] = (
-            await self.queue.iter_parked(ChannelState.LOW_SUBS)
-        )
-        found: dict[str, dict] = {
-            member: json.loads(raw) for member, raw in entries
-        }
+        entries: list[tuple[str, dict[str, Any]]] = [
+            (member, record)
+            async for member, record in self.queue.iter_parked(
+                ChannelState.LOW_SUBS,
+            )
+        ]
+        found: dict[str, dict[str, Any]] = dict(entries)
         self.assertEqual(set(found), {'i:UCa', 'i:UCb'})
         self.assertEqual(found['i:UCa']['subscriber_count'], '50')
 

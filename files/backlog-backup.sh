@@ -106,3 +106,80 @@ for old in $(run_target "ls -1 '$dir'" \
         log "pruned $old"
     fi
 done
+
+# ── Channel state server ────────────────────────────────────────────
+# Optional: set CHANNEL_BACKUP_TARGET to snapshot channel-server too.
+# Its snapshot covers the whole store (every partition, the schedule and
+# the WAL), so CHANNEL.SNAPSHOT takes no queue argument.
+#
+#   CHANNEL_PASSWORD           RESP password (unset for loopback)
+#   CHANNEL_PORT               RESP port (default 6391)
+#   CHANNEL_DATA_DIR           data dir as the server sees it (default /data)
+#   CHANNEL_DATA_DIR_HOST      the same directory on this host
+#   CHANNEL_BACKUP_TARGET      rsync destination for the channel store
+#   CHANNEL_BACKUP_KEEP_DAYS   days of backups to keep (default KEEP_DAYS)
+#   CHANNEL_REDIS_CLI          default "docker exec channel-server redis-cli"
+#   CHANNEL_REMOVE_SNAPSHOT    default "docker exec channel-server rm -rf --"
+#
+# Runs in a subshell so its EXIT trap (which removes its own snapshot)
+# cannot replace the video store's.
+if [[ -n "${CHANNEL_BACKUP_TARGET:-}" ]]; then
+    (
+        : "${CHANNEL_DATA_DIR_HOST:?CHANNEL_DATA_DIR_HOST is not set}"
+        channel_port="${CHANNEL_PORT:-6391}"
+        channel_server_dir="${CHANNEL_DATA_DIR:-/data}"
+        channel_keep="${CHANNEL_BACKUP_KEEP_DAYS:-$KEEP_DAYS}"
+        read -r -a channel_cli <<< \
+            "${CHANNEL_REDIS_CLI:-docker exec channel-server redis-cli}"
+        read -r -a channel_remove <<< \
+            "${CHANNEL_REMOVE_SNAPSHOT:-docker exec channel-server rm -rf --}"
+
+        channel_snapshot="$(REDISCLI_AUTH="${CHANNEL_PASSWORD:-}" \
+            "${channel_cli[@]}" -p "$channel_port" --no-raw \
+            CHANNEL.SNAPSHOT | tr -d '"')"
+        case "$channel_snapshot" in
+            "$channel_server_dir"/snapshots/*) ;;
+            *)
+                log "channel snapshot failed: $channel_snapshot"
+                exit 1
+                ;;
+        esac
+        channel_relative="${channel_snapshot#"$channel_server_dir"/}"
+        channel_local="$CHANNEL_DATA_DIR_HOST/$channel_relative"
+        trap '"${channel_remove[@]}" "$channel_snapshot" \
+            || log "could not remove $channel_snapshot"' EXIT
+        log "channel snapshot $channel_local"
+
+        channel_today="$(date -u +%Y-%m-%d)"
+        channel_cutoff="$(date -u -d "-$channel_keep days" +%Y-%m-%d)"
+        if [[ "$CHANNEL_BACKUP_TARGET" == *:* ]]; then
+            channel_host="${CHANNEL_BACKUP_TARGET%%:*}"
+            channel_dir="${CHANNEL_BACKUP_TARGET#*:}"
+            # Arguments are built locally on purpose.
+            # shellcheck disable=SC2029
+            channel_target() { ssh "$channel_host" "$@"; }
+        else
+            channel_dir="$CHANNEL_BACKUP_TARGET"
+            channel_target() { bash -c "$*"; }
+        fi
+        channel_target "mkdir -p '$channel_dir'"
+        channel_previous="$(channel_target "ls -1 '$channel_dir'" \
+            | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
+            | grep -v "^$channel_today\$" | sort | tail -n 1 || true)"
+        channel_link=()
+        if [[ -n "$channel_previous" ]]; then
+            channel_link=(--link-dest="../$channel_previous")
+        fi
+        rsync -a --delete "${channel_link[@]}" "$channel_local/" \
+            "$CHANNEL_BACKUP_TARGET/$channel_today/"
+        log "channel backup copied to $CHANNEL_BACKUP_TARGET/$channel_today"
+
+        for channel_old in $(channel_target "ls -1 '$channel_dir'" \
+            | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort); do
+            if [[ "$channel_old" < "$channel_cutoff" ]]; then
+                channel_target "rm -rf -- '$channel_dir/$channel_old'"
+                log "pruned channel backup $channel_old"
+            fi
+        done
+    )
+fi

@@ -20,9 +20,11 @@ import resource
 import shutil
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from random import shuffle
+from typing import Any
 
 import aiofiles
 import httpx2 as httpx  # exchange API traffic runs on httpx2 (HTTP/2)
@@ -30,6 +32,10 @@ import redis.asyncio as aioredis
 from prometheus_client import Counter, Gauge
 from pydantic import AliasChoices, Field, field_validator
 
+from scrape_exchange.backlog_channel_queue import (
+    ChannelServerUnavailable,
+    ChannelStoreFull,
+)
 from scrape_exchange.channel_list_parsing import (
     dedupe_preserving_case,
     parse_channel_handle,
@@ -39,9 +45,11 @@ from scrape_exchange.channel_scrape_queue import (
     LISTING_STATUSES,
     VIDEO_IDS_ENUMERATED_FIELD,
     ChannelScrapeProgress,
+    ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
     ChannelState,
     RedisChannelScrapeQueue,
+    channel_queue_from_settings,
     parse_channel_priority_queues,
     parse_channel_priority_weights,
 )
@@ -72,6 +80,7 @@ from scrape_exchange.redis_claim import RedisClaim
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.scraper_metrics import (
     METRIC_SCRAPE_FAILURES,
+    METRIC_WORKER_SLEEP_SECONDS,
     observe_scrape,
 )
 from scrape_exchange.scraper_metrics import (
@@ -480,7 +489,17 @@ class ChannelSettings(YouTubeScraperSettings):
         ),
     )
     channel_unavailable_soft_retry_seconds: int = Field(
-        default=3 * 86400,
+        default=7 * 86400,
+        validation_alias=AliasChoices(
+            'CHANNEL_UNAVAILABLE_SOFT_RETRY_SECONDS',
+            'channel_unavailable_soft_retry_seconds',
+        ),
+        description=(
+            'Delay before retrying a channel whose scrape found no '
+            'content. Most of these are abandoned or empty channels, so '
+            'a retry costs a scrape slot whenever it comes due; a week '
+            'keeps them out of the way without giving up on them.'
+        ),
     )
     channel_partial_retry_seconds: int = Field(
         default=6 * 3600,
@@ -752,7 +771,7 @@ def _build_identity_maps(
 def _build_channel_queue(
     settings: ChannelSettings,
     redis_client: aioredis.Redis,
-) -> RedisChannelScrapeQueue:
+) -> ChannelScrapeQueue:
     '''The channel scrape queue, configured from *settings*.'''
 
     queue_settings: ChannelScrapeQueueSettings = (
@@ -813,7 +832,9 @@ def _build_channel_queue(
             ),
         )
     )
-    return RedisChannelScrapeQueue(redis_client, queue_settings)
+    return channel_queue_from_settings(
+        queue_settings, redis_client,
+    )
 
 
 async def _run_worker(
@@ -1700,6 +1721,138 @@ async def _report_scrape_worker_progress(
         )
 
 
+#: How often a long listing renews its scrape lease.
+LEASE_HEARTBEAT_SECONDS: float = 300.0
+
+#: A completion that keeps hitting a full store is abandoned after
+#: this long; the channel's lease then expires and it is retried.
+STORE_FULL_COMPLETION_CAP_SECONDS: float = 3600.0
+
+
+@asynccontextmanager
+async def _lease_heartbeat(
+    queue: ChannelScrapeQueue,
+    channel_id: str,
+    *,
+    interval: float = LEASE_HEARTBEAT_SECONDS,
+) -> AsyncIterator[None]:
+    '''Renew the scrape lease every *interval* seconds while a listing
+    runs, and stop as soon as the listing ends (cancelled on exit).
+
+    The channel-server gives a popped channel a lease; a listing that
+    takes hours must keep touching it or another worker may take the
+    channel. The Redis backend has no leases and answers ``True``.
+    '''
+
+    async def beat() -> None:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                renewed: bool = await queue.touch(channel_id)
+            except Exception:
+                logging.warning(
+                    'Could not renew the channel scrape lease',
+                    exc_info=True,
+                    extra={'channel_id': channel_id},
+                )
+                continue
+            if not renewed:
+                logging.info(
+                    'Channel scrape lease was lost',
+                    extra={'channel_id': channel_id},
+                )
+                return
+
+    task: asyncio.Task[None] = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def _worker_sleep(seconds: float, *, worker_index: int) -> None:
+    '''Sleep, publishing the delay in ``worker_sleep_seconds`` (0 while
+    the worker is active).'''
+    gauge = METRIC_WORKER_SLEEP_SECONDS.labels(
+        platform='youtube', scraper='channel_scraper',
+        worker_id=str(worker_index),
+    )
+    gauge.set(seconds)
+    try:
+        await asyncio.sleep(seconds)
+    finally:
+        gauge.set(0)
+
+
+async def _complete_scrape(
+    queue: ChannelScrapeQueue,
+    channel_id: str,
+    *,
+    worker_index: int = 0,
+    **kwargs: Any,
+) -> tuple[bool | None, bool]:
+    '''Commit a finished scrape's progress and reschedule.
+
+    Only a full store is retried, for up to an hour in total. A lost
+    connection is logged and abandoned: completion is a mutating
+    command, so it must never be re-sent; the channel's lease expires
+    and the channel is scraped again.
+
+    :returns: the backend's committed flag and whether the completion
+        was abandoned
+    '''
+    deadline: float = (
+        time.monotonic() + STORE_FULL_COMPLETION_CAP_SECONDS
+    )
+    while True:
+        try:
+            committed: bool | None = await queue.update_tier(
+                channel_id, **kwargs,
+            )
+            return committed, False
+        except ChannelStoreFull as exc:
+            remaining: float = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            delay: float = min(
+                max(float(exc.retry_after), 0.05), remaining,
+            )
+            logging.warning(
+                'Channel store full; retrying scrape completion',
+                extra={
+                    'channel_id': channel_id,
+                    'failure_reason': 'store_full',
+                    'retry_after': delay,
+                },
+            )
+            await _worker_sleep(delay, worker_index=worker_index)
+        except ChannelServerUnavailable:
+            logging.warning(
+                'Channel server unavailable during completion; leaving '
+                'the channel to its lease timeout',
+                exc_info=True,
+                extra={
+                    'channel_id': channel_id,
+                    'failure_reason': 'server_unavailable',
+                },
+            )
+            CHANNEL_SCRAPE_OUTCOMES.labels(
+                outcome='server_unavailable',
+            ).inc()
+            return None, True
+    logging.warning(
+        'Channel store full for an hour; abandoning scrape completion',
+        extra={
+            'channel_id': channel_id,
+            'failure_reason': 'store_full',
+        },
+    )
+    CHANNEL_SCRAPE_OUTCOMES.labels(outcome='store_full').inc()
+    return None, True
+
+
 async def _scrape_scheduled_worker(
     *,
     worker_index: int,
@@ -1724,6 +1877,19 @@ async def _scrape_scheduled_worker(
             )
         except asyncio.CancelledError:
             raise
+        except ChannelStoreFull as exc:
+            delay: float = max(float(exc.retry_after), 0.01)
+            logging.warning(
+                'Channel store full; worker backing off',
+                extra={
+                    'worker_index': worker_index,
+                    'failure_reason': 'store_full',
+                    'retry_after': delay,
+                },
+            )
+            CHANNEL_SCRAPE_OUTCOMES.labels(outcome='store_full').inc()
+            await _worker_sleep(delay, worker_index=worker_index)
+            continue
         except Exception:
             logging.warning(
                 'scheduled channel pop failed',
@@ -1754,6 +1920,7 @@ async def _scrape_scheduled_worker(
                 http_client=http_client,
                 identity=identity,
                 name_map=name_map,
+                worker_index=worker_index,
             )
         except asyncio.CancelledError:
             # Shutdown: the popped channel is in no scheduled tier until
@@ -1762,6 +1929,21 @@ async def _scrape_scheduled_worker(
                 _requeue_interrupted(queue, channel_id),
             )
             raise
+        except ChannelServerUnavailable:
+            # Do not re-send a mutating command. The lease expires and
+            # another worker (or this one after reconnecting) retries.
+            logging.warning(
+                'Channel server unavailable; leaving the channel to its '
+                'lease timeout',
+                exc_info=True,
+                extra={
+                    'channel_id': channel_id,
+                    'worker_index': worker_index,
+                },
+            )
+            CHANNEL_SCRAPE_OUTCOMES.labels(
+                outcome='server_unavailable',
+            ).inc()
         except Exception as exc:
             logging.exception(
                 'queued channel scrape failed after pop',
@@ -2321,6 +2503,7 @@ async def _scrape_one_queued(
     http_client: httpx.AsyncClient,
     identity: ChannelIdentityStore | None = None,
     name_map: NameMap | None = None,
+    worker_index: int = 0,
 ) -> None:
     '''Scrape a single channel_id popped from the
     scheduled queue.
@@ -2464,18 +2647,19 @@ async def _scrape_one_queued(
     partial: bool = False
     try:
         try:
-            channel: YouTubeChannel = (
-                await _do_scrape_channel_to_disk_typed(
-                    settings, fm, handle, filename, extra,
-                    metadata_only=metadata_only,
-                    known_video_ids=known_video_ids,
-                    oldest_first_limit=oldest_first_limit,
-                    stored_counts=_stored_counts(meta),
-                    listing_resume=listing_resume,
-                    on_listing_checkpoint=on_listing_checkpoint,
-                    exchange_video_ids=exchange_video_ids,
+            async with _lease_heartbeat(queue, channel_id):
+                channel: YouTubeChannel = (
+                    await _do_scrape_channel_to_disk_typed(
+                        settings, fm, handle, filename, extra,
+                        metadata_only=metadata_only,
+                        known_video_ids=known_video_ids,
+                        oldest_first_limit=oldest_first_limit,
+                        stored_counts=_stored_counts(meta),
+                        listing_resume=listing_resume,
+                        on_listing_checkpoint=on_listing_checkpoint,
+                        exchange_video_ids=exchange_video_ids,
+                    )
                 )
-            )
         except ChannelTooSmallError as exc:
             full_outcome = 'terminal'
             count_fields = _count_meta(exc.channel)
@@ -2652,14 +2836,23 @@ async def _scrape_one_queued(
                 full_outcome = handled
                 return
         is_topic: bool = _is_topic_channel_scrape(channel)
-        committed: bool | None = await queue.update_tier(
+        committed: bool | None
+        abandoned: bool
+        committed, abandoned = await _complete_scrape(
+            queue,
             channel_id,
+            worker_index=worker_index,
             sub_count=channel.subscriber_count,
             now=time.time(),
             progress=progress,
             full_scrape=not metadata_only,
             topic=is_topic,
         )
+        if abandoned:
+            # Left to its lease timeout; a mutating command is never
+            # re-sent after a disconnect.
+            full_outcome = 'abandoned'
+            return
         if committed is False:
             full_outcome = 'superseded'
             return

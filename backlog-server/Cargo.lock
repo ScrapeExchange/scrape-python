@@ -68,10 +68,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "backlog_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32fast",
+ "libc",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "backlog_server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "backlog_core",
  "bytes",
  "clap",
  "crc32fast",
@@ -103,6 +118,25 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "channel_server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backlog_core",
+ "clap",
+ "crc32fast",
+ "fastrand",
+ "libc",
+ "memmap2",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "clap"

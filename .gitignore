@@ -85,6 +85,8 @@ cover/
 
 # Django stuff:
 *.log
+# backlog-server WAL segments in the golden test fixtures are data
+!backlog-server/backlog-server/tests/golden/**/wal/*.log
 local_settings.py
 db.sqlite3
 db.sqlite3-journal

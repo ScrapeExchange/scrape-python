@@ -111,6 +111,66 @@ Channels enter the system through the Redis-backed channel scrape queue. The `to
 CLI is the operator interface for that queue: add, remove, search, mark, count, and bulk-import channels.
 See [YOUTUBE.md](YOUTUBE.md) for the full CLI walkthrough and examples.
 
+## Channel state server
+
+Channel scrape state (the queue, parked channels, scrape progress and
+listing checkpoints for channel-ID members) can live in a disk-backed
+`channel-server` instead of Dragonfly. It is one binary from the same
+image as `backlog-server`, in the same Cargo workspace.
+
+Settings, on every scraper and tool that touches channel state:
+
+| Setting | Meaning |
+|---|---|
+| `CHANNEL_QUEUE_BACKEND` | `redis` (default) or `server` |
+| `CHANNEL_SERVER_DSN` | e.g. `redis://<channel-server-host>:6391/0`; required for `server` |
+
+`h:` (handle) members and the tier map stay in Redis. Set the same
+`CHANNEL_PRIORITY_QUEUES` everywhere: the client uses it to pick tiers and
+the server must be started with as many tiers (`CHANNEL_TIERS`, default 5).
+
+Run it on one host, with the same compose profile as the video store:
+
+```sh
+# .env
+#   CHANNEL_DATA_DIR_HOST=/mnt/backlog/channel
+#   CHANNEL_SERVER_LISTEN=0.0.0.0:6391
+#   CHANNEL_SERVER_METRICS_LISTEN=0.0.0.0:9397
+#   CHANNEL_SERVER_PASSWORD=<required off loopback>
+docker compose --profile backlog up -d channel-server
+```
+
+RESP and `/metrics` listen on `CHANNEL_SERVER_LISTEN` and
+`CHANNEL_SERVER_METRICS_LISTEN`, both `0.0.0.0` by default so the
+scrapers and Prometheus on other hosts can reach them. Host networking is
+used like the video server, so the ports are the listen addresses and no
+port mapping is needed. The server refuses a non-loopback listen without
+`CHANNEL_SERVER_PASSWORD`; an empty value counts as unset, so the server
+either refuses to start or runs open on loopback, never with an empty
+password. Point every client DSN at it with the same password. The data
+directory is mounted at `/data` and owned by uid 1002, like the video
+store.
+
+Nightly backup: set `CHANNEL_BACKUP_TARGET` (and `CHANNEL_DATA_DIR_HOST`)
+next to the video store's variables and `files/backlog-backup.sh` also
+runs `CHANNEL.SNAPSHOT` and rsyncs it the same way. Restore by copying a
+backup directory into an empty data directory and starting the server;
+it recovers from the checkpoint exactly like after a crash. Remove an
+unused snapshot when done: a snapshot pins a whole generation of data
+files on disk.
+
+Migration tools (see the rollout runbook in the design doc):
+
+```sh
+uv run tools/yt_channel_state_export.py --redis-dsn … --channel-server-dsn …
+uv run tools/yt_channel_state_verify.py --report report.json --channel-server-dsn …
+uv run tools/yt_channel_state_cleanup.py --redis-dsn … --channel-server-dsn …
+```
+
+The cleanup refuses until 14 days after the import (or after
+`--cutover-at`), because switching back after that loses every change
+made since the cutover.
+
 ## Mapping host directories into containers
 
 By default the containers store scraped data inside the

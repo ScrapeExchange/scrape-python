@@ -390,6 +390,10 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
         await self._cmd('TOUCH', video_id)
         return 0
 
+    async def return_to_queue(self, video_id: str) -> None:
+        '''Leave the lease to expire: the server then hands the video
+        out again. There is no command to end a lease early.'''
+
     # -- operator scans -----------------------------------------------
 
     async def requeue_too_old_page(

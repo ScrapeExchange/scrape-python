@@ -10,12 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import fakeredis.aioredis
 
 from scrape_exchange.channel_scrape_queue import (
+    LOW_SUBS_RELEASED_KEY,
     ChannelScrapeQueueSettings,
     ChannelState,
     RedisChannelScrapeQueue,
 )
 from scrape_exchange.youtube.low_subs_recheck import (
-    LOW_SUBS_RELEASED_KEY,
     BrowseResult,
     LowSubsEntry,
     RecheckAction,
@@ -25,6 +25,10 @@ from scrape_exchange.youtube.low_subs_recheck import (
     parse_low_subs_entries,
     recheck_low_subs_channels,
     select_due,
+)
+from scrape_exchange.youtube.low_subs_recheck import (
+    forget_low_subs_released,
+    read_low_subs_released,
 )
 from scrape_exchange.youtube.youtube_channel import YouTubeChannel
 
@@ -59,8 +63,8 @@ class TestSelection(unittest.TestCase):
 
     def test_parse_skips_handle_members(self) -> None:
         entries: list[LowSubsEntry] = parse_low_subs_entries([
-            ('h:@x', '{}'),
-            ('i:UCa', '{"subscriber_count": "50"}'),
+            ('h:@x', {}),
+            ('i:UCa', {'subscriber_count': '50'}),
         ])
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].channel_id, 'UCa')
@@ -68,21 +72,21 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(entries[0].subscriber_count, 50)
 
     def test_parse_bad_records(self) -> None:
-        raw: str | None
-        for raw in (
-            'not json', None, '[]', '{"checked_at": "soon"}',
+        record: dict[str, object]
+        for record in (
+            {}, {'checked_at': 'soon'}, {'subscriber_count': 'n/a'},
         ):
             entries: list[LowSubsEntry] = parse_low_subs_entries(
-                [('i:UCb', raw)],
+                [('i:UCb', record)],
             )
-            self.assertEqual(len(entries), 1, raw)
-            self.assertIsNone(entries[0].subscriber_count, raw)
-            self.assertIsNone(entries[0].checked_at, raw)
+            self.assertEqual(len(entries), 1, record)
+            self.assertIsNone(entries[0].subscriber_count, record)
+            self.assertIsNone(entries[0].checked_at, record)
 
     def test_parse_reads_views_and_checked_at(self) -> None:
         entries: list[LowSubsEntry] = parse_low_subs_entries([(
             'i:UCc',
-            '{"view_count": "1200", "checked_at": 900000}',
+            {'view_count': '1200', 'checked_at': 900000},
         )])
         self.assertEqual(entries[0].view_count, 1200)
         self.assertEqual(entries[0].checked_at, 900000.0)
@@ -150,6 +154,37 @@ class TestDecide(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestReleaseSet(unittest.IsolatedAsyncioTestCase):
+    '''The video scraper's read/forget of the low_subs release set.'''
+
+    async def asyncSetUp(self) -> None:
+        self.redis: fakeredis.aioredis.FakeRedis = (
+            fakeredis.aioredis.FakeRedis(decode_responses=True)
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.redis.aclose()
+
+    async def test_read_returns_members(self) -> None:
+        await self.redis.sadd(
+            LOW_SUBS_RELEASED_KEY, 'UCa', 'UCb',
+        )
+        self.assertEqual(
+            await read_low_subs_released(self.redis),
+            {'UCa', 'UCb'},
+        )
+
+    async def test_forget_removes_one_member(self) -> None:
+        await self.redis.sadd(
+            LOW_SUBS_RELEASED_KEY, 'UCa', 'UCb',
+        )
+        await forget_low_subs_released(self.redis, 'UCa')
+        self.assertEqual(
+            await self.redis.smembers(LOW_SUBS_RELEASED_KEY),
+            {'UCb'},
+        )
 
 
 class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
@@ -261,7 +296,7 @@ class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
         await self._park('UCa', checked_at=int(NOW - DAY))
         summary: RecheckSummary = await self._run()
         self.browse.assert_not_awaited()
-        self.assertEqual(summary.skipped_recent, 1)
+        self.assertEqual(summary.not_due, 1)
         self.assertEqual(summary.checked, 0)
 
     async def test_browse_failure(self) -> None:
@@ -305,5 +340,5 @@ class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             summary.line(apply=False),
             'recheck-low-subs: checked=2 requeued=1 topic=0 '
-            'still_tiny=1 failed=0 skipped_recent=0 dry_run=true',
+            'still_tiny=1 failed=0 not_due=0 dry_run=true',
         )

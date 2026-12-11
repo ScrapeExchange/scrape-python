@@ -13,10 +13,12 @@ import math
 import random
 import time
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import redis.asyncio as aioredis
+from redis.exceptions import WatchError
 from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
@@ -26,7 +28,23 @@ from pydantic_settings import (
 
 KEY_PREFIX: str = 'youtube:channel'
 
+# Redis set of channel IDs the channel re-check moved out of
+# ``low_subs``; the video re-check releases their ``.low_subs``
+# videos. It lives here so the queue can write it without importing
+# the re-check module (which imports this one).
+LOW_SUBS_RELEASED_KEY: str = f'{KEY_PREFIX}:low_subs_released'
+
+
+def low_subs_released_key() -> str:
+    '''Redis key of the set of channels released from ``low_subs``.'''
+    return LOW_SUBS_RELEASED_KEY
+
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+# Default SCAN page size for the member iterators. Redis falls back to
+# 10 per round trip without a COUNT hint, far too few for hashes with
+# millions of members.
+SCAN_PAGE_SIZE: int = 1000
 
 # Channel meta field set (to a unix timestamp) once a scrape has paged
 # every video, short and live broadcast of the channel to the end.
@@ -38,6 +56,14 @@ VIDEO_IDS_ENUMERATED_FIELD: str = 'video_ids_enumerated_at'
 # continuation token its listing resumes from ('' once the tab is
 # listed). Deleted when the listing completes.
 LISTING_RESUME_FIELD: str = 'listing_resume'
+
+#: Longest ``listing_resume`` blob channel-server stores, in bytes
+#: (``blobs.rs`` ``LISTING_RESUME_CAP``). A channel's continuation token
+#: grows by about 3.3 bytes per page and a page holds 30 videos, so a
+#: million-video channel needs roughly 110 KiB and a five-million-video
+#: one roughly 550 KiB; 1 MiB covers more than nine million videos and
+#: only a handful of channels ever reach it.
+LISTING_RESUME_MAX_BYTES: int = 1024 * 1024
 
 # Video listing status of an active (``scheduled``) channel, counted per
 # tier in the ``youtube:channel:listing_counts`` hash:
@@ -56,6 +82,19 @@ _LISTING_FIELDS: frozenset[str] = frozenset({
     'state', 'successful_scrapes', VIDEO_IDS_ENUMERATED_FIELD,
     'last_attempt_at',
 })
+
+
+def _parked_record(raw: str | None) -> dict[str, Any]:
+    '''The JSON record of a parked member; ``{}`` when it is missing,
+    not JSON or not a JSON object.'''
+    if not raw:
+        return {}
+    try:
+        record: Any = json.loads(raw)
+    except ValueError:
+        return {}
+    return record if isinstance(record, dict) else {}
+
 
 _RECOUNT_LISTING_LUA: str = '''
 -- Move one channel to its current listing bucket in the counts hash.
@@ -244,6 +283,71 @@ redis.call('ZADD', KEYS[3 + tier], tonumber(ARGV[2]), member)
 return 1
 '''
 
+
+_LUA_BACKFILL_RSS_CREATORS: str = '''
+-- KEYS[1] = tiers hash
+-- KEYS[2..S+1] = scheduled queue of every tier
+-- KEYS[S+2..S+T+1] = terminal-state hashes
+-- KEYS[S+T+2..] = meta hash of each channel, in ARGV pair order
+-- ARGV[1] = scheduled key count (S)
+-- ARGV[2] = terminal hash count (T)
+-- ARGV[3] = source
+-- ARGV[4] = created_at unix seconds
+-- ARGV[5..N] = channel ID, target channel tier pairs
+local added = 0
+local skipped = 0
+local scheduled_count = tonumber(ARGV[1])
+local terminal_count = tonumber(ARGV[2])
+local scheduled_start = 2
+local terminal_start = scheduled_start + scheduled_count
+local meta_start = terminal_start + terminal_count
+for i = 5, #ARGV, 2 do
+    local cid = ARGV[i]
+    local tier = tonumber(ARGV[i + 1]) or 0
+    local meta_key = KEYS[meta_start + math.floor((i - 5) / 2)]
+    local member = 'i:' .. cid
+    local exists = false
+    for k = scheduled_start, terminal_start - 1 do
+        if redis.call('ZSCORE', KEYS[k], member) then
+            exists = true
+            break
+        end
+    end
+    if not exists then
+        for k = terminal_start, terminal_start + terminal_count - 1 do
+            if redis.call('HEXISTS', KEYS[k], member) == 1 then
+                exists = true
+                break
+            end
+        end
+    end
+    if exists then
+        skipped = skipped + 1
+    else
+        if tier == nil or tier < 0 or tier >= scheduled_count then
+            tier = 0
+        end
+        local scheduled_key = KEYS[scheduled_start + tier]
+        local zadded = redis.call(
+            'ZADD', scheduled_key, 'NX', 0, member
+        )
+        if zadded == 1 then
+            redis.call('HSET', KEYS[1], cid, tostring(tier))
+            redis.call(
+                'HSET', meta_key,
+                'channel_id', cid,
+                'source', ARGV[3],
+                'created_at', ARGV[4],
+                'state', 'scheduled'
+            )
+            added = added + 1
+        else
+            skipped = skipped + 1
+        end
+    end
+end
+return {added, skipped}
+'''
 
 _FIX_UNPUBLISHED_LUA: str = '''
 -- Move one channel that is stuck retrying a subscriber count YouTube
@@ -685,6 +789,28 @@ class ChannelScrapeQueueSettings(BaseSettings):
         extra='ignore',
     )
 
+    channel_queue_backend: Literal['redis', 'server'] = Field(
+        default='redis',
+        description=(
+            'Where channel scrape state is stored. "redis" keeps it '
+            'in the Redis/Dragonfly keys the scraper has always used. '
+            '"server" reads and writes it through channel-server, the '
+            'dedicated channel state service. Set this on every '
+            'scraper and tool that reads or writes channel state, and '
+            'keep them on the same value.'
+        ),
+    )
+    channel_server_dsn: str | None = Field(
+        default=None,
+        description=(
+            'Address of channel-server, e.g. '
+            '"redis://localhost:6391/0". Only used when '
+            'CHANNEL_QUEUE_BACKEND is "server". Ask the operator for '
+            'the address of the channel state service; it is not the '
+            'same server as the main Redis/Dragonfly.'
+        ),
+    )
+
     channel_priority_queues: str = Field(
         default='7:1000000,30:100000,90:10000,180:1000,365:0',
         description=(
@@ -745,7 +871,13 @@ class ChannelScrapeQueueSettings(BaseSettings):
         ),
     )
     channel_unavailable_soft_retry_seconds: int = Field(
-        default=3 * 86400,
+        default=7 * 86400,
+        description=(
+            'Delay before retrying a channel whose scrape found no '
+            'content. Most of these are abandoned or empty channels, so '
+            'a retry costs a scrape slot whenever it comes due; a week '
+            'keeps them out of the way without giving up on them.'
+        ),
     )
     channel_partial_retry_seconds: int = Field(
         default=6 * 3600,
@@ -788,6 +920,15 @@ class ChannelScrapeQueue(ABC):
     2026-05-18-channel-scrape-queue.md).
     '''
 
+    #: Backend name: ``'redis'`` today, ``'server'`` for the
+    #: channel-state server client.
+    backend: str
+
+    @property
+    @abstractmethod
+    def num_tiers(self) -> int:
+        '''Number of configured scheduled priority tiers.'''
+
     @abstractmethod
     async def enqueue_unresolved(
         self,
@@ -827,6 +968,16 @@ class ChannelScrapeQueue(ABC):
     async def pop_scheduled(
         self, batch: int, *, now: float,
     ) -> list[str]: ...
+
+    @abstractmethod
+    async def get_scrape_progress(
+        self, channel_id: str, *, existing: bool,
+    ) -> ChannelScrapeProgress: ...
+
+    @abstractmethod
+    async def touch(self, channel_id: str) -> bool:
+        '''Renew the scrape lease when the backend has one. The Redis
+        backend has no leases, so it always returns ``True``.'''
 
     @abstractmethod
     async def promote_to_scheduled(
@@ -955,9 +1106,44 @@ class ChannelScrapeQueue(ABC):
     def tier_for_sub_count(self, sub_count: int) -> int: ...
 
     @abstractmethod
-    async def iter_parked(
-        self, state: ChannelState,
-    ) -> list[tuple[str, str | None]]: ...
+    def topic_tier(self, sub_count: int | None = None) -> int: ...
+
+    @abstractmethod
+    async def count_listing(self) -> dict[tuple[int, str], int]: ...
+
+    @abstractmethod
+    async def mark_low_subs_released(self, channel_id: str) -> None: ...
+
+    @abstractmethod
+    def iter_parked(
+        self, state: ChannelState, *, page_size: int = SCAN_PAGE_SIZE,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        '''The ``(member, record)`` pairs parked in *state*, fetched
+        *page_size* at a time.
+
+        Moving members while the backend walks its pages could skip or
+        repeat some of them, so every caller that moves members must
+        first collect the iterator into a list.
+        '''
+
+    @abstractmethod
+    async def top_parked(
+        self,
+        state: ChannelState,
+        n: int,
+        *,
+        checked_before: float,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        '''Up to *n* parked records due for a re-check, in the same
+        order as ``low_subs_recheck.select_due``: never-checked first,
+        then the largest subscriber count, unknown counts last.'''
+
+    @abstractmethod
+    def iter_scheduled(
+        self, tier: int, *, page_size: int = SCAN_PAGE_SIZE,
+    ) -> AsyncIterator[tuple[str, float]]:
+        '''The ``(member, due)`` pairs in the scheduled queue of
+        *tier*, fetched *page_size* at a time.'''
 
     @abstractmethod
     async def update_parked_record(
@@ -968,6 +1154,25 @@ class ChannelScrapeQueue(ABC):
     async def delete_meta(
         self, member: str, *fields: str,
     ) -> None: ...
+
+    @abstractmethod
+    async def members_present(
+        self, members: list[str], *, active_only: bool = False,
+    ) -> set[str]:
+        '''The *members* that have channel queue state.
+
+        Present means scheduled, unresolved or parked in a terminal
+        state; with ``active_only`` only scheduled or unresolved
+        counts. This does not read the meta hash's ``state`` field:
+        reconcile exists to find drift between the two.
+        '''
+
+    @abstractmethod
+    async def get_meta_fields(
+        self, members: list[str], fields: list[str],
+    ) -> dict[str, dict[str, str | None]]:
+        '''Per member, the value of each of *fields* (``None`` when
+        absent).'''
 
     @abstractmethod
     async def count_by_state(
@@ -998,6 +1203,8 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
     cross multiple keys.
     '''
 
+    backend: str = 'redis'
+
     def __init__(
         self,
         redis: aioredis.Redis,
@@ -1022,6 +1229,201 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         self._recount_script: Any = redis.register_script(
             _RECOUNT_LISTING_LUA,
         )
+
+    @property
+    def num_tiers(self) -> int:
+        '''Number of configured scheduled priority tiers.'''
+        return len(self._tiers)
+
+    def scheduled_tier_key(self, tier: int) -> str:
+        '''Redis key of *tier*'s scheduled sorted set.'''
+        return self._k_scheduled(tier)
+
+    def scheduled_tier_keys(self) -> list[str]:
+        '''Redis keys of every scheduled tier, tier 0 first.'''
+        return self._k_all_scheduled()
+
+    def state_key(self, state: ChannelState) -> str:
+        '''Redis key of the hash holding *state*'s parked records.'''
+        return self._k_state(state)
+
+    def unresolved_key(self) -> str:
+        '''Redis key of the unresolved sorted set.'''
+        return self._k_unresolved()
+
+    async def iter_key_members(
+        self,
+        key: str,
+        kind: str,
+        *,
+        batch_size: int,
+    ) -> AsyncIterator[tuple[str, float | None]]:
+        '''Yield ``(member, score)`` for a channel queue key.
+
+        *kind* is ``'zset'`` (scheduled / unresolved; the score is
+        included) or ``'hash'`` (terminal states; the score is
+        ``None``). SCAN pages of *batch_size* are walked to the end.
+        '''
+        cursor: int = 0
+        while True:
+            if kind == 'zset':
+                cursor, items = await self._redis.zscan(
+                    key, cursor=cursor, count=batch_size,
+                )
+                for member, score in items:
+                    yield member, float(score)
+            else:
+                cursor, items_map = await self._redis.hscan(
+                    key, cursor=cursor, count=batch_size,
+                )
+                for member in items_map.keys():
+                    yield member, None
+            if cursor == 0:
+                return
+
+    async def clear_all_keys(self) -> None:
+        '''Delete every key in the channel queue namespace.'''
+        async for key in self._redis.scan_iter(
+            match=f'{KEY_PREFIX}:*',
+        ):
+            await self._redis.delete(key)
+
+    async def scan_scheduled_tier_keys(
+        self, *, batch_size: int,
+    ) -> list[tuple[int, str]]:
+        '''The scheduled tier keys that exist, sorted by tier number.'''
+        tier_keys: list[tuple[int, str]] = []
+        async for key in self._redis.scan_iter(
+            match=f'{KEY_PREFIX}:queue:scheduled:*',
+            count=batch_size,
+        ):
+            suffix: str = key.rsplit(':', 1)[-1]
+            try:
+                tier_keys.append((int(suffix), key))
+            except ValueError:
+                continue
+        return sorted(tier_keys)
+
+    async def backfill_scheduled_batch(
+        self,
+        batch: list[str],
+        tiers: list[int],
+        *,
+        source: str,
+        dry_run: bool,
+    ) -> tuple[int, int]:
+        '''Add the not-yet-known channels in *batch* to the scheduled
+        queue, each in its target tier from *tiers*.
+
+        Returns ``(added, already_known)``. In *dry_run* nothing is
+        written and the counts are computed by checking the scheduled
+        and terminal keys.
+        '''
+        scheduled_keys: list[str] = self._k_all_scheduled()
+        terminal_keys: list[str] = self._k_terminal_states()
+        if dry_run:
+            pipe: aioredis.client.Pipeline = (
+                self._redis.pipeline(transaction=False)
+            )
+            for cid in batch:
+                member: str = f'i:{cid}'
+                for key in scheduled_keys:
+                    pipe.zscore(key, member)
+                for key in terminal_keys:
+                    pipe.hexists(key, member)
+            results: list[object] = await pipe.execute()
+            group_size: int = len(scheduled_keys) + len(terminal_keys)
+            added: int = 0
+            already_known: int = 0
+            for i in range(0, len(results), group_size):
+                group: list[object] = results[i:i + group_size]
+                exists: bool = any(
+                    value is not None and value is not False
+                    for value in group
+                )
+                if exists:
+                    already_known += 1
+                else:
+                    added += 1
+            return added, already_known
+        meta_keys: list[str] = [
+            self._k_meta(f'i:{cid}') for cid in batch
+        ]
+        raw: list[int] = await self._redis.eval(
+            _LUA_BACKFILL_RSS_CREATORS,
+            1 + len(scheduled_keys) + len(terminal_keys)
+            + len(meta_keys),
+            self._k_tiers(),
+            *scheduled_keys,
+            *terminal_keys,
+            *meta_keys,
+            str(len(scheduled_keys)),
+            str(len(terminal_keys)),
+            source,
+            str(int(time.time())),
+            *(
+                value
+                for cid, tier in zip(batch, tiers)
+                for value in (cid, str(tier))
+            ),
+        )
+        return int(raw[0]), int(raw[1])
+
+    async def move_scheduled_member(
+        self,
+        source_tier: int,
+        target_tier: int,
+        *,
+        tier_field: str,
+        new_tier: int,
+        member: str,
+    ) -> float | None:
+        '''Atomically move a still-scheduled *member* between tiers,
+        preserving its score, and record the new tier.
+
+        WATCH prevents a worker claim between the read and write from
+        resurrecting an in-flight member. Returns the preserved score,
+        or ``None`` when the member is no longer scheduled.
+        '''
+        source_key: str = self._k_scheduled(source_tier)
+        target_key: str = self._k_scheduled(target_tier)
+        tiers_key: str = self._k_tiers()
+        watched_keys: list[str] = list(dict.fromkeys(
+            [source_key, target_key],
+        ))
+        while True:
+            async with self._redis.pipeline(
+                transaction=True,
+            ) as pipe:
+                try:
+                    await pipe.watch(*watched_keys)
+                    scores: list[float | None] = [
+                        await pipe.zscore(key, member)
+                        for key in watched_keys
+                    ]
+                    current_scores: list[float] = [
+                        float(score)
+                        for score in scores
+                        if score is not None
+                    ]
+                    if not current_scores:
+                        await pipe.unwatch()
+                        return None
+                    score: float = min(current_scores)
+                    pipe.multi()
+                    for key in watched_keys:
+                        pipe.zrem(key, member)
+                    pipe.zadd(target_key, {member: score})
+                    pipe.hset(
+                        tiers_key,
+                        tier_field,
+                        str(new_tier),
+                    )
+                    await pipe.execute()
+                    await self.recount_listing(member)
+                    return score
+                except WatchError:
+                    continue
 
     def _weighted_tier_order(self) -> list[int]:
         '''Return all tier indexes in a random order where each
@@ -1071,6 +1473,16 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         if sub_count is None:
             return topic_index
         return min(topic_index, self._tier_for_sub_count(sub_count))
+
+    async def touch(self, channel_id: str) -> bool:
+        '''The Redis queue holds no leases, so a touch is always a
+        successful no-op.'''
+        return True
+
+    async def mark_low_subs_released(self, channel_id: str) -> None:
+        '''Record that *channel_id* left ``low_subs`` so the video
+        re-check releases its ``.low_subs`` videos.'''
+        await self._redis.sadd(LOW_SUBS_RELEASED_KEY, channel_id)
 
     def _k_unresolved(self) -> str:
         return f'{KEY_PREFIX}:queue:unresolved'
@@ -2164,19 +2576,69 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         return self._tier_for_sub_count(sub_count)
 
     async def iter_parked(
-        self, state: ChannelState,
-    ) -> list[tuple[str, str | None]]:
-        '''The ``(member, record)`` pairs parked in *state*, collected
-        before returning: moving members while HSCAN walks the hash
-        could skip or repeat some of them.'''
-        entries: list[tuple[str, str | None]] = []
+        self, state: ChannelState, *, page_size: int = SCAN_PAGE_SIZE,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        '''Yield the ``(member, record)`` pairs parked in *state*,
+        walking HSCAN pages lazily. A missing, non-JSON or non-object
+        value yields ``{}``.
+
+        Moving members while HSCAN walks the hash could skip or repeat
+        some of them, so every caller that moves members must first
+        collect the iterator into a list.
+        '''
         member: str
         raw: str | None
         async for member, raw in self._redis.hscan_iter(
-            self._k_state(state),
+            self._k_state(state), count=page_size,
         ):
-            entries.append((member, raw))
-        return entries
+            yield member, _parked_record(raw)
+
+    async def top_parked(
+        self,
+        state: ChannelState,
+        n: int,
+        *,
+        checked_before: float,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        '''Up to *n* parked records due for a re-check, in the order of
+        ``low_subs_recheck.select_due``: never-checked first, then the
+        largest subscriber count, unknown counts last.'''
+        # Deferred imports: low_subs_recheck imports this module.
+        from .youtube.low_subs_recheck import _as_timestamp
+        from .youtube.privacy import parse_count
+
+        pairs: list[tuple[str, dict[str, Any]]] = [
+            (member, record)
+            async for member, record in self.iter_parked(state)
+        ]
+        due: list[tuple[str, dict[str, Any]]] = []
+        member: str
+        record: dict[str, Any]
+        for member, record in pairs:
+            checked: float | None = _as_timestamp(
+                record.get('checked_at'),
+            )
+            if checked is None or checked <= checked_before:
+                due.append((member, record))
+        due.sort(key=lambda pair: (
+            _as_timestamp(pair[1].get('checked_at')) is not None,
+            parse_count(pair[1].get('subscriber_count')) is None,
+            -(parse_count(pair[1].get('subscriber_count')) or 0),
+        ))
+        return due[:n]
+
+    async def iter_scheduled(
+        self, tier: int, *, page_size: int = SCAN_PAGE_SIZE,
+    ) -> AsyncIterator[tuple[str, float]]:
+        '''Yield the ``(member, due)`` pairs in *tier*'s scheduled
+        sorted set, walking ZSCAN pages lazily.'''
+        member: str
+        score: float
+        async for member, score in self._redis.zscan_iter(
+            self._k_scheduled(tier), count=page_size,
+            score_cast_func=float,
+        ):
+            yield member, float(score)
 
     async def update_parked_record(
         self, member: str, state: ChannelState, fields: dict[str, Any],
@@ -2210,6 +2672,75 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
             await self._redis.hdel(self._k_meta(member), *fields)
             if _LISTING_FIELDS.intersection(fields):
                 await self.recount_listing(member)
+
+    async def members_present(
+        self, members: list[str], *, active_only: bool = False,
+    ) -> set[str]:
+        '''The members with a scheduled tier score, an unresolved
+        score or (unless *active_only*) a terminal state hash entry.
+
+        One non-transactional pipeline per call.
+        '''
+        if not members:
+            return set()
+        terminal_ordered: list[ChannelState] = sorted(
+            ChannelState.terminal_states(),
+            key=lambda s: s.value,
+        )
+        num_tiers: int = len(self._tiers)
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        member: str
+        for member in members:
+            for tier in range(num_tiers):
+                pipe.zscore(self._k_scheduled(tier), member)
+            if not active_only:
+                for state in terminal_ordered:
+                    pipe.hexists(self._k_state(state), member)
+            pipe.zscore(self._k_unresolved(), member)
+        results: list[object] = await pipe.execute()
+        width: int = num_tiers + 1
+        if not active_only:
+            width += len(terminal_ordered)
+        present: set[str] = set()
+        for index, member in enumerate(members):
+            group: list[object] = results[
+                index * width:(index + 1) * width
+            ]
+            # ZSCORE returns 0.0 for a score-zero member; only
+            # None (or False from HEXISTS) means absent.
+            if any(
+                value is not None and value is not False
+                for value in group
+            ):
+                present.add(member)
+        return present
+
+    async def get_meta_fields(
+        self, members: list[str], fields: list[str],
+    ) -> dict[str, dict[str, str | None]]:
+        '''Per member, the value of each of *fields* (``None`` when
+        absent), read with one HMGET per member in a single pipeline.'''
+        out: dict[str, dict[str, str | None]] = {
+            member: {field: None for field in fields}
+            for member in members
+        }
+        if not members or not fields:
+            return out
+        pipe: aioredis.client.Pipeline = (
+            self._redis.pipeline(transaction=False)
+        )
+        member: str
+        for member in members:
+            pipe.hmget(self._k_meta(member), fields)
+        rows: list[list[str | None]] = await pipe.execute()
+        values: list[str | None]
+        for member, values in zip(members, rows):
+            field: str
+            for field, value in zip(fields, values):
+                out[member][field] = value
+        return out
 
     async def count_by_state(
         self,
@@ -2307,3 +2838,26 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
             if cursor == 0:
                 break
         return out
+
+
+def channel_queue_from_settings(
+    settings: ChannelScrapeQueueSettings,
+    redis: aioredis.Redis,
+) -> ChannelScrapeQueue:
+    '''The channel scrape queue for the configured backend.
+
+    ``redis`` is the caller's main Redis client: it serves the
+    ``redis`` backend and stays the home of ``h:`` members and of the
+    tier map for the ``server`` backend. The ``server`` backend opens
+    its own client from ``CHANNEL_SERVER_DSN``.
+    '''
+    if settings.channel_queue_backend == 'redis':
+        return RedisChannelScrapeQueue(redis, settings)
+    # Deferred: the server module imports this one for its base class.
+    from .backlog_channel_queue import BacklogChannelScrapeQueue
+    from .channel_state_reader import (
+        channel_server_client_from_settings,
+    )
+
+    server: aioredis.Redis = channel_server_client_from_settings(settings)
+    return BacklogChannelScrapeQueue(server, redis, settings)

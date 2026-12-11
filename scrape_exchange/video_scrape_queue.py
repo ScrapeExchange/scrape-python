@@ -248,6 +248,20 @@ return members
 '''
 
 
+# Put an in-flight (popped, not finished) video back in the queue. A
+# video is in flight while its qmeta entry exists and it is not in the
+# queue; a completed or terminal video has no qmeta entry, so it is not
+# revived.
+# KEYS[1] = queue_key, KEYS[2] = qmeta bucket
+# ARGV[1] = video_id, ARGV[2] = score
+_RETURN_TO_QUEUE_LUA: str = '''
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 0 then
+    return 0
+end
+return redis.call('ZADD', KEYS[1], 'NX', ARGV[2], ARGV[1])
+'''
+
+
 class VideoState(str, enum.Enum):
     QUEUED = 'queued'
     UNAVAILABLE = 'unavailable'
@@ -400,6 +414,11 @@ class VideoScrapeQueue(ABC):
     async def bump_attempts(
         self, video_id: str, *, last_error: str,
     ) -> int: ...
+
+    @abstractmethod
+    async def return_to_queue(self, video_id: str) -> None:
+        '''Give up on a popped video without a verdict, so it is
+        scraped again later. Nothing about the video is recorded.'''
 
     @abstractmethod
     async def get_state(
@@ -821,6 +840,16 @@ class RedisVideoScrapeQueue(VideoScrapeQueue):
         for s in VideoState.terminal_states():
             pipe.hdel(self._k_state(s), video_id)
         await pipe.execute()
+
+    async def return_to_queue(self, video_id: str) -> None:
+        '''Put the in-flight *video_id* back in the queue (scored now).
+        The Redis queue has no leases: a popped video is in no queue
+        until it is completed or marked, so it must be re-added.'''
+        await self._redis.eval(
+            _RETURN_TO_QUEUE_LUA, 2,
+            self._k_queue(), self._k_qmeta(video_id),
+            video_id, str(time.time()),
+        )
 
     async def flush(self) -> None:
         '''Nothing is buffered in Redis; kept for parity with the

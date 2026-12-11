@@ -43,9 +43,11 @@ from scrape_exchange.channel_queue_reconcile import (
     record_reconcile_error,
 )
 from scrape_exchange.channel_scrape_queue import (
+    ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
     ChannelState,
     RedisChannelScrapeQueue,
+    channel_queue_from_settings,
 )
 from scrape_exchange.creator_queue import (
     TierConfig,
@@ -68,75 +70,14 @@ from scrape_exchange.youtube.youtube_channel import (
 
 
 _Handler = Callable[
-    [Namespace, RedisChannelScrapeQueue],
+    [Namespace, ChannelScrapeQueue, aioredis.Redis],
     Awaitable[int],
 ]
 
-
-_LUA_BACKFILL_RSS_CREATORS = '''
--- KEYS[1] = youtube:channel:tiers
--- KEYS[2..S+1] = youtube:channel:queue:scheduled:<tier>
--- KEYS[S+2..S+T+1] = terminal-state hashes
--- KEYS[S+T+2..] = meta hash of each channel, in ARGV pair order
--- ARGV[1] = scheduled key count (S)
--- ARGV[2] = terminal hash count (T)
--- ARGV[3] = source
--- ARGV[4] = created_at unix seconds
--- ARGV[5..N] = channel ID, target channel tier pairs
-local added = 0
-local skipped = 0
-local scheduled_count = tonumber(ARGV[1])
-local terminal_count = tonumber(ARGV[2])
-local scheduled_start = 2
-local terminal_start = scheduled_start + scheduled_count
-local meta_start = terminal_start + terminal_count
-for i = 5, #ARGV, 2 do
-    local cid = ARGV[i]
-    local tier = tonumber(ARGV[i + 1]) or 0
-    local meta_key = KEYS[meta_start + math.floor((i - 5) / 2)]
-    local member = 'i:' .. cid
-    local exists = false
-    for k = scheduled_start, terminal_start - 1 do
-        if redis.call('ZSCORE', KEYS[k], member) then
-            exists = true
-            break
-        end
-    end
-    if not exists then
-        for k = terminal_start, terminal_start + terminal_count - 1 do
-            if redis.call('HEXISTS', KEYS[k], member) == 1 then
-                exists = true
-                break
-            end
-        end
-    end
-    if exists then
-        skipped = skipped + 1
-    else
-        if tier == nil or tier < 0 or tier >= scheduled_count then
-            tier = 0
-        end
-        local scheduled_key = KEYS[scheduled_start + tier]
-        local zadded = redis.call(
-            'ZADD', scheduled_key, 'NX', 0, member
-        )
-        if zadded == 1 then
-            redis.call('HSET', KEYS[1], cid, tostring(tier))
-            redis.call(
-                'HSET', meta_key,
-                'channel_id', cid,
-                'source', ARGV[3],
-                'created_at', ARGV[4],
-                'state', 'scheduled'
-            )
-            added = added + 1
-        else
-            skipped = skipped + 1
-        end
-    end
-end
-return {added, skipped}
-'''
+#: Subcommands that call public methods only the Redis queue has.
+_REDIS_ONLY_COMMANDS: frozenset[str] = frozenset({
+    'backfill-rss', 'export', 'export-rss', 'retier',
+})
 
 
 class YtChannelQueueSettings(BaseSettings):
@@ -688,7 +629,7 @@ def _channel_id_for_handle_lookup(
 
 
 async def _attach_channel_handles(
-    queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     batch_records: list[tuple[str, dict[str, object]]],
 ) -> None:
     '''Enrich a batch of export records in place with a
@@ -710,7 +651,7 @@ async def _attach_channel_handles(
             ids.append(cid)
     if not ids:
         return
-    values: list[str | None] = await queue._redis.hmget(
+    values: list[str | None] = await redis.hmget(
         _CREATOR_MAP_KEY, ids,
     )
     handle_by_id: dict[str, str | None] = dict(zip(ids, values))
@@ -728,6 +669,7 @@ async def _attach_channel_handles(
 async def cmd_count(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     counts: dict[ChannelState, int] = (
         await queue.count_by_state()
@@ -761,6 +703,7 @@ async def cmd_count(
 async def cmd_stats(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     counts: dict[ChannelState, int] = (
         await queue.count_by_state()
@@ -787,6 +730,7 @@ async def cmd_stats(
 async def cmd_show(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     member: str = _normalise_key(ns.key)
     meta: dict[str, str] = (
@@ -806,6 +750,7 @@ async def cmd_show(
 async def cmd_search(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     fields: tuple[str, ...] = (
         (ns.by,) if ns.by else (
@@ -1107,6 +1052,7 @@ async def _enqueue_resolved_channel(
 async def cmd_add(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     *,
     identity: ChannelIdentityStore | None = None,
 ) -> int:
@@ -1152,6 +1098,7 @@ async def cmd_add(
 async def cmd_remove(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     for raw in ns.keys:
         await queue.mark(
@@ -1165,6 +1112,7 @@ async def cmd_remove(
 async def cmd_rescrape(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     for raw in _iter_key_inputs(ns.keys):
         if not raw.strip():
@@ -1189,6 +1137,7 @@ async def cmd_rescrape(
 async def cmd_mark(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     batch: bool = getattr(ns, 'batch', False)
     args: list[str] | None = getattr(ns, 'args', None)
@@ -1254,6 +1203,7 @@ async def cmd_mark(
 async def cmd_unmark(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     member: str = _normalise_key(ns.key)
     await queue.unmark(member)
@@ -1352,17 +1302,15 @@ async def _clear_channel_keys(
 ) -> None:
     sys.stderr.write(
         'replace mode: clearing '
-        'youtube:channel:* keys first\n',
+        'youtube:' 'channel:* keys first\n',
     )
-    async for key in queue._redis.scan_iter(
-        match='youtube:channel:*',
-    ):
-        await queue._redis.delete(key)
+    await queue.clear_all_keys()
 
 
 async def cmd_import(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     *,
     identity: ChannelIdentityStore | None = None,
 ) -> int:
@@ -1425,6 +1373,7 @@ async def cmd_import(
 async def cmd_ingest_sentinels(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     prefix: str = 'channel-'
     suffix_state: list[tuple[str, ChannelState]] = [
@@ -1501,7 +1450,7 @@ def _channel_tier_from_rss_tiers(
             rss_tiers[index - 1].min_subscribers - 1,
         )
         channel_candidates.append(
-            queue._tier_for_sub_count(upper_bound)
+            queue.tier_for_sub_count(upper_bound)
         )
     if not channel_candidates:
         return 0
@@ -1511,6 +1460,7 @@ def _channel_tier_from_rss_tiers(
 async def cmd_backfill_rss(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     if ns.batch_size <= 0:
         sys.stderr.write('--batch-size must be > 0\n')
@@ -1524,21 +1474,10 @@ async def cmd_backfill_rss(
     rss_tiers: list[TierConfig] = parse_priority_queues(
         settings.rss_priority_queues,
     )
-    scheduled_keys: list[str] = [
-        queue._k_scheduled(t)
-        for t in range(len(queue._tiers))
-    ]
-    terminal_keys: list[str] = [
-        queue._k_state(s)
-        for s in sorted(
-            ChannelState.terminal_states(),
-            key=lambda state: state.value,
-        )
-    ]
 
     async def target_channel_tiers() -> list[int]:
         pipe: aioredis.client.Pipeline = (
-            queue._redis.pipeline(transaction=False)
+            redis.pipeline(transaction=False)
         )
         for cid in batch:
             pipe.hget('rss:youtube:tiers', cid)
@@ -1577,63 +1516,21 @@ async def cmd_backfill_rss(
         if not batch:
             return
         channel_tiers: list[int] = await target_channel_tiers()
-        if ns.dry_run:
-            pipe: aioredis.client.Pipeline = (
-                queue._redis.pipeline(
-                    transaction=False,
-                )
-            )
-            for cid in batch:
-                member: str = f'i:{cid}'
-                for key in scheduled_keys:
-                    pipe.zscore(key, member)
-                for key in terminal_keys:
-                    pipe.hexists(key, member)
-            results: list[object] = await pipe.execute()
-            group_size: int = (
-                len(scheduled_keys) + len(terminal_keys)
-            )
-            for i in range(0, len(results), group_size):
-                group = results[i:i + group_size]
-                exists: bool = any(
-                    value is not None and value is not False
-                    for value in group
-                )
-                if exists:
-                    already_known += 1
-                else:
-                    added += 1
-            batch = []
-            return
-        meta_keys: list[str] = [
-            queue._k_meta(f'i:{cid}') for cid in batch
-        ]
-        raw: list[int] = await queue._redis.eval(
-            _LUA_BACKFILL_RSS_CREATORS,
-            1 + len(scheduled_keys) + len(terminal_keys)
-            + len(meta_keys),
-            queue._k_tiers(),
-            *scheduled_keys,
-            *terminal_keys,
-            *meta_keys,
-            str(len(scheduled_keys)),
-            str(len(terminal_keys)),
-            ns.source,
-            str(int(time.time())),
-            *(
-                value
-                for cid, tier in zip(batch, channel_tiers)
-                for value in (cid, str(tier))
-            ),
+        batch_added: int
+        batch_known: int
+        batch_added, batch_known = await queue.backfill_scheduled_batch(
+            batch,
+            channel_tiers,
+            source=ns.source,
+            dry_run=ns.dry_run,
         )
-        added += int(raw[0])
-        already_known += int(raw[1])
-        await queue.recount_listing(*(f'i:{cid}' for cid in batch))
+        added += batch_added
+        already_known += batch_known
         batch = []
 
     cursor: int | str = 0
     while True:
-        cursor, data = await queue._redis.hscan(
+        cursor, data = await redis.hscan(
             'rss:youtube:creators',
             cursor,
             count=ns.batch_size,
@@ -1670,6 +1567,7 @@ async def cmd_backfill_rss(
 async def cmd_reconcile(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     repair_mode: str | None = getattr(ns, 'repair', None)
     metrics_port: int | None = getattr(ns, 'metrics_port', None)
@@ -1697,7 +1595,7 @@ async def cmd_reconcile(
             repairer: ChannelQueueRepairer = (
                 ChannelQueueRepairer(
                     queue,
-                    queue._redis,
+                    redis,
                     batch_size=ns.batch_size,
                 )
             )
@@ -1727,7 +1625,7 @@ async def cmd_reconcile(
         else:
             auditor: ChannelQueueAuditor = ChannelQueueAuditor(
                 queue,
-                queue._redis,
+                redis,
                 batch_size=ns.batch_size,
                 sample_size=ns.sample,
                 limit=ns.limit,
@@ -1791,17 +1689,11 @@ async def cmd_reconcile(
     return 0
 
 
-def _record_is_topic_channel(raw: str | None) -> bool:
+def _record_is_topic_channel(record: dict[str, Any]) -> bool:
     '''True when a parked state hash's record describes a topic
     channel, by its stored handle or title.'''
 
-    if not raw:
-        return False
-    try:
-        record: object = json.loads(raw)
-    except ValueError:
-        return False
-    if not isinstance(record, dict):
+    if not record:
         return False
     for field in ('channel_handle', 'channel_title', 'title'):
         value: object = record.get(field)
@@ -1813,17 +1705,15 @@ def _record_is_topic_channel(raw: str | None) -> bool:
 async def _parked_entries(
     queue: RedisChannelScrapeQueue,
     state: ChannelState,
-    batch_size: int,
-) -> list[tuple[str, str | None]]:
+) -> list[tuple[str, dict[str, Any]]]:
     '''The ``(member, record)`` pairs parked in *state*, collected
-    before any is moved: moving members while HSCAN walks the hash
+    before any is moved: moving members while the scan walks the hash
     could skip or repeat some of them.'''
 
-    entries: list[tuple[str, str | None]] = []
-    async for member, raw in queue._redis.hscan_iter(
-        queue._k_state(state), count=batch_size,
-    ):
-        entries.append((member, raw))
+    entries: list[tuple[str, dict[str, Any]]] = [
+        (member, record)
+        async for member, record in queue.iter_parked(state)
+    ]
     return entries
 
 
@@ -1849,6 +1739,7 @@ async def _requeue_topic_member(
 async def cmd_requeue_topic(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     '''Requeue the topic channels parked in the ``topic`` and
     ``low_subs`` states.
@@ -1867,17 +1758,16 @@ async def cmd_requeue_topic(
     both states.
     '''
 
-    batch_size: int = max(ns.batch_size, 1)
     now: float = time.time()
     inspected: int = 0
     moved: int = 0
     flagged: int = 0
     handles: int = 0
     low_subs_topic: int = 0
-    entries: list[tuple[str, str | None]] = await _parked_entries(
-        queue, ChannelState.TOPIC, batch_size,
+    entries: list[tuple[str, dict[str, Any]]] = await _parked_entries(
+        queue, ChannelState.TOPIC,
     )
-    for member, raw in entries:
+    for member, record in entries:
         if member.startswith('h:'):
             # A handle parked before resolution: back to resolution,
             # where it gets its channel ID (and tier) like any other.
@@ -1893,7 +1783,7 @@ async def cmd_requeue_topic(
         # Only a ' - Topic' title or display-name handle is a topic
         # channel; the rest were parked by the old '-topic' handle
         # rule and keep the privacy rules.
-        is_topic: bool = _record_is_topic_channel(raw)
+        is_topic: bool = _record_is_topic_channel(record)
         if is_topic:
             flagged += 1
         if ns.apply:
@@ -1903,11 +1793,11 @@ async def cmd_requeue_topic(
             moved += 1
     # Topic channels the old scrapers parked as too small: the privacy
     # rules no longer apply to them.
-    for member, raw in await _parked_entries(
-        queue, ChannelState.LOW_SUBS, batch_size,
+    for member, record in await _parked_entries(
+        queue, ChannelState.LOW_SUBS,
     ):
         if not member.startswith('i:') or not _record_is_topic_channel(
-            raw,
+            record,
         ):
             continue
         if ns.limit is not None and inspected >= ns.limit:
@@ -1931,6 +1821,7 @@ async def cmd_requeue_topic(
 async def cmd_export(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     '''Stream queue members for a given state as JSON Lines.
 
@@ -1967,7 +1858,7 @@ async def cmd_export(
     # meaningful); every other state lives in a hash.
     scan_plan: list[tuple[str, str, int | None]] = []
     if state is ChannelState.SCHEDULED:
-        num_tiers: int = len(queue._tiers)
+        num_tiers: int = queue.num_tiers
         if ns.tier is not None:
             if not (0 <= ns.tier < num_tiers):
                 sys.stderr.write(
@@ -1976,12 +1867,12 @@ async def cmd_export(
                 )
                 return 2
             scan_plan.append(
-                (queue._k_scheduled(ns.tier), 'zset', ns.tier),
+                (queue.scheduled_tier_key(ns.tier), 'zset', ns.tier),
             )
         else:
             for t in range(num_tiers):
                 scan_plan.append(
-                    (queue._k_scheduled(t), 'zset', t),
+                    (queue.scheduled_tier_key(t), 'zset', t),
                 )
     elif state is ChannelState.PENDING_RESOLUTION:
         if ns.tier is not None:
@@ -1991,7 +1882,7 @@ async def cmd_export(
             )
             return 2
         scan_plan.append(
-            (queue._k_unresolved(), 'zset', None),
+            (queue.unresolved_key(), 'zset', None),
         )
     else:
         if ns.tier is not None:
@@ -2001,7 +1892,7 @@ async def cmd_export(
             )
             return 2
         scan_plan.append(
-            (queue._k_state(state), 'hash', None),
+            (queue.state_key(state), 'hash', None),
         )
 
     out_path: str | None = ns.output
@@ -2019,7 +1910,7 @@ async def cmd_export(
             if ns.limit is not None and emitted >= ns.limit:
                 break
             async for record in _iter_state_members(
-                queue, key, kind, tier, state_label,
+                queue, redis, key, kind, tier, state_label,
                 batch_size,
             ):
                 out.write(json.dumps(record) + '\n')
@@ -2041,6 +1932,7 @@ async def cmd_export(
 
 async def _iter_state_members(
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     key: str,
     kind: str,
     tier: int | None,
@@ -2050,45 +1942,35 @@ async def _iter_state_members(
     '''Yield one merged dict per member of ``key``.
 
     ``kind`` is ``'zset'`` (scheduled / unresolved) or
-    ``'hash'`` (terminal states). For ``'zset'`` the member's
-    score is included; for ``'hash'`` the hash value is not
-    parsed (terminal hashes typically store empty strings or
-    JSON notes; the per-member metadata of interest lives in
-    the ``meta`` hash).
+    ``'hash'`` (terminal states); the queue iterator includes the
+    member's score for a zset and ``None`` for a hash.
     '''
-    cursor: int = 0
-    while True:
-        if kind == 'zset':
-            cursor, items = await queue._redis.zscan(
-                key, cursor=cursor, count=batch_size,
+    pairs: list[tuple[str, float | None]] = []
+    async for member, score in queue.iter_key_members(
+        key, kind, batch_size=batch_size,
+    ):
+        pairs.append((member, score))
+        if len(pairs) >= batch_size:
+            batch_records: list[tuple[str, dict[str, object]]] = (
+                await _build_batch_records(
+                    queue, redis, pairs, state_label, tier,
+                )
             )
-            pairs: list[tuple[str, float | None]] = [
-                (member, float(score))
-                for member, score in items
-            ]
-        else:
-            cursor, items_map = await queue._redis.hscan(
-                key, cursor=cursor, count=batch_size,
-            )
-            pairs = [
-                (member, None)
-                for member in items_map.keys()
-            ]
-
-        batch_records: list[tuple[str, dict[str, object]]] = (
-            await _build_batch_records(
-                queue, pairs, state_label, tier,
-            )
-        )
-        for _member, record in batch_records:
-            yield record
-
-        if cursor == 0:
-            return
+            for _member, record in batch_records:
+                yield record
+            pairs = []
+    if not pairs:
+        return
+    batch_records = await _build_batch_records(
+        queue, redis, pairs, state_label, tier,
+    )
+    for _member, record in batch_records:
+        yield record
 
 
 async def _build_batch_records(
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     pairs: list[tuple[str, float | None]],
     state_label: str,
     tier: int | None,
@@ -2108,7 +1990,7 @@ async def _build_batch_records(
         if tier is not None:
             record['tier'] = tier
         batch_records.append((member, record))
-    await _attach_channel_handles(queue, batch_records)
+    await _attach_channel_handles(redis, batch_records)
     return batch_records
 
 
@@ -2120,6 +2002,7 @@ _RSS_TIER_FLAG_HINT: str = (
 async def _build_rss_scan_plan(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     batch_size: int,
 ) -> tuple[list[tuple[str, str, int | None]], int | None]:
     '''Return ``(scan_plan, error_rc)``.
@@ -2141,14 +2024,14 @@ async def _build_rss_scan_plan(
                 kind, ns.tier,
             )], None
         return await _discover_rss_queue_tiers(
-            queue, batch_size,
+            redis, batch_size,
         ), None
     sys.stderr.write(f'unknown kind: {kind!r}\n')
     return [], 2
 
 
 async def _discover_rss_queue_tiers(
-    queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     batch_size: int,
 ) -> list[tuple[str, str, int | None]]:
     '''SCAN ``rss:youtube:queue:*`` and return a scan plan
@@ -2156,7 +2039,7 @@ async def _discover_rss_queue_tiers(
     int are skipped.
     '''
     tier_keys: list[tuple[int, str]] = []
-    async for key in queue._redis.scan_iter(
+    async for key in redis.scan_iter(
         match='rss:youtube:queue:*',
         count=batch_size,
     ):
@@ -2174,6 +2057,7 @@ async def _discover_rss_queue_tiers(
 async def cmd_export_rss(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     '''Stream RSS-side inventory as JSON Lines.
 
@@ -2200,7 +2084,7 @@ async def cmd_export_rss(
     scan_plan: list[tuple[str, str, int | None]]
     err_rc: int | None
     scan_plan, err_rc = await _build_rss_scan_plan(
-        ns, queue, batch_size,
+        ns, queue, redis, batch_size,
     )
     if err_rc is not None:
         return err_rc
@@ -2219,7 +2103,7 @@ async def cmd_export_rss(
             if ns.limit is not None and emitted >= ns.limit:
                 break
             async for record in _iter_rss_members(
-                queue, key, kind, tier, batch_size,
+                redis, key, kind, tier, batch_size,
             ):
                 out.write(json.dumps(record) + '\n')
                 emitted += 1
@@ -2295,7 +2179,7 @@ _RSS_HASH_BUILDERS: dict[
 
 
 async def _iter_rss_members(
-    queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     key: str,
     kind: str,
     tier: int | None,
@@ -2309,7 +2193,7 @@ async def _iter_rss_members(
     '''
     if kind == 'queue':
         async for record in _iter_rss_queue(
-            queue, key, tier, batch_size,
+            redis, key, tier, batch_size,
         ):
             yield record
         return
@@ -2317,20 +2201,20 @@ async def _iter_rss_members(
         [str, str], dict[str, object],
     ] = _RSS_HASH_BUILDERS[kind]
     async for record in _iter_rss_hash(
-        queue, key, builder, batch_size,
+        redis, key, builder, batch_size,
     ):
         yield record
 
 
 async def _iter_rss_queue(
-    queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     key: str,
     tier: int | None,
     batch_size: int,
 ):
     cursor: int = 0
     while True:
-        cursor, items = await queue._redis.zscan(
+        cursor, items = await redis.zscan(
             key, cursor=cursor, count=batch_size,
         )
         for channel_id, score in items:
@@ -2345,14 +2229,14 @@ async def _iter_rss_queue(
 
 
 async def _iter_rss_hash(
-    queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
     key: str,
     builder: Callable[[str, str], dict[str, object]],
     batch_size: int,
 ):
     cursor: int = 0
     while True:
-        cursor, items_map = await queue._redis.hscan(
+        cursor, items_map = await redis.hscan(
             key, cursor=cursor, count=batch_size,
         )
         for channel_id, value in items_map.items():
@@ -2361,24 +2245,7 @@ async def _iter_rss_hash(
             return
 
 
-async def _channel_retier_keys(
-    queue: RedisChannelScrapeQueue,
-    batch_size: int,
-) -> list[tuple[int, str]]:
-    tier_keys: list[tuple[int, str]] = []
-    async for key in queue._redis.scan_iter(
-        match='youtube:channel:queue:scheduled:*',
-        count=batch_size,
-    ):
-        suffix: str = key.rsplit(':', 1)[-1]
-        try:
-            tier_keys.append((int(suffix), key))
-        except ValueError:
-            continue
-    return sorted(tier_keys)
-
-
-async def _scan_retier_placements(
+async def _scan_channel_placements(
     queue: RedisChannelScrapeQueue,
     tier_keys: list[tuple[int, str]],
     batch_size: int,
@@ -2386,9 +2253,29 @@ async def _scan_retier_placements(
     '''Snapshot one placement per member before any mutation starts.'''
     placements: dict[str, tuple[int, float]] = {}
     for tier, key in tier_keys:
+        async for member, score in queue.iter_key_members(
+            key, 'zset', batch_size=batch_size,
+        ):
+            placements.setdefault(
+                member, (tier, float(score or 0.0)),
+            )
+    return [
+        (member, tier, score)
+        for member, (tier, score) in placements.items()
+    ]
+
+
+async def _scan_rss_placements(
+    redis: aioredis.Redis,
+    tier_keys: list[tuple[int, str]],
+    batch_size: int,
+) -> list[tuple[str, int, float]]:
+    '''Snapshot one placement per RSS member before any mutation.'''
+    placements: dict[str, tuple[int, float]] = {}
+    for tier, key in tier_keys:
         cursor: int = 0
         while True:
-            cursor, items = await queue._redis.zscan(
+            cursor, items = await redis.zscan(
                 key, cursor=cursor, count=batch_size,
             )
             for member, score in items:
@@ -2403,8 +2290,8 @@ async def _scan_retier_placements(
     ]
 
 
-async def _move_retier_member(
-    queue: RedisChannelScrapeQueue,
+async def _move_rss_member(
+    redis: aioredis.Redis,
     source_key: str,
     target_key: str,
     tiers_key: str,
@@ -2412,7 +2299,8 @@ async def _move_retier_member(
     new_tier: int,
     member: str,
 ) -> float | None:
-    '''Atomically move a still-scheduled member, preserving its score.
+    '''Atomically move a still-scheduled RSS member, preserving its
+    score.
 
     WATCH prevents a worker claim between the read and write from
     resurrecting an in-flight member.
@@ -2421,7 +2309,7 @@ async def _move_retier_member(
         [source_key, target_key],
     ))
     while True:
-        async with queue._redis.pipeline(
+        async with redis.pipeline(
             transaction=True,
         ) as pipe:
             try:
@@ -2490,9 +2378,11 @@ class _RetierSubscriberCounts:
         self,
         settings: YtChannelQueueSettings,
         queue: RedisChannelScrapeQueue,
+        redis: aioredis.Redis,
     ) -> None:
         self._settings: YtChannelQueueSettings = settings
         self._queue: RedisChannelScrapeQueue = queue
+        self._redis: aioredis.Redis = redis
         self._fm: AssetFileManagement = AssetFileManagement(
             settings.channel_data_directory,
         )
@@ -2511,10 +2401,10 @@ class _RetierSubscriberCounts:
         )
         if cached is not None:
             return cached
-        raw_count: str | None = await self._queue._redis.hget(
-            self._queue._k_meta(f'i:{channel_id}'),
-            'subscriber_count',
+        meta: dict[str, str] = await self._queue.get_meta(
+            f'i:{channel_id}',
         )
+        raw_count: str | None = meta.get('subscriber_count')
         count: int | None = None
         if raw_count is not None:
             try:
@@ -2556,11 +2446,11 @@ class _RetierSubscriberCounts:
                 )
             except Exception:
                 return None, None
-        identifier: str | None = await self._queue._redis.hget(
+        identifier: str | None = await self._redis.hget(
             _CREATOR_MAP_KEY, channel_id,
         )
         if not identifier:
-            identifier = await self._queue._redis.hget(
+            identifier = await self._redis.hget(
                 'rss:youtube:creators', channel_id,
             )
         identifier = identifier or channel_id
@@ -2591,6 +2481,7 @@ class _RetierSubscriberCounts:
 async def cmd_retier(
     ns: Namespace,
     queue: RedisChannelScrapeQueue,
+    redis: aioredis.Redis,
 ) -> int:
     '''Recompute scheduled queue tiers from subscriber counts.'''
     settings: YtChannelQueueSettings = YtChannelQueueSettings()
@@ -2601,7 +2492,7 @@ async def cmd_retier(
         return 2
 
     resolver: _RetierSubscriberCounts = _RetierSubscriberCounts(
-        settings, queue,
+        settings, queue, redis,
     )
     batch_size: int = max(ns.batch_size, 1)
     inspected: int = 0
@@ -2626,11 +2517,11 @@ async def cmd_retier(
     channel_placements: list[tuple[str, int, float]] = []
     if ns.queue in ('channel', 'both'):
         channel_tier_keys = (
-            await _channel_retier_keys(
-                queue, batch_size,
+            await queue.scan_scheduled_tier_keys(
+                batch_size=batch_size,
             )
         )
-        channel_placements = await _scan_retier_placements(
+        channel_placements = await _scan_channel_placements(
             queue, channel_tier_keys, batch_size,
         )
 
@@ -2643,7 +2534,7 @@ async def cmd_retier(
         )
         rss_scan_plan: list[tuple[str, str, int | None]] = (
             await _discover_rss_queue_tiers(
-                queue, batch_size,
+                redis, batch_size,
             )
         )
         rss_tier_keys = [
@@ -2651,8 +2542,8 @@ async def cmd_retier(
             for key, _, tier in rss_scan_plan
             if tier is not None
         ]
-        rss_placements = await _scan_retier_placements(
-            queue, rss_tier_keys, batch_size,
+        rss_placements = await _scan_rss_placements(
+            redis, rss_tier_keys, batch_size,
         )
 
     channel_ids: set[str] = {
@@ -2724,7 +2615,7 @@ async def cmd_retier(
             new_tier: int = (
                 queue.topic_tier(subscriber_count)
                 if channel_meta.get('topic') == '1'
-                else queue._tier_for_sub_count(subscriber_count)
+                else queue.tier_for_sub_count(subscriber_count)
             )
             if new_tier == old_tier:
                 write_status()
@@ -2732,19 +2623,16 @@ async def cmd_retier(
             was_applied: bool = False
             if ns.apply:
                 moved_score: float | None = (
-                    await _move_retier_member(
-                        queue,
-                        queue._k_scheduled(old_tier),
-                        queue._k_scheduled(new_tier),
-                        queue._k_tiers(),
-                        channel_id,
+                    await queue.move_scheduled_member(
+                        old_tier,
                         new_tier,
-                        member,
+                        tier_field=channel_id,
+                        new_tier=new_tier,
+                        member=member,
                     )
                 )
                 if moved_score is not None:
                     was_applied = True
-                    await queue.recount_listing(member)
             if not ns.apply or was_applied:
                 record_move('channel', old_tier, new_tier)
             write_status()
@@ -2770,8 +2658,8 @@ async def cmd_retier(
                 continue
             was_applied = False
             if ns.apply:
-                moved_score = await _move_retier_member(
-                    queue,
+                moved_score = await _move_rss_member(
+                    redis,
                     f'rss:youtube:queue:{old_tier}',
                     f'rss:youtube:queue:{new_tier}',
                     'rss:youtube:tiers',
@@ -2829,13 +2717,22 @@ async def main_async(argv: list[str]) -> int:
         decode_responses=True,
         max_connections=1,
     )
-    queue: RedisChannelScrapeQueue = (
-        RedisChannelScrapeQueue(
-            redis, ChannelScrapeQueueSettings(),
-        )
+    queue: ChannelScrapeQueue = channel_queue_from_settings(
+        ChannelScrapeQueueSettings(), redis,
     )
     try:
-        return await _HANDLERS[ns.command](ns, queue)
+        if not isinstance(queue, RedisChannelScrapeQueue):
+            needs_replace: bool = (
+                ns.command == 'import'
+                and bool(getattr(ns, 'replace', False))
+            )
+            if ns.command in _REDIS_ONLY_COMMANDS or needs_replace:
+                sys.stderr.write(
+                    f'{ns.command} needs '
+                    f'CHANNEL_QUEUE_BACKEND=redis\n'
+                )
+                return 2
+        return await _HANDLERS[ns.command](ns, queue, redis)
     except RedisConnectionError as exc:
         sys.stderr.write(
             f'redis connection failed: {exc}\n'

@@ -1,0 +1,36 @@
+[package]
+name = "backlog_server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+backlog_core = { path = "../backlog-core" }
+anyhow = "1.0.104"
+bytes = "1.12.1"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+crc32fast = "1.5.2"
+libc = "0.2.191"
+memmap2 = "0.9.11"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.0", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[features]
+# Test-only hooks used by `tests/golden_compat.rs`: `Running::force_compact`
+# and the `Request::ForceCompact` owner command. Nothing here changes
+# behaviour unless the feature is enabled and the hook is called.
+test-hooks = []
+# Test-only switch for the hidden `debug-panic` subcommand. It exists so
+# `tests/panic_abort.rs` can check that the release profile aborts on a
+# panic; enabling it has no effect unless that subcommand is invoked.
+test-panic = []
+
+[[bin]]
+name = "backlog-server"
+path = "src/main.rs"

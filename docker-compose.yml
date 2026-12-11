@@ -91,6 +91,52 @@ services:
         bind:
           create_host_path: false
 
+  # Disk-backed channel queue state (phase 2 of the channel queue
+  # design). Same image as backlog-server; the entrypoint selects the
+  # channel binary. Runs on one host only, with the same profile.
+  #
+  # Everything is configured from .env the way backlog-server is:
+  #   CHANNEL_DATA_DIR_HOST          host directory mounted at /data
+  #   CHANNEL_SERVER_LISTEN          RESP address (default 0.0.0.0:6391)
+  #   CHANNEL_SERVER_METRICS_LISTEN  /metrics (default 0.0.0.0:9397)
+  #   CHANNEL_SERVER_PASSWORD        required for a non-loopback listen
+  #   CHANNEL_TIERS                  schedule tiers (default 5)
+  # Clients set CHANNEL_QUEUE_BACKEND=server and CHANNEL_SERVER_DSN to
+  # redis://<this host>:6391/0. Host networking is used like the video
+  # server, so the ports are the listen addresses and no port mapping is
+  # needed.
+  channel-server:
+    image: ghcr.io/scrapeexchange/backlog-server:latest
+    build: ./backlog-server
+    profiles: ["backlog"]
+    container_name: channel-server
+    env_file: .env
+    entrypoint: ["channel-server"]
+    command: ["serve"]
+    environment:
+      CHANNEL_SERVER_DATA_DIR: /data
+      CHANNEL_SERVER_LISTEN: >-
+        ${CHANNEL_SERVER_LISTEN:-0.0.0.0:6391}
+      CHANNEL_SERVER_METRICS_LISTEN: >-
+        ${CHANNEL_SERVER_METRICS_LISTEN:-0.0.0.0:9397}
+      CHANNEL_SERVER_PASSWORD: ${CHANNEL_SERVER_PASSWORD:-}
+      CHANNEL_SERVER_TIERS: ${CHANNEL_TIERS:-5}
+    user: "1002:1002"
+    network_mode: host
+    restart: unless-stopped
+    # Shutdown waits for a running partition merge and a checkpoint.
+    stop_grace_period: 15m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - type: bind
+        source: ${CHANNEL_DATA_DIR_HOST:-/mnt/backlog/channel}
+        target: /data
+        bind:
+          create_host_path: false
+
 # Uncomment the redis section to run a Redis server on your host
 #  redis:
 #    container_name: "redis"

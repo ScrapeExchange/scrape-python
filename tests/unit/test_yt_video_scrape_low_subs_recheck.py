@@ -17,7 +17,9 @@ from scrape_exchange.file_management import (
     VIDEO_YTDLP_FILE_PREFIX,
     AssetFileManagement,
 )
-from scrape_exchange.youtube.low_subs_recheck import LOW_SUBS_RELEASED_KEY
+from scrape_exchange.channel_scrape_queue import (
+    LOW_SUBS_RELEASED_KEY,
+)
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
 from tools import yt_video_scrape
 from tools.yt_video_scrape import (
