@@ -255,27 +255,42 @@ class TestChannelImportRedisIntegration(
     async def test_admission_interleaved_with_mark_and_promote(
         self,
     ) -> None:
+        # 150 calls run at once, more than the default pool's 100
+        # connections, which raises instead of waiting. A blocking
+        # pool makes the excess wait for a free connection while the
+        # calls still interleave.
+        blocking: aioredis.Redis = aioredis.Redis(
+            connection_pool=aioredis.BlockingConnectionPool.from_url(
+                REDIS_DSN, decode_responses=True, max_connections=50,
+            ),
+        )
+        queue: RedisChannelScrapeQueue = RedisChannelScrapeQueue(
+            blocking, self.settings,
+        )
         coros: list[Any] = []
         for n in range(50):
             channel_id: str = _cid(n)
             handle: str = _handle(n)
-            await self.queue.enqueue_unresolved(
+            await queue.enqueue_unresolved(
                 handle, source='cli',
             )
             coros.append(
-                self.queue.enqueue_new_many(
+                queue.enqueue_new_many(
                     [channel_id], source='cli', priority=False,
                 ),
             )
             coros.append(
-                self.queue.mark(
+                queue.mark(
                     f'i:{channel_id}', state=ChannelState.REMOVED,
                 ),
             )
             coros.append(
-                self.queue.promote_to_scheduled(handle, channel_id),
+                queue.promote_to_scheduled(handle, channel_id),
             )
-        await asyncio.gather(*coros)
+        try:
+            await asyncio.gather(*coros)
+        finally:
+            await blocking.aclose()
         for n in range(50):
             channel_id = _cid(n)
             member = f'i:{channel_id}'
