@@ -184,6 +184,47 @@ class StoreFullBackoffTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue.update_tier.await_count, 1)
         outcome.labels.assert_any_call(outcome='server_unavailable')
 
+    async def test_worker_continues_when_recording_failure_fails(self) -> None:
+        queue: MagicMock = _queue()
+        next_channel_id: str = 'UC2'
+        queue.pop_scheduled.side_effect = [[CHANNEL_ID], [next_channel_id]]
+        queue.mark_soft_unavailable.side_effect = ChannelServerUnavailable(
+            'connection reset',
+        )
+        shutdown: asyncio.Event = asyncio.Event()
+        active: dict[str, float] = {}
+        completed: MagicMock = MagicMock()
+
+        async def scrape_one(channel_id: str, **kwargs: Any) -> None:
+            if channel_id == CHANNEL_ID:
+                raise ConnectionError('video backlog unavailable')
+            shutdown.set()
+
+        with (
+            patch.object(scraper, '_scrape_one_queued', side_effect=scrape_one)
+            as scrape,
+            self.assertLogs(level='WARNING'),
+        ):
+            await scraper._scrape_scheduled_worker(
+                worker_index=0,
+                queue=queue,
+                settings=_settings(),
+                fm=MagicMock(),
+                creator_map_backend=AsyncMock(),
+                http_client=MagicMock(),
+                shutdown_event=shutdown,
+                active_started_at=active,
+                record_completed=completed,
+            )
+
+        queue.mark_soft_unavailable.assert_awaited_once_with(
+            CHANNEL_ID, last_error='video backlog unavailable',
+        )
+        self.assertEqual(scrape.await_count, 2)
+        self.assertEqual(scrape.await_args.args, (next_channel_id,))
+        self.assertEqual(completed.call_count, 2)
+        self.assertEqual(active, {})
+
 
 class ShutdownRequeueTest(unittest.IsolatedAsyncioTestCase):
 
