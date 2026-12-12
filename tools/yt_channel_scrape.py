@@ -1949,10 +1949,29 @@ async def _scrape_scheduled_worker(
                 'queued channel scrape failed after pop',
                 extra={'channel_id': channel_id},
             )
-            await queue.mark_soft_unavailable(
-                channel_id,
-                last_error=str(exc),
-            )
+            try:
+                await queue.mark_soft_unavailable(
+                    channel_id,
+                    last_error=str(exc),
+                )
+            except Exception:
+                # The write may have landed. Leave recovery to the queue
+                # and keep this task available to claim more work.
+                logging.getLogger(__name__).exception(
+                    'Could not mark channel soft unavailable after scrape',
+                    extra={
+                        'channel_id': channel_id,
+                        'worker_index': worker_index,
+                    },
+                )
+                CHANNEL_SCRAPE_OUTCOMES.labels(
+                    outcome='mark_soft_unavailable_failed',
+                ).inc()
+                await _worker_sleep(
+                    settings.channel_queue_idle_poll_seconds,
+                    worker_index=worker_index,
+                )
+                continue
             CHANNEL_SCRAPE_OUTCOMES.labels(
                 outcome='soft_unavailable',
             ).inc()
