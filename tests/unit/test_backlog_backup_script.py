@@ -7,6 +7,7 @@ data dir and prints its container path) and ``rm -rf -- <path>``
 (it removes the matching host path, as the container user would).
 '''
 
+import datetime
 import os
 import shutil
 import stat
@@ -28,6 +29,12 @@ if [[ "$*" == *"BACKLOG.SNAPSHOT"* ]]; then
     mkdir -p "$FAKE_HOST_DATA/snapshots/youtube_video-1/gen"
     echo data > "$FAKE_HOST_DATA/snapshots/youtube_video-1/gen/base"
     echo '"/data/snapshots/youtube_video-1"'
+    exit 0
+fi
+if [[ "$*" == *"CHANNEL.SNAPSHOT"* ]]; then
+    mkdir -p "$FAKE_HOST_DATA/snapshots/channel-1/gen"
+    echo channel > "$FAKE_HOST_DATA/snapshots/channel-1/gen/base"
+    echo '"/data/snapshots/channel-1"'
     exit 0
 fi
 if [[ "$*" == *" rm -rf -- /data/"* ]]; then
@@ -56,7 +63,7 @@ class TestBacklogBackupScript(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp)
 
-    def _run(self) -> subprocess.CompletedProcess[str]:
+    def _run(self, **extra: str) -> subprocess.CompletedProcess[str]:
         env: dict[str, str] = {
             'PATH': f'{self.bin}:{os.environ["PATH"]}',
             'HOME': str(self.tmp),
@@ -67,6 +74,7 @@ class TestBacklogBackupScript(unittest.TestCase):
             'FAKE_LOG': str(self.log),
             'FAKE_HOST_DATA': str(self.host_data),
         }
+        env.update(extra)
         return subprocess.run(
             ['bash', str(SCRIPT)], env=env, capture_output=True,
             text=True, timeout=60,
@@ -102,6 +110,32 @@ class TestBacklogBackupScript(unittest.TestCase):
         self.assertEqual(len(dated), 1)
         self.assertEqual(
             (dated[0] / 'gen' / 'base').read_text(), 'data\n',
+        )
+
+
+    def test_channel_snapshot_passes_the_password(self) -> None:
+        '''The channel block auths the snapshot like the video block.
+
+        Before this test the channel exec had no ``-e REDISCLI_AUTH``,
+        so the password prefix stayed on the host side and the server
+        answered NOAUTH on every nightly run.
+        '''
+        target: Path = self.tmp / 'channel-backups'
+        result: subprocess.CompletedProcess[str] = self._run(
+            CHANNEL_BACKUP_TARGET=str(target),
+            CHANNEL_DATA_DIR_HOST=str(self.host_data),
+            CHANNEL_SERVER_PASSWORD='secret-for-test',
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log: str = self.log.read_text()
+        self.assertIn(
+            'exec -e REDISCLI_AUTH channel-server redis-cli', log,
+        )
+        self.assertIn('auth=secret-for-test', log)
+        today: str = datetime.datetime.now(
+            datetime.UTC).strftime('%Y-%m-%d')
+        self.assertEqual(
+            (target / today / 'gen' / 'base').read_text(), 'channel\n',
         )
 
 

@@ -121,13 +121,16 @@ done
 # Its snapshot covers the whole store (every partition, the schedule and
 # the WAL), so CHANNEL.SNAPSHOT takes no queue argument.
 #
-#   CHANNEL_PASSWORD           RESP password (unset for loopback)
+#   CHANNEL_PASSWORD           RESP password (falls back to
+#                              CHANNEL_SERVER_PASSWORD; unset for loopback)
 #   CHANNEL_PORT               RESP port (default 6391)
-#   CHANNEL_DATA_DIR           data dir as the server sees it (default /data)
+#   CHANNEL_DATA_DIR           data dir as the server sees it
+#                              (default /data)
 #   CHANNEL_DATA_DIR_HOST      the same directory on this host
 #   CHANNEL_BACKUP_TARGET      rsync destination for the channel store
 #   CHANNEL_BACKUP_KEEP_DAYS   days of backups to keep (default KEEP_DAYS)
-#   CHANNEL_REDIS_CLI          default "docker exec channel-server redis-cli"
+#   CHANNEL_REDIS_CLI          default "docker exec -e REDISCLI_AUTH
+#                              channel-server redis-cli"
 #   CHANNEL_REMOVE_SNAPSHOT    default "docker exec channel-server rm -rf --"
 #
 # Runs in a subshell so its EXIT trap (which removes its own snapshot)
@@ -138,12 +141,14 @@ if [[ -n "${CHANNEL_BACKUP_TARGET:-}" ]]; then
         channel_port="${CHANNEL_PORT:-6391}"
         channel_server_dir="${CHANNEL_DATA_DIR:-/data}"
         channel_keep="${CHANNEL_BACKUP_KEEP_DAYS:-$KEEP_DAYS}"
+        channel_password="${CHANNEL_PASSWORD:-${CHANNEL_SERVER_PASSWORD:-}}"
         read -r -a channel_cli <<< \
-            "${CHANNEL_REDIS_CLI:-docker exec channel-server redis-cli}"
+            "${CHANNEL_REDIS_CLI:-docker exec -e REDISCLI_AUTH \
+channel-server redis-cli}"
         read -r -a channel_remove <<< \
             "${CHANNEL_REMOVE_SNAPSHOT:-docker exec channel-server rm -rf --}"
 
-        channel_snapshot="$(REDISCLI_AUTH="${CHANNEL_PASSWORD:-}" \
+        channel_snapshot="$(REDISCLI_AUTH="$channel_password" \
             "${channel_cli[@]}" -p "$channel_port" --no-raw \
             CHANNEL.SNAPSHOT | tr -d '"')"
         case "$channel_snapshot" in
