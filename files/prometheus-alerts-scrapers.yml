@@ -652,3 +652,42 @@ groups:
             their own, but a sustained rate means channels are stuck.
             Check channel_delta_bytes/channel_wal_bytes against their
             caps, channel_fs_free_bytes, and channel_merge_failures_total.
+
+      # A nightly backup's snapshot lives for minutes. While any
+      # snapshot exists the server merges at most 10% of partitions,
+      # so the WAL cannot be truncated and fills to its cap in a few
+      # hours, after which every claim is refused.
+      - alert: ChannelServerSnapshotStale
+        expr: channel_snapshots > 0
+        for: 2h
+        labels:
+          severity: critical
+        annotations:
+          summary: "channel-server has kept a snapshot for over 2 hours"
+          description: >-
+            {{ $value }} snapshot directories exist under the channel
+            data directory's snapshots/. A backup removes its snapshot
+            once the copy is done, so this one is orphaned: the backup
+            was killed, or CHANNEL.SNAPSHOT timed out on the client
+            while the server still made the snapshot. Merges are
+            limited to 10% of partitions while it exists, so
+            channel_wal_bytes climbs to its cap and claims stop. Check
+            the backup log, then remove the directory with
+            `docker exec channel-server rm -rf -- /data/snapshots/<stamp>`.
+
+      - alert: ChannelServerWalNearCap
+        expr: channel_wal_bytes / channel_wal_cap_bytes > 0.8
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            channel-server WAL is at {{ $value | humanizePercentage }}
+            of its cap
+          description: >-
+            At the cap the server refuses claims and new channels, and
+            the fleet's channel scrapers stop. The WAL is truncated
+            only after every changed partition has merged, so check
+            channel_snapshots (a snapshot holds back merges),
+            channel_merge_skipped_total by reason, and
+            channel_merge_failures_total.

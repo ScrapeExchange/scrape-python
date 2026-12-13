@@ -61,6 +61,12 @@ const MAX_SCANS: usize = 4;
 /// the bound is here so a wedged scan cannot hold a slot forever.
 const DEFAULT_SCAN_WAIT: Duration = Duration::from_secs(30 * 60);
 
+/// How long the connection layer waits for `CHANNEL.SNAPSHOT`. The
+/// snapshot checkpoints the whole store on the owner task first, which
+/// takes minutes on a full store; at the default 30 s the client gave
+/// up while the server went on to make a snapshot nobody removed.
+pub const SNAPSHOT_WAIT: Duration = Duration::from_secs(15 * 60);
+
 /// One command's argument vector, the flag that abandons the work
 /// behind it, and the channel its reply goes to.
 type Command = (Vec<Vec<u8>>, Option<Arc<AtomicBool>>, oneshot::Sender<Value>);
@@ -294,18 +300,26 @@ pub fn spawn_owner_with(
                     }
                     let size: usize = batch.len();
                     let now: u32 = now_seconds();
-                    let mut ready: Vec<(oneshot::Sender<Value>, Value)> =
-                        Vec::with_capacity(size);
+                    let mut ready: Vec<Ready> = Vec::with_capacity(size);
                     let mut scans_ready: Vec<ScanReady> = Vec::new();
                     for (args, abandon, reply) in batch {
                         match Request::parse(&args) {
-                            Ok(request) => match owner.dispatch(request, now) {
-                                Reply::Now(value) => ready.push((reply, value)),
-                                Reply::Scan(job) => {
-                                    scans_ready.push((reply, job, abandon));
+                            Ok(request) => {
+                                let snapshot: bool =
+                                    matches!(request, Request::Snapshot);
+                                match owner.dispatch(request, now) {
+                                    Reply::Now(value) => {
+                                        ready.push((reply, value, snapshot));
+                                    }
+                                    Reply::Scan(job) => {
+                                        scans_ready
+                                            .push((reply, job, abandon));
+                                    }
                                 }
-                            },
-                            Err(text) => ready.push((reply, error_reply(text))),
+                            }
+                            Err(text) => {
+                                ready.push((reply, error_reply(text), false));
+                            }
                         }
                     }
                     // Nothing leaves the owner task before the batch
@@ -326,8 +340,12 @@ pub fn spawn_owner_with(
                     if let Some(counter) = &rt.hooks.syncs {
                         counter.store(owner.store.sync_count(), Relaxed);
                     }
-                    for (reply, value) in ready {
-                        let _ = reply.send(value);
+                    for (reply, value, snapshot) in ready {
+                        if let Err(value) = reply.send(value)
+                            && snapshot
+                        {
+                            discard_snapshot(value);
+                        }
                     }
                     for (reply, job, abandon) in scans_ready {
                         spawn_scan(job, reply, abandon, &scans);
@@ -494,6 +512,42 @@ pub fn spawn_owner_with(
         }),
         OwnerTask { join: handle },
     )
+}
+
+/// A reply the owner holds until the batch is durable, and whether it
+/// answers `CHANNEL.SNAPSHOT`.
+type Ready = (oneshot::Sender<Value>, Value, bool);
+
+/// Remove the snapshot a `CHANNEL.SNAPSHOT` reply names when the client
+/// is gone. Nobody else knows its path, and while it exists merges are
+/// capped, so the WAL would fill to its cap and the server would refuse
+/// every claim. The removal runs off the owner task.
+fn discard_snapshot(reply: Value) {
+    let Value::Bulk(Some(raw)) = reply else {
+        return;
+    };
+    let path: PathBuf = PathBuf::from(String::from_utf8_lossy(&raw).as_ref());
+    let under_snapshots: bool = path
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == crate::snapshot::SNAPSHOTS_DIR);
+    if !under_snapshots {
+        warn!(path = %path.display(), "not removing an unexpected path");
+        return;
+    }
+    warn!(
+        path = %path.display(),
+        "client left before the snapshot reply; removing the snapshot"
+    );
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = std::fs::remove_dir_all(&path) {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "could not remove the abandoned snapshot"
+            );
+        }
+    });
 }
 
 /// A scan whose reply waits for the batch's fsync, with the flag the
@@ -884,6 +938,8 @@ impl AppHandler for ChannelApp {
     fn wait_timeout(&self, cmd: &[Vec<u8>]) -> Duration {
         if is_scan(cmd) {
             self.scan_wait
+        } else if matches!(Request::parse(cmd), Ok(Request::Snapshot)) {
+            SNAPSHOT_WAIT
         } else {
             conn::OWNER_WAIT
         }
@@ -944,6 +1000,85 @@ mod tests {
         assert_eq!(app.wait_timeout(&pop), conn::OWNER_WAIT);
         drop(app);
         task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_waits_longer_than_an_owner_command() {
+        // A snapshot checkpoints the whole store on the owner; on a
+        // full store that takes minutes, not the 30 s other commands
+        // get.
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (app, task) = spawn_owner(owner);
+        let snapshot: Vec<Vec<u8>> = vec![b"CHANNEL.SNAPSHOT".to_vec()];
+        assert_eq!(app.wait_timeout(&snapshot), SNAPSHOT_WAIT);
+        assert!(SNAPSHOT_WAIT > conn::OWNER_WAIT);
+        drop(app);
+        task.await.unwrap();
+    }
+
+    /// Send CHANNEL.SNAPSHOT straight to the owner. With *keep* false
+    /// the reply's receiver is dropped first, as when the connection
+    /// layer has given up on the client.
+    async fn send_snapshot(
+        app: &ChannelApp,
+        keep: bool,
+    ) -> Option<oneshot::Receiver<Value>> {
+        let (tx, rx) = oneshot::channel();
+        let cmd: Vec<Vec<u8>> = vec![b"CHANNEL.SNAPSHOT".to_vec()];
+        let rx: Option<oneshot::Receiver<Value>> = keep.then_some(rx);
+        app.tx.send((cmd, None, tx)).await.unwrap();
+        rx
+    }
+
+    async fn wait_for_snapshots(dir: &Path, want: u64) -> u64 {
+        let mut seen: u64 = crate::snapshot::count(dir);
+        for _ in 0..100 {
+            if seen == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            seen = crate::snapshot::count(dir);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_snapshot_is_removed() {
+        // The client timed out while the owner was still making the
+        // snapshot: nobody will copy or remove it, and while it exists
+        // merges are capped, so the WAL fills to its cap.
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (app, task) = spawn_owner(owner);
+        assert!(send_snapshot(&app, false).await.is_none());
+        // INFO is answered after the snapshot: the owner is serial.
+        let info: Vec<Vec<u8>> = vec![b"CHANNEL.INFO".to_vec()];
+        let mut conn: ConnState = ConnState::default();
+        let _ = app.dispatch(&info, &mut conn).await;
+        assert_eq!(wait_for_snapshots(dir.path(), 0).await, 0);
+        drop(app);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delivered_snapshot_is_kept() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (app, task) = spawn_owner(owner);
+        let rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        let path: PathBuf = match rx.await.unwrap() {
+            Value::Bulk(Some(path)) => {
+                PathBuf::from(String::from_utf8(path).unwrap())
+            }
+            other => panic!("snapshot reply: {other:?}"),
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(path.is_dir());
+        assert_eq!(crate::snapshot::count(dir.path()), 1);
+        drop(app);
+        task.await.unwrap();
     }
 
     #[test]
