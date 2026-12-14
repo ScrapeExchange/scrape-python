@@ -1476,6 +1476,21 @@ mod tests {
         Owner::open(dir, &store_config, config, 1).unwrap()
     }
 
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn checkpoint_hold_keeps_the_job_running() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut owner: Owner = dummy_owner(dir.path());
+        let started: std::time::Instant = std::time::Instant::now();
+        owner.checkpoint().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        owner.checkpoint_hold = Duration::from_secs(1);
+        let started: std::time::Instant = std::time::Instant::now();
+        owner.checkpoint().unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
     #[tokio::test]
     async fn a_scan_waits_for_as_long_as_the_runtime_says() {
         // SCHEDSTATS over tens of millions of entries needs well over
