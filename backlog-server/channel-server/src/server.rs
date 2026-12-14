@@ -150,9 +150,11 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
         free_space,
         stop: stop_rx.clone(),
         stop_tx: stop.clone(),
+        mem: Arc::default(),
         #[cfg(test)]
         hooks: cfg.hooks.clone(),
     };
+    crate::memstats::spawn_sampler(cfg.data_dir.clone(), Arc::clone(&rt.mem));
     let (app, owner): (Arc<ChannelApp>, OwnerTask) =
         spawn_owner_with(owner, rt);
 

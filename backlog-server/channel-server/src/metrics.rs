@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::counts::STATE_COUNT;
+use crate::memstats::MemReadings;
 use crate::record::State;
 
 const MERGE_BUCKETS: &[f64] =
@@ -177,7 +178,12 @@ impl ChannelMetrics {
     }
 
     /// Render the whole `/metrics` body.
-    pub fn render(&self, snap: &Snapshot, proc: &ProcessStats) -> String {
+    pub fn render(
+        &self,
+        snap: &Snapshot,
+        proc: &ProcessStats,
+        mem: &MemReadings,
+    ) -> String {
         let mut out: String = String::new();
         let g = self.lock();
         family(
@@ -391,8 +397,51 @@ impl ChannelMetrics {
             "RLIMIT_NOFILE soft limit",
         );
         let _ = writeln!(out, "channel_fd_limit {}", proc.fd_limit);
+        render_memory(&mut out, mem);
         out
     }
+}
+
+/// The process and allocator memory gauges; each only when present.
+fn render_memory(out: &mut String, mem: &MemReadings) {
+    if let Some(anon) = mem.proc.anon {
+        simple_gauge(
+            out,
+            "channel_process_resident_anon_bytes",
+            "Anonymous resident memory (RssAnon) of this process",
+            anon,
+        );
+    }
+    if let Some(file) = mem.proc.file {
+        simple_gauge(
+            out,
+            "channel_process_resident_file_bytes",
+            "File-backed resident memory (RssFile) of this process",
+            file,
+        );
+    }
+    let Some(alloc) = mem.alloc else {
+        return;
+    };
+    simple_gauge(
+        out,
+        "channel_allocator_allocated_bytes",
+        "Bytes the process holds in live allocations (jemalloc)",
+        alloc.allocated,
+    );
+    simple_gauge(
+        out,
+        "channel_allocator_active_bytes",
+        "Bytes in pages holding live allocations (jemalloc)",
+        alloc.active,
+    );
+    simple_gauge(
+        out,
+        "channel_allocator_resident_bytes",
+        "Bytes resident in jemalloc mappings; resident minus active is \
+         allocator overhead plus unused pages jemalloc keeps",
+        alloc.resident,
+    );
 }
 
 /// One gauge with no labels.
@@ -473,9 +522,43 @@ mod tests {
             open_fds: 40,
             fd_limit: 65_536,
         };
-        let s: String = m.render(&snap, &proc);
+        let s: String = m.render(&snap, &proc, &MemReadings::default());
         assert!(s.contains("channel_snapshot_oldest_age_seconds 1234"));
         assert!(s.contains("channel_snapshots_reclaimed_total 3"));
+    }
+
+    #[test]
+    fn render_emits_present_memory_gauges_only() {
+        use crate::memstats::{AllocatorStats, ProcMemory};
+        let m: ChannelMetrics = ChannelMetrics::new();
+        let proc: ProcessStats = ProcessStats {
+            connections: 1,
+            connection_limit: 4096,
+            open_fds: 40,
+            fd_limit: 65_536,
+        };
+        let mem: MemReadings = MemReadings {
+            proc: ProcMemory {
+                anon: Some(5),
+                file: None,
+            },
+            alloc: Some(AllocatorStats {
+                allocated: 1,
+                active: 2,
+                resident: 3,
+            }),
+            ..MemReadings::default()
+        };
+        let s: String = m.render(&snapshot(), &proc, &mem);
+        assert!(s.contains("channel_process_resident_anon_bytes 5"));
+        assert!(s.contains("channel_allocator_allocated_bytes 1"));
+        assert!(s.contains("channel_allocator_active_bytes 2"));
+        assert!(s.contains("channel_allocator_resident_bytes 3"));
+        assert!(!s.contains("channel_process_resident_file_bytes"));
+
+        let s: String = m.render(&snapshot(), &proc, &MemReadings::default());
+        assert!(!s.contains("channel_process_resident_"));
+        assert!(!s.contains("channel_allocator_"));
     }
 
     #[test]
@@ -497,7 +580,8 @@ mod tests {
             open_fds: 40,
             fd_limit: 65_536,
         };
-        let s: String = m.render(&snapshot(), &proc);
+        let s: String =
+            m.render(&snapshot(), &proc, &MemReadings::default());
         assert!(s.contains("channel_state_count{state=\"scheduled\"} 3"));
         assert!(s.contains("channel_queued{tier=\"0\"} 2"));
         assert!(s.contains("channel_leases{kind=\"held\"} 1"));

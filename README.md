@@ -162,6 +162,22 @@ The reclaim sweep runs once at startup and every 5 minutes, so a
 snapshot that nobody deletes (a copy that was killed, say) ages out
 instead of pinning a whole generation of data files for ever.
 
+Memory: the server runs on jemalloc with background purging
+(`background_thread:true`), so freed memory goes back to the OS and
+resident memory follows what the process actually holds. To change
+jemalloc options at run time, set `_RJEM_MALLOC_CONF` (for example
+`_RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000`). The
+`/metrics` endpoint exports:
+
+- `channel_process_resident_anon_bytes` and
+  `channel_process_resident_file_bytes` — the process's anonymous and
+  file-backed resident memory;
+- `channel_allocator_allocated_bytes`, `..._active_bytes` and
+  `..._resident_bytes` — jemalloc's view. Allocated is what the process
+  holds (deltas, older versions kept alive by a running scan or
+  checkpoint); resident minus active is allocator overhead plus freed
+  pages jemalloc has not returned yet.
+
 Nightly backup: set `CHANNEL_BACKUP_TARGET` (and `CHANNEL_DATA_DIR_HOST`)
 next to the video store's variables and `files/backlog-backup.sh` also
 runs `CHANNEL.SNAPSHOT` and rsyncs it the same way. Restore by copying a

@@ -22,6 +22,7 @@ pub mod id;
 pub mod import;
 pub mod leases;
 pub mod manifest;
+pub mod memstats;
 pub mod merge;
 pub mod metrics;
 pub mod ops_terminal;
