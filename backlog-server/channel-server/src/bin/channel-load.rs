@@ -1029,14 +1029,18 @@ async fn scrape_metrics(url: &str) -> std::io::Result<HashMap<String, f64>> {
 fn parse_metrics(body: &str) -> HashMap<String, f64> {
     let mut values: HashMap<String, f64> = HashMap::new();
     for line in body.lines() {
-        if line.starts_with('#') || line.contains('{') {
+        if line.starts_with('#') {
             continue;
         }
         let mut parts = line.split_whitespace();
         if let (Some(name), Some(value)) = (parts.next(), parts.next())
             && let Ok(value) = value.parse::<f64>()
         {
-            values.insert(name.to_string(), value);
+            // Histogram sums and counts come with an empty label set.
+            let name: &str = name.strip_suffix("{}").unwrap_or(name);
+            if !name.contains('{') {
+                values.insert(name.to_string(), value);
+            }
         }
     }
     values
@@ -1426,7 +1430,7 @@ mod tests {
     fn metrics_parse_skips_comments_and_labels() {
         let body: &str = "HTTP/1.0 200 OK\r\n\r\n# HELP x\n\
             channel_delta_bytes 1234\n\
-            channel_checkpoint_run_seconds_count 7\n\
+            channel_checkpoint_run_seconds_count{} 7\n\
             channel_checkpoint_run_seconds_bucket{le=\"1\"} 3\n";
         let m: HashMap<String, f64> = parse_metrics(body);
         assert_eq!(m.get("channel_delta_bytes"), Some(&1234.0));
