@@ -110,6 +110,8 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
     })
     .await
     .context("owner open task panicked")??;
+    #[cfg(feature = "test-hooks")]
+    let owner: Owner = with_checkpoint_hold(owner);
 
     let (stop, stop_rx) = watch::channel(false);
     let metrics: Arc<ChannelMetrics> = Arc::new(ChannelMetrics::new());
@@ -148,9 +150,11 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
         free_space,
         stop: stop_rx.clone(),
         stop_tx: stop.clone(),
+        mem: Arc::default(),
         #[cfg(test)]
         hooks: cfg.hooks.clone(),
     };
+    crate::memstats::spawn_sampler(cfg.data_dir.clone(), Arc::clone(&rt.mem));
     let (app, owner): (Arc<ChannelApp>, OwnerTask) =
         spawn_owner_with(owner, rt);
 
@@ -183,6 +187,25 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
         owner,
         serving,
     })
+}
+
+/// Test-only: set the checkpoint hold from
+/// `CHANNEL_SERVER_TEST_CHECKPOINT_HOLD_SECS` (whole seconds).
+#[cfg(feature = "test-hooks")]
+fn with_checkpoint_hold(mut owner: Owner) -> Owner {
+    const HOLD_ENV: &str = "CHANNEL_SERVER_TEST_CHECKPOINT_HOLD_SECS";
+    let secs: u64 = std::env::var(HOLD_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if secs > 0 {
+        tracing::warn!(
+            hold_secs = secs,
+            "test hook: every checkpoint holds its store view this long"
+        );
+    }
+    owner.checkpoint_hold = Duration::from_secs(secs);
+    owner
 }
 
 fn unix_now() -> u32 {

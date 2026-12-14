@@ -22,6 +22,7 @@ pub mod id;
 pub mod import;
 pub mod leases;
 pub mod manifest;
+pub mod memstats;
 pub mod merge;
 pub mod metrics;
 pub mod ops_terminal;
@@ -51,3 +52,7 @@ pub use store::{
     Channel, MergeDone, MergeJob, ScanView, Store, StoreConfig, StoreError,
     SyncMode,
 };
+
+/// Items the cost measurements in `tests/delta_cost.rs` build on.
+#[doc(hidden)]
+pub use store::{DeltaMap, channel_bytes};

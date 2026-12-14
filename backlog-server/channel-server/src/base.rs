@@ -66,6 +66,11 @@ use crate::record::{Flags, RECORD_LAYOUT_VERSION, RECORD_LEN, Record};
 /// Every this many entries, one ID goes into the sparse index.
 pub const INDEX_STRIDE: usize = 4096;
 
+/// Blob entries between two in-memory blob index points. Entries vary
+/// in length, so a lookup steps over at most this many; at 24 bytes a
+/// point, a store of 100 M blob entries spends about 38 MB on them.
+pub const BLOB_INDEX_STRIDE: usize = 64;
+
 /// Bytes of one ID in `ids.<gen>`.
 const ID_LEN: usize = 16;
 /// Bytes of a blob entry's `(id, len)` prefix.
@@ -205,6 +210,28 @@ fn context(path: &Path, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{}: {err}", path.display()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// IDs read from the ids file by lookups on this thread.
+    static ID_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Blob entries stepped over by lookups on this thread.
+    static BLOB_STEPS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// `(ids read, blob entries stepped)` by lookups on this thread since
+/// the last [`reset_lookup_probes`].
+#[cfg(test)]
+pub(crate) fn lookup_probes() -> (u64, u64) {
+    (ID_READS.with(|c| c.get()), BLOB_STEPS.with(|c| c.get()))
+}
+
+#[cfg(test)]
+pub(crate) fn reset_lookup_probes() {
+    ID_READS.with(|c| c.set(0));
+    BLOB_STEPS.with(|c| c.set(0));
+}
+
 /// One partition's current base generation, mmap'd and read-only.
 pub struct PartitionBase {
     count: u64,
@@ -217,7 +244,7 @@ pub struct PartitionBase {
     ids_offset: usize,
     /// ID of every [`INDEX_STRIDE`]th record.
     ids_index: Vec<u128>,
-    /// `(id, file offset)` of every [`INDEX_STRIDE`]th blob entry.
+    /// `(id, file offset)` of every [`BLOB_INDEX_STRIDE`]th blob entry.
     blobs_index: Vec<(u128, usize)>,
 }
 
@@ -331,7 +358,7 @@ impl PartitionBase {
                     blobs_path.display()
                 )));
             }
-            if entry.is_multiple_of(INDEX_STRIDE) {
+            if entry.is_multiple_of(BLOB_INDEX_STRIDE) {
                 blobs_index.push((id, offset));
             }
             previous = Some(id);
@@ -353,6 +380,11 @@ impl PartitionBase {
             ids_index,
             blobs_index,
         })
+    }
+
+    /// The record of `id` without its blobs.
+    pub fn record(&self, id: ChannelId) -> Option<Record> {
+        self.find(id.0).map(|position| self.record_at(position))
     }
 
     /// The record and, when the record has blobs, its blob entry.
@@ -393,6 +425,8 @@ impl PartitionBase {
     }
 
     fn id_at(&self, position: usize) -> u128 {
+        #[cfg(test)]
+        ID_READS.with(|c| c.set(c.get() + 1));
         let ids: &Mmap = self.ids.as_ref().expect("non-empty base");
         read_u128(ids, self.ids_offset + position * ID_LEN)
             .expect("ids file was size-checked on open")
@@ -407,15 +441,16 @@ impl PartitionBase {
             .ids_index
             .partition_point(|probe| *probe <= id)
             .checked_sub(1)?;
-        let start: usize = slot * INDEX_STRIDE;
-        let end: usize = (start + INDEX_STRIDE).min(self.count as usize);
-        for position in start..end {
-            let probe: u128 = self.id_at(position);
-            if probe == id {
-                return Some(position);
-            }
-            if probe > id {
-                return None;
+        // IDs are fixed-width and sorted: binary-search the block.
+        let mut low: usize = slot * INDEX_STRIDE;
+        let mut high: usize =
+            (low + INDEX_STRIDE).min(self.count as usize);
+        while low < high {
+            let middle: usize = low + (high - low) / 2;
+            match self.id_at(middle).cmp(&id) {
+                std::cmp::Ordering::Equal => return Some(middle),
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
             }
         }
         None
@@ -436,6 +471,8 @@ impl PartitionBase {
             .unwrap_or(blobs.len());
         let mut offset: usize = start;
         while offset < end {
+            #[cfg(test)]
+            BLOB_STEPS.with(|c| c.set(c.get() + 1));
             let probe: u128 = read_u128(blobs, offset)?;
             if probe == id {
                 let len: usize = read_u32(blobs, offset + 16)? as usize;
@@ -831,6 +868,60 @@ mod tests {
         assert_eq!(base.wal_cut(), 0);
         assert_eq!(base.iter().count(), 0);
         assert!(base.get(ChannelId(7)).is_none());
+    }
+
+    /// A base of `n` records with IDs 2, 4, 6, ..., so every odd ID
+    /// is absent, and a short note on every record.
+    fn spaced_base(
+        dir: &Path,
+        n: u128,
+    ) -> (PartitionBase, Vec<(ChannelId, Record, Option<Blobs>)>) {
+        let items: Vec<(ChannelId, Record, Option<Blobs>)> = (0..n)
+            .map(|i| (ChannelId(2 * i + 2), due_record(i), Some(note(i))))
+            .collect();
+        write_generation(dir, 4, 1, 0, items.iter().cloned(), &pacer())
+            .unwrap();
+        (PartitionBase::open(dir, 4, 1).unwrap(), items)
+    }
+
+    /// Positions at the start, end and block edges of a 20,000-record
+    /// base, and in between.
+    const SAMPLE: [usize; 10] =
+        [0, 1, 4_095, 4_096, 4_097, 8_191, 8_192, 12_345, 16_384, 19_999];
+
+    #[test]
+    fn lookups_read_a_logarithmic_number_of_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let (base, items) = spaced_base(d.path(), 20_000);
+        for position in SAMPLE {
+            let (id, record, _) = &items[position];
+            reset_lookup_probes();
+            let (got, _) = base.get(*id).expect("id is present");
+            assert_eq!(got.next_due, record.next_due, "{id}");
+            let (ids_read, _) = lookup_probes();
+            assert!(ids_read <= 16, "{ids_read} ids read for {id}");
+            // The absent ID just above it.
+            reset_lookup_probes();
+            assert!(base.get(ChannelId(id.0 + 1)).is_none());
+            let (ids_read, _) = lookup_probes();
+            assert!(ids_read <= 16, "{ids_read} ids read for {}", id.0 + 1);
+        }
+        assert!(base.get(ChannelId(1)).is_none());
+        assert!(base.get(ChannelId(u128::MAX)).is_none());
+    }
+
+    #[test]
+    fn blob_lookups_step_over_a_short_run() {
+        let d = tempfile::tempdir().unwrap();
+        let (base, items) = spaced_base(d.path(), 20_000);
+        for position in SAMPLE {
+            let (id, _, blobs) = &items[position];
+            reset_lookup_probes();
+            let (_, got) = base.get(*id).expect("id is present");
+            assert_eq!(got.as_ref(), blobs.as_ref(), "{id}");
+            let (_, steps) = lookup_probes();
+            assert!(steps <= 64, "{steps} blob entries stepped for {id}");
+        }
     }
 
     #[test]

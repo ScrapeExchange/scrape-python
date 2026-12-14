@@ -86,6 +86,11 @@ pub struct Owner {
     /// checkpoint job only publishes when it is unchanged since its
     /// begin.
     checkpoint_generation: u64,
+    /// Test-only: how long a checkpoint job keeps running, and keeps
+    /// its store view, after writing its files. Zero by default; the
+    /// server sets it from `CHANNEL_SERVER_TEST_CHECKPOINT_HOLD_SECS`.
+    #[cfg(feature = "test-hooks")]
+    pub checkpoint_hold: std::time::Duration,
 }
 
 impl Owner {
@@ -159,6 +164,8 @@ impl Owner {
             views_dirty: false,
             snapshot_slot: false,
             checkpoint_generation: 0,
+            #[cfg(feature = "test-hooks")]
+            checkpoint_hold: std::time::Duration::ZERO,
         })
     }
 
@@ -257,6 +264,10 @@ impl Owner {
         // With the import/snapshot exclusion this is always false
         // here; copying it keeps the invariant if that ever changes.
         fresh.snapshot_slot = self.snapshot_slot;
+        #[cfg(feature = "test-hooks")]
+        {
+            fresh.checkpoint_hold = self.checkpoint_hold;
+        }
         // A fresh store opens in `Immediate`; keep the server's
         // group-commit mode.
         fresh.store.set_sync_mode(self.store.sync_mode());
@@ -304,6 +315,8 @@ impl Owner {
             schedule,
             due,
             view: self.store.scan_view(),
+            #[cfg(feature = "test-hooks")]
+            hold: self.checkpoint_hold,
         })
     }
 
@@ -394,6 +407,10 @@ pub struct CheckpointJob {
     /// The store as of the begin. Holding it makes the owner copy a
     /// partition's live delta on its next write, as a scan does.
     view: ScanView,
+    /// Test-only: time to keep running, and holding `view`, after
+    /// the files are written.
+    #[cfg(feature = "test-hooks")]
+    hold: std::time::Duration,
 }
 
 impl CheckpointJob {
@@ -408,6 +425,8 @@ impl CheckpointJob {
             schedule,
             due,
             view,
+            #[cfg(feature = "test-hooks")]
+            hold,
         } = self;
         let leased: HashSet<ChannelId> =
             leases.iter().map(|lease| lease.0).collect();
@@ -427,6 +446,11 @@ impl CheckpointJob {
                     return Err(err);
                 }
             };
+        #[cfg(feature = "test-hooks")]
+        if !hold.is_zero() {
+            std::thread::sleep(hold);
+        }
+        drop(view);
         Ok(CheckpointDone {
             generation,
             lsn,

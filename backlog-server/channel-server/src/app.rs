@@ -31,7 +31,8 @@ use tracing::{error, info, warn};
 use crate::backpressure::over_soft;
 use crate::commands::{Reply, Request, bulk, error_reply};
 use crate::merge;
-use crate::metrics::{ChannelMetrics, Snapshot, process_stats};
+use crate::memstats::MemReadings;
+use crate::metrics::{ChannelMetrics, ProcessStats, Snapshot};
 use crate::owner::{CheckpointDone, CheckpointJob, Owner};
 use crate::scan::{ScanJob, ScanOutcome};
 use crate::store::{MergeDone, SyncMode};
@@ -321,6 +322,9 @@ pub struct OwnerRuntime {
     /// The sender for [`OwnerRuntime::stop`], kept alive so the owner
     /// never sees a closed channel before a real shutdown.
     pub stop_tx: watch::Sender<bool>,
+    /// Memory, fd and snapshot readings, refreshed off the owner by
+    /// [`crate::memstats::spawn_sampler`] on the serving path only.
+    pub mem: Arc<Mutex<MemReadings>>,
     #[cfg(test)]
     pub hooks: TestHooks,
 }
@@ -347,6 +351,7 @@ impl OwnerRuntime {
             free_space: Arc::new(|_: &Path| u64::MAX),
             stop,
             stop_tx,
+            mem: Arc::default(),
             #[cfg(test)]
             hooks: TestHooks::default(),
         }
@@ -1321,15 +1326,29 @@ fn refresh_views(
     expired_total: u64,
 ) {
     set_snapshot(info, owner);
-    let snapshot: Snapshot = build_snapshot(owner, expired_total);
-    let proc = process_stats(conn::connections(), rt.connection_limit);
-    let body: String = rt.metrics.render(&snapshot, &proc);
+    // Cached by the sampler: no /proc, read_dir or mallctl here.
+    let mem: MemReadings = match rt.mem.lock() {
+        Ok(mem) => mem.clone(),
+        Err(_) => MemReadings::default(),
+    };
+    let snapshot: Snapshot = build_snapshot(owner, expired_total, &mem);
+    let proc: ProcessStats = ProcessStats {
+        connections: conn::connections(),
+        connection_limit: rt.connection_limit,
+        open_fds: mem.open_fds,
+        fd_limit: mem.fd_limit,
+    };
+    let body: String = rt.metrics.render(&snapshot, &proc, &mem);
     if let Ok(mut cached) = metrics_body.lock() {
         *cached = body;
     }
 }
 
-fn build_snapshot(owner: &Owner, expired_total: u64) -> Snapshot {
+fn build_snapshot(
+    owner: &Owner,
+    expired_total: u64,
+    mem: &MemReadings,
+) -> Snapshot {
     let counts = owner.store.counts();
     let tiers: usize = usize::from(owner.config().tiers);
     let leased: Vec<u64> = owner.leases.leased_by_tier();
@@ -1354,11 +1373,8 @@ fn build_snapshot(owner: &Owner, expired_total: u64) -> Snapshot {
         delta_cap: caps.delta_hard,
         wal_cap: caps.wal_hard,
         busy_replies: owner.busy_replies(),
-        snapshots: crate::snapshot::count(owner.store.dir()),
-        oldest_snapshot_age: crate::snapshot::oldest_age(
-            owner.store.dir(),
-            u64::from(now_seconds()),
-        ),
+        snapshots: mem.snapshots,
+        oldest_snapshot_age: mem.oldest_snapshot_age,
     }
 }
 
@@ -1474,6 +1490,21 @@ mod tests {
             ..StoreConfig::default()
         };
         Owner::open(dir, &store_config, config, 1).unwrap()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn checkpoint_hold_keeps_the_job_running() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut owner: Owner = dummy_owner(dir.path());
+        let started: std::time::Instant = std::time::Instant::now();
+        owner.checkpoint().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        owner.checkpoint_hold = Duration::from_secs(1);
+        let started: std::time::Instant = std::time::Instant::now();
+        owner.checkpoint().unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -2261,7 +2292,8 @@ mod tests {
     fn build_snapshot_counts_queued_minus_leased() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
         let owner: Owner = dummy_owner(d.path());
-        let snap: Snapshot = build_snapshot(&owner, 4);
+        let snap: Snapshot =
+            build_snapshot(&owner, 4, &MemReadings::default());
         assert_eq!(snap.queued_by_tier.len(), 2);
         assert_eq!(snap.near_heap.len(), 2);
         assert_eq!(snap.expired_total, 4);
