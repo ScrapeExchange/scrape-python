@@ -37,6 +37,7 @@
 //! while version 1 values from an older store keep decoding.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::id::ChannelId;
 
@@ -178,13 +179,31 @@ pub enum BlobError {
 }
 
 /// The variable fields of one channel, ordered by [`BlobField`].
+///
+/// The field map and every value are shared: a clone copies no
+/// payload, it only bumps a refcount. [`Blobs::set`] and
+/// [`Blobs::remove`] copy the small field map and its value pointers
+/// with [`Arc::make_mut`], never an untouched payload such as a 1 MiB
+/// `listing_resume`. An entry with no fields is `None`, so the common
+/// empty case allocates nothing; `set`, `remove` and [`Blobs::decode`]
+/// never leave an empty map behind, which keeps the derived
+/// `PartialEq` comparing by contents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Blobs(BTreeMap<BlobField, String>);
+pub struct Blobs(Option<Arc<BTreeMap<BlobField, Arc<str>>>>);
 
 impl Blobs {
     /// An empty blob entry.
     pub fn new() -> Blobs {
-        Blobs(BTreeMap::new())
+        Blobs(None)
+    }
+
+    /// The field map for writing. It is created on first use and the
+    /// caller inserts a field immediately, so `Some(empty)` never
+    /// escapes.
+    fn map_mut(&mut self) -> &mut BTreeMap<BlobField, Arc<str>> {
+        let map: &mut Arc<BTreeMap<BlobField, Arc<str>>> =
+            self.0.get_or_insert_with(|| Arc::new(BTreeMap::new()));
+        Arc::make_mut(map)
     }
 
     /// Set one field, applying its cap. An empty value removes the
@@ -196,57 +215,69 @@ impl Blobs {
         field: BlobField,
         value: &str,
     ) -> Result<(), BlobError> {
+        validate(field, value)?;
         if value.is_empty() {
-            self.0.remove(&field);
+            self.remove(field);
             return Ok(());
         }
-        if field.is_channel_id() {
+        let stored: Arc<str> = if field.is_channel_id() {
             let id: ChannelId = ChannelId::parse(value)
-                .map_err(|_| BlobError::NotChannelId(value.to_string()))?;
-            self.0.insert(field, id.to_string());
-            return Ok(());
-        }
-        let cap: usize = field.cap();
-        if value.len() <= cap {
-            self.0.insert(field, value.to_string());
-            return Ok(());
-        }
-        if field == BlobField::ListingResume {
-            return Err(BlobError::TooLarge {
-                field,
-                len: value.len(),
-            });
-        }
-        self.0.insert(field, truncate_utf8(value, cap).to_string());
+                .expect("validate accepted a channel ID");
+            Arc::from(id.to_string())
+        } else {
+            Arc::from(truncate_utf8(value, field.cap()))
+        };
+        self.map_mut().insert(field, stored);
         Ok(())
     }
 
     /// One field's value, or `None` when it is absent.
     pub fn get(&self, field: BlobField) -> Option<&str> {
-        self.0.get(&field).map(String::as_str)
+        self.0.as_ref()?.get(&field).map(|value| &**value)
     }
 
     /// Remove one field, if present.
     pub fn remove(&mut self, field: BlobField) {
-        self.0.remove(&field);
+        let Some(map) = self.0.as_mut() else {
+            return;
+        };
+        let map: &mut BTreeMap<BlobField, Arc<str>> = Arc::make_mut(map);
+        map.remove(&field);
+        if map.is_empty() {
+            self.0 = None;
+        }
     }
 
     /// Whether the entry holds no fields.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.as_ref().is_none_or(|map| map.is_empty())
+    }
+
+    /// The length [`Blobs::encode`] would return, without allocating.
+    pub fn encoded_len(&self) -> usize {
+        let mut len: usize = 1;
+        if let Some(map) = &self.0 {
+            for value in map.values() {
+                // Field id (`u8`) plus the length (`u32`).
+                len += 1 + 4 + value.len();
+            }
+        }
+        len
     }
 
     /// Encode into the versioned byte format described in the module
     /// docs. Fields are written in [`BlobField`] order.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::new();
+        let mut out: Vec<u8> = Vec::with_capacity(self.encoded_len());
         out.push(FORMAT_VERSION);
-        for (&field, value) in &self.0 {
-            out.push(field as u8);
-            let len: u32 = u32::try_from(value.len())
-                .expect("blob values are capped far below u32::MAX");
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(value.as_bytes());
+        if let Some(map) = &self.0 {
+            for (field, value) in map.iter() {
+                out.push(*field as u8);
+                let len: u32 = u32::try_from(value.len())
+                    .expect("blob values are capped far below u32::MAX");
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(value.as_bytes());
+            }
         }
         out
     }
@@ -267,7 +298,7 @@ impl Blobs {
         // Version 1 wrote a `u16` length; version 2 writes a `u32`.
         let header: usize = if version == FORMAT_VERSION_U16 { 3 } else { 5 };
         rest = &rest[1..];
-        let mut blobs: Blobs = Blobs::new();
+        let mut fields: BTreeMap<BlobField, Arc<str>> = BTreeMap::new();
         while !rest.is_empty() {
             if rest.len() < header {
                 return Err(BlobError::Corrupt(
@@ -300,7 +331,7 @@ impl Blobs {
                     "unknown field id {id}"
                 )));
             };
-            if blobs.0.contains_key(&field) {
+            if fields.contains_key(&field) {
                 return Err(BlobError::Corrupt(format!(
                     "duplicate field id {id}"
                 )));
@@ -309,11 +340,39 @@ impl Blobs {
                 std::str::from_utf8(&rest[..len]).map_err(|err| {
                     BlobError::Corrupt(format!("invalid UTF-8: {err}"))
                 })?;
-            blobs.0.insert(field, value.to_string());
+            fields.insert(field, Arc::from(value));
             rest = &rest[len..];
         }
-        Ok(blobs)
+        if fields.is_empty() {
+            return Ok(Blobs::new());
+        }
+        Ok(Blobs(Some(Arc::new(fields))))
     }
+}
+
+/// Check one field's value exactly as [`Blobs::set`] would, without
+/// building or copying anything; `set` calls this so the cap and
+/// format rules have one source.
+pub fn validate(field: BlobField, value: &str) -> Result<(), BlobError> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if field.is_channel_id() {
+        ChannelId::parse(value)
+            .map_err(|_| BlobError::NotChannelId(value.to_string()))?;
+        return Ok(());
+    }
+    let cap: usize = field.cap();
+    if value.len() <= cap {
+        return Ok(());
+    }
+    if field == BlobField::ListingResume {
+        return Err(BlobError::TooLarge {
+            field,
+            len: value.len(),
+        });
+    }
+    Ok(())
 }
 
 /// The longest prefix of `value` that is at most `cap` bytes and ends
@@ -608,6 +667,116 @@ mod tests {
         }
         for name in record::DERIVED_FIELDS {
             assert_eq!(BlobField::from_name(name), None, "{name}");
+        }
+    }
+
+    /// A value every field accepts, for the tests below.
+    fn field_value(field: BlobField) -> &'static str {
+        match field {
+            BlobField::ListingResume => "resume",
+            BlobField::ChannelTitle => "A channel",
+            BlobField::Name => "a-channel",
+            BlobField::Handle => "@a_channel",
+            BlobField::ChannelHandle => "@other",
+            BlobField::RedirectedTo => CHANNEL_A,
+            BlobField::MovedTo => CHANNEL_B,
+            BlobField::Note => "a note",
+            BlobField::LastError => "boom",
+            BlobField::LastPartialError => "partial",
+            BlobField::SourceLabel => "3rdparty:kaggle:slug",
+        }
+    }
+
+    /// Every empty spelling holds `None` and they compare equal, so
+    /// an entry with no fields costs no allocation and `unwrap_or_default`
+    /// clones nothing.
+    #[test]
+    fn empty_blobs_hold_no_map() {
+        let default: Blobs = Blobs::default();
+        let new: Blobs = Blobs::new();
+        let mut set_then_removed: Blobs = Blobs::new();
+        set_then_removed.set(BlobField::Note, "temporary").unwrap();
+        set_then_removed.remove(BlobField::Note);
+        let decoded: Blobs = Blobs::decode(&[FORMAT_VERSION]).unwrap();
+        for blobs in [&default, &new, &set_then_removed, &decoded] {
+            assert_eq!(blobs.0, None, "an empty entry holds a map");
+        }
+        assert_eq!(default, new);
+        assert_eq!(default, set_then_removed);
+        assert_eq!(default, decoded);
+    }
+
+    /// A clone shares the payload; it does not copy the 1 MiB value.
+    #[test]
+    fn clone_shares_the_payload() {
+        let mut a: Blobs = Blobs::new();
+        let big: String = "x".repeat(1024 * 1024);
+        a.set(BlobField::ListingResume, &big).unwrap();
+        let b: Blobs = a.clone();
+        assert_eq!(a, b);
+        let left: &str = a.get(BlobField::ListingResume).unwrap();
+        let right: &str = b.get(BlobField::ListingResume).unwrap();
+        assert_eq!(left.len(), 1024 * 1024);
+        assert_eq!(left.as_ptr(), right.as_ptr(), "payload copied");
+    }
+
+    /// Setting one field copies the small field map and the value
+    /// pointers, never an untouched payload.
+    #[test]
+    fn one_field_update_copies_no_payload() {
+        let mut a: Blobs = Blobs::new();
+        let big: String = "x".repeat(1024 * 1024);
+        a.set(BlobField::ListingResume, &big).unwrap();
+        a.set(BlobField::Note, "note").unwrap();
+        let mut b: Blobs = a.clone();
+        b.set(BlobField::Note, "z").unwrap();
+        assert_eq!(a.get(BlobField::Note), Some("note"));
+        assert_eq!(b.get(BlobField::Note), Some("z"));
+        let left: &str = a.get(BlobField::ListingResume).unwrap();
+        let right: &str = b.get(BlobField::ListingResume).unwrap();
+        assert_eq!(left.as_ptr(), right.as_ptr(), "payload copied");
+        let a_map = a.0.as_ref().unwrap();
+        let b_map = b.0.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(a_map, b_map), "field map not copied");
+    }
+
+    #[test]
+    fn encoded_len_matches_encode() {
+        let mut short: Blobs = Blobs::new();
+        short.set(BlobField::Note, "x").unwrap();
+        let mut every: Blobs = Blobs::new();
+        for field in BlobField::ALL {
+            every.set(field, field_value(field)).unwrap();
+        }
+        let mut big: Blobs = Blobs::new();
+        let value: String = "x".repeat(1024 * 1024);
+        big.set(BlobField::ListingResume, &value).unwrap();
+        for blobs in [Blobs::new(), short, every, big] {
+            assert_eq!(blobs.encoded_len(), blobs.encode().len(), "{blobs:?}");
+        }
+    }
+
+    /// `validate` accepts and rejects exactly what `set` does.
+    #[test]
+    fn validate_matches_set() {
+        let over_cap: String = "x".repeat(1024 * 1024 + 1);
+        let cases: Vec<(BlobField, String)> = vec![
+            (BlobField::ListingResume, "resume".to_string()),
+            (BlobField::ListingResume, over_cap),
+            (BlobField::ChannelTitle, "A channel".to_string()),
+            (BlobField::Note, String::new()),
+            (BlobField::MovedTo, CHANNEL_A.to_string()),
+            (BlobField::MovedTo, "not-a-channel-id".to_string()),
+            (BlobField::RedirectedTo, CHANNEL_B.to_string()),
+            (BlobField::RedirectedTo, "UCshort".to_string()),
+        ];
+        for (field, value) in cases {
+            let validated: Result<(), BlobError> = validate(field, &value);
+            let set: Result<(), BlobError> = Blobs::new().set(field, &value);
+            assert_eq!(validated.is_ok(), set.is_ok(), "{field:?} {value:?}");
+            if let (Err(expected), Err(actual)) = (&validated, &set) {
+                assert_eq!(expected, actual, "{field:?} {value:?}");
+            }
         }
     }
 }

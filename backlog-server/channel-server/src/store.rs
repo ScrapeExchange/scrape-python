@@ -56,7 +56,7 @@ use std::sync::Arc;
 use backlog_core::fsutil::remove_tmp_files;
 
 use crate::base::PartitionBase;
-use crate::blobs::{BlobError, BlobField, Blobs};
+use crate::blobs::{BlobError, BlobField, Blobs, validate};
 use crate::counts::Counts;
 use crate::id::{ChannelId, PARTITIONS};
 use crate::leases::Leases;
@@ -503,7 +503,7 @@ impl Store {
             {
                 // Reject a bad blob before it reaches the WAL, so the
                 // apply below cannot fail half-way through the group.
-                Blobs::new().set(*field, value)?;
+                validate(*field, value)?;
             }
         }
         let lsn: u64 = self.wal.append(&entries)?;
@@ -866,7 +866,7 @@ impl Store {
 /// The estimated bytes of one delta entry: key, record, encoded blobs
 /// and a fixed overhead.
 fn channel_bytes(channel: &Channel) -> u64 {
-    let blobs: u64 = channel.blobs.encode().len() as u64;
+    let blobs: u64 = channel.blobs.encoded_len() as u64;
     KEY_LEN + RECORD_LEN as u64 + blobs + ENTRY_OVERHEAD
 }
 
