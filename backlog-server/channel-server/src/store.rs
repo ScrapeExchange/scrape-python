@@ -264,14 +264,29 @@ impl ScanView {
         })
     }
 
+    /// *id*'s record with live > frozen > base precedence, without
+    /// cloning or decoding its blobs.
+    fn record(&self, id: ChannelId) -> Option<Record> {
+        let p: usize = usize::from(id.partition());
+        if let Some(channel) = self.live[p].get(&id) {
+            return Some(channel.rec);
+        }
+        if let Some(frozen) = &self.frozen[p]
+            && let Some(channel) = frozen.get(&id)
+        {
+            return Some(channel.rec);
+        }
+        self.bases[p].record(id)
+    }
+
     /// Whether *id*'s record still warrants an entry `(due, seq)`.
     pub fn is_live(&self, id: ChannelId, due: u32, seq: u32) -> bool {
-        match self.get(id) {
-            Some(channel) => {
-                channel.rec.state == State::Scheduled
-                    && channel.rec.flags.contains(Flags::HAS_NEXT_DUE)
-                    && channel.rec.next_due == due
-                    && channel.rec.sched_seq == seq
+        match self.record(id) {
+            Some(rec) => {
+                rec.state == State::Scheduled
+                    && rec.flags.contains(Flags::HAS_NEXT_DUE)
+                    && rec.next_due == due
+                    && rec.sched_seq == seq
             }
             None => false,
         }
@@ -280,10 +295,10 @@ impl ScanView {
     /// The due index's liveness rule: the record is still
     /// soft-unavailable and still waiting for exactly *when*.
     pub fn is_due(&self, id: ChannelId, when: u32) -> bool {
-        match self.get(id) {
-            Some(channel) => {
-                channel.rec.state == State::SoftUnavailable
-                    && channel.rec.next_retry == when
+        match self.record(id) {
+            Some(rec) => {
+                rec.state == State::SoftUnavailable
+                    && rec.next_retry == when
             }
             None => false,
         }
@@ -1703,6 +1718,33 @@ mod tests {
             store.commit(vec![resume(*id, 100 * 1024)]).unwrap();
         }
         store
+    }
+
+    #[test]
+    fn liveness_checks_read_no_blobs() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let ids: Vec<ChannelId> = ids_in_partition(3, 2_000);
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        store.set_sync_mode(SyncMode::Deferred);
+        let entries: Vec<Entry> =
+            ids.iter().map(|id| put(*id, 1, 10)).collect();
+        store.commit(entries).unwrap();
+        for id in &ids {
+            store.commit(vec![resume(*id, 64)]).unwrap();
+        }
+        let job: MergeJob = store.freeze(3).unwrap();
+        let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+        store.publish(done).unwrap();
+        let view: ScanView = store.scan_view();
+        for id in ids.iter().step_by(97) {
+            let rec: Record = view.get(*id).expect("merged into the base").rec;
+            assert!(!view.get(*id).unwrap().blobs.is_empty());
+            crate::base::reset_lookup_probes();
+            assert!(view.is_live(*id, rec.next_due, rec.sched_seq));
+            assert!(!view.is_due(*id, rec.next_retry));
+            let (_, steps) = crate::base::lookup_probes();
+            assert_eq!(steps, 0, "blob entries stepped for {id}");
+        }
     }
 
     #[test]
