@@ -76,6 +76,12 @@ pub struct Owner {
     /// Set when a command changed state the cached INFO/metrics must
     /// pick up before their next periodic refresh.
     pub(crate) views_dirty: bool,
+    /// Whether a `CHANNEL.SNAPSHOT` request holds the one snapshot
+    /// slot. Claimed by [`crate::commands::Owner::dispatch`] when it
+    /// admits the request, released by the owner loop when the
+    /// snapshot is done. While it is set an import is refused, and
+    /// while an import runs a snapshot is refused.
+    snapshot_slot: bool,
     /// Bumped by every finished checkpoint and every reopen; a
     /// checkpoint job only publishes when it is unchanged since its
     /// begin.
@@ -151,6 +157,7 @@ impl Owner {
             store_config: *store_config,
             import: None,
             views_dirty: false,
+            snapshot_slot: false,
             checkpoint_generation: 0,
         })
     }
@@ -197,6 +204,22 @@ impl Owner {
         self.import.is_some()
     }
 
+    /// Whether a `CHANNEL.SNAPSHOT` request holds the one snapshot
+    /// slot. While it is taken an import is refused.
+    pub fn snapshot_slot_taken(&self) -> bool {
+        self.snapshot_slot
+    }
+
+    /// Claim the snapshot slot at admission.
+    pub(crate) fn claim_snapshot_slot(&mut self) {
+        self.snapshot_slot = true;
+    }
+
+    /// Release the snapshot slot once the snapshot is done.
+    pub fn release_snapshot_slot(&mut self) {
+        self.snapshot_slot = false;
+    }
+
     /// The import state, for appending a batch.
     pub(crate) fn import_mut(&mut self) -> Option<&mut ImportState> {
         self.import.as_mut()
@@ -231,6 +254,9 @@ impl Owner {
         fresh.free_space = Arc::clone(&self.free_space);
         fresh.disk_reserve_bytes = self.disk_reserve_bytes;
         fresh.busy_replies = self.busy_replies;
+        // With the import/snapshot exclusion this is always false
+        // here; copying it keeps the invariant if that ever changes.
+        fresh.snapshot_slot = self.snapshot_slot;
         // A fresh store opens in `Immediate`; keep the server's
         // group-commit mode.
         fresh.store.set_sync_mode(self.store.sync_mode());

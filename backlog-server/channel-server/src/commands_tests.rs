@@ -3810,3 +3810,97 @@ fn superseded_background_checkpoint_is_discarded() {
     queued.sort();
     assert_eq!(queued, vec![first, second]);
 }
+
+// ---- Task 3: snapshot admission and the owner's snapshot slot ----
+
+/// The admission result for a snapshot that may run. `Reply` has no
+/// `Debug`, so every assertion matches it by hand.
+fn assert_admitted(reply: Reply) {
+    match reply {
+        Reply::Snapshot => {}
+        Reply::Now(value) => panic!("snapshot refused: {value:?}"),
+        Reply::Scan(_) => panic!("snapshot dispatched as a scan"),
+    }
+}
+
+fn assert_busy(reply: Reply) {
+    match reply {
+        Reply::Now(Value::Error(text)) => {
+            assert_eq!(text, "BUSY snapshot in progress")
+        }
+        Reply::Now(value) => panic!("snapshot not refused: {value:?}"),
+        Reply::Snapshot => panic!("a second snapshot was admitted"),
+        Reply::Scan(_) => panic!("snapshot dispatched as a scan"),
+    }
+}
+
+#[test]
+fn second_snapshot_in_one_dispatch_run_is_busy() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    assert_admitted(owner.dispatch(Request::Snapshot, NOW));
+    // The slot is claimed at admission, so a second request in the
+    // same dispatch run is refused without making a directory.
+    assert_busy(owner.dispatch(Request::Snapshot, NOW));
+    assert!(owner.snapshot_slot_taken());
+}
+
+#[test]
+fn snapshot_slot_released_by_handle() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    // `handle` runs the synchronous snapshot and releases the slot, so
+    // a second call is admitted again.
+    for _ in 0..2 {
+        let reply: Value = owner.handle(Request::Snapshot, NOW);
+        assert!(
+            matches!(reply, Value::Bulk(Some(_))),
+            "snapshot reply: {reply:?}"
+        );
+        assert!(!owner.snapshot_slot_taken());
+    }
+    assert_eq!(crate::snapshot::count(d.path()), 2);
+}
+
+#[test]
+fn snapshot_refused_during_import_does_not_take_slot() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    assert_eq!(
+        owner.handle(Request::ImportBegin, NOW),
+        Value::Simple("OK".to_string())
+    );
+    let reply: Reply = owner.dispatch(Request::Snapshot, NOW);
+    match reply {
+        Reply::Now(Value::Error(text)) => {
+            assert!(text.contains("import in progress"), "{text:?}")
+        }
+        Reply::Now(Value::Bulk(_)) => {
+            panic!("snapshot admitted during an import")
+        }
+        Reply::Now(other) => {
+            panic!("snapshot answered with an unexpected value: {other:?}")
+        }
+        Reply::Snapshot => panic!("snapshot admitted during an import"),
+        Reply::Scan(_) => panic!("snapshot dispatched as a scan"),
+    }
+    assert!(!owner.snapshot_slot_taken());
+}
+
+#[test]
+fn import_refused_while_snapshot_slot_taken() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let mut owner: Owner = owner(d.path());
+    // Claim the slot and leave it taken: no release here.
+    assert_admitted(owner.dispatch(Request::Snapshot, NOW));
+    assert!(owner.snapshot_slot_taken());
+    let reply: Value = owner.handle(Request::ImportBegin, NOW);
+    assert_eq!(
+        reply,
+        Value::Error("ERR snapshot in progress".to_string())
+    );
+    assert!(
+        !d.path().join(crate::import::IMPORT_DIR).exists(),
+        "an import directory was made"
+    );
+}

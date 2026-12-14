@@ -15,7 +15,8 @@ use tokio::task::JoinHandle;
 use tracing::info;
 
 use crate::app::{
-    ChannelApp, FreeSpace, OwnerRuntime, OwnerTask, spawn_owner_with,
+    ChannelApp, FreeSpace, OwnerRuntime, OwnerTask, SNAPSHOT_WAIT,
+    spawn_owner_with,
 };
 use crate::config::ServeConfig;
 use crate::metrics::ChannelMetrics;
@@ -24,6 +25,10 @@ use crate::store::StoreConfig;
 
 /// How often expired leases are requeued.
 const LEASE_TICK: Duration = Duration::from_secs(10);
+
+/// How often stale snapshots are reclaimed; the first tick is the
+/// startup sweep.
+const RECLAIM_TICK: Duration = Duration::from_secs(300);
 
 /// A started server.
 pub struct Running {
@@ -92,6 +97,13 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
         lease_seconds: cfg.lease_seconds(),
         caps: cfg.caps(),
     };
+    // A staging directory can only be a leftover from a previous
+    // process: remove it on cold start, before the store opens. This is
+    // deliberately not in `Store::open`, which also runs on the reopen
+    // after an import.
+    crate::snapshot::remove_staging(&cfg.data_dir).with_context(|| {
+        format!("removing staging in {}", cfg.data_dir.display())
+    })?;
     let dir = cfg.data_dir.clone();
     let owner: Owner = tokio::task::spawn_blocking(move || {
         Owner::open(&dir, &store_config, owner_config, unix_now())
@@ -109,10 +121,23 @@ pub async fn start(cfg: ServeConfig) -> Result<Running> {
     let lease_tick: Duration = cfg.hooks.lease_tick.unwrap_or(LEASE_TICK);
     #[cfg(not(test))]
     let lease_tick: Duration = LEASE_TICK;
+    #[cfg(test)]
+    let reclaim_interval: Duration =
+        cfg.hooks.reclaim_tick.unwrap_or(RECLAIM_TICK);
+    #[cfg(not(test))]
+    let reclaim_interval: Duration = RECLAIM_TICK;
+    #[cfg(test)]
+    let snapshot_wait: Duration =
+        cfg.hooks.snapshot_wait.unwrap_or(SNAPSHOT_WAIT);
+    #[cfg(not(test))]
+    let snapshot_wait: Duration = SNAPSHOT_WAIT;
     let rt = OwnerRuntime {
         lease_tick,
         checkpoint_interval: cfg.checkpoint_period(),
         merge_interval: cfg.merge_period(),
+        snapshot_max_age: Duration::from_secs(cfg.snapshot_max_age),
+        reclaim_interval,
+        snapshot_wait,
         reserve_bytes: cfg.disk_reserve_bytes,
         backup_merge_fraction: cfg.backup_merge_fraction,
         pacer: Pacer::new(WritePacing::default()),
@@ -202,6 +227,7 @@ fn test_free_space(hooks: &crate::app::TestHooks) -> FreeSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
@@ -645,6 +671,131 @@ mod tests {
             assert!(Instant::now() < deadline, "lease never expired: {text}");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        drop(s);
+        r.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_start_removes_staging() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let staging: PathBuf = d
+            .path()
+            .join(crate::snapshot::STAGING_DIR)
+            .join("x")
+            .join("y");
+        std::fs::create_dir_all(&staging).unwrap();
+        let stamp: String =
+            backlog_core::snapshot::utc_stamp(u64::from(unix_now()));
+        let snapshot: PathBuf =
+            d.path().join(crate::snapshot::SNAPSHOTS_DIR).join(&stamp);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let r: Running = start(test_cfg(d.path())).await.unwrap();
+        assert!(!d.path().join(crate::snapshot::STAGING_DIR).exists());
+        assert!(snapshot.exists(), "the snapshot was removed");
+        r.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnected_client_snapshot_is_reclaimed() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut cfg: ServeConfig = test_cfg(d.path());
+        let (entered_tx, mut entered_rx) =
+            tokio::sync::mpsc::unbounded_channel();
+        let gate: Arc<BatchGate> = Arc::new(BatchGate {
+            entered: entered_tx,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(2_000_000_000));
+        cfg.snapshot_max_age = 3_600;
+        cfg.hooks = TestHooks {
+            checkpoint_gate: Some(Arc::clone(&gate)),
+            snapshot_clock: Some(Arc::clone(&clock)),
+            reclaim_tick: Some(Duration::from_millis(50)),
+            ..TestHooks::default()
+        };
+        let r: Running = start(cfg).await.unwrap();
+        let mut s: TcpStream = TcpStream::connect(r.addr).await.unwrap();
+        // The first checkpoint tick fires at once; hold its run.
+        entered_rx.recv().await.expect("a checkpoint began");
+        s.write_all(&cmd(&["CHANNEL.SNAPSHOT"])).await.unwrap();
+        // The client goes away while the checkpoint is still held: the
+        // server cannot tell, so the snapshot is published and left.
+        drop(s);
+        gate.release.add_permits(1_000);
+        wait_metrics(
+            r.metrics_addr,
+            |body| body.contains("channel_snapshots 1"),
+            "a published snapshot nobody received",
+        )
+        .await;
+        // Age it past the max: the reclaim sweep removes it.
+        clock.store(2_000_007_200, Ordering::Relaxed);
+        wait_metrics(
+            r.metrics_addr,
+            |body| body.contains("channel_snapshots 0"),
+            "the orphaned snapshot to be reclaimed",
+        )
+        .await;
+        r.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_past_wait_leaves_nothing() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut cfg: ServeConfig = test_cfg(d.path());
+        let (entered_tx, mut entered_rx) =
+            tokio::sync::mpsc::unbounded_channel();
+        let gate: Arc<BatchGate> = Arc::new(BatchGate {
+            entered: entered_tx,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        cfg.hooks = TestHooks {
+            checkpoint_gate: Some(Arc::clone(&gate)),
+            snapshot_wait: Some(Duration::from_millis(100)),
+            reclaim_tick: Some(Duration::from_millis(50)),
+            ..TestHooks::default()
+        };
+        let r: Running = start(cfg).await.unwrap();
+        entered_rx.recv().await.expect("a checkpoint began");
+        let mut s: TcpStream = TcpStream::connect(r.addr).await.unwrap();
+        let reply: Vec<u8> =
+            roundtrip(&mut s, &cmd(&["CHANNEL.SNAPSHOT"])).await;
+        let text: String = String::from_utf8_lossy(&reply).into_owned();
+        assert!(text.contains("ERR backlog busy, retry"), "{text}");
+        // The owner keeps the abandoned request until the checkpoint
+        // publishes, but the client is gone, so it must not leave a
+        // directory behind. The metrics body can still show the
+        // pre-request snapshot count, so poll until a fresh snapshot
+        // is admitted: that only happens once the slot is released.
+        gate.release.add_permits(1_000);
+        wait_metrics(
+            r.metrics_addr,
+            |body| body.contains("channel_snapshots 0"),
+            "an abandoned snapshot to leave nothing",
+        )
+        .await;
+        let deadline: Instant = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut s2: TcpStream = TcpStream::connect(r.addr).await.unwrap();
+            let reply: Vec<u8> =
+                roundtrip(&mut s2, &cmd(&["CHANNEL.SNAPSHOT"])).await;
+            drop(s2);
+            if reply.starts_with(b"$") {
+                break;
+            }
+            assert!(
+                reply.starts_with(b"-BUSY"),
+                "unexpected reply: {reply:?}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the abandoned request never released the slot"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Only the successful snapshot exists: the abandoned one left
+        // nothing behind.
+        assert_eq!(crate::snapshot::count(d.path()), 1);
         drop(s);
         r.shutdown().await.unwrap();
     }

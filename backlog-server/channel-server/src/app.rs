@@ -29,7 +29,7 @@ use tokio::time::{MissedTickBehavior, interval};
 use tracing::{error, info, warn};
 
 use crate::backpressure::over_soft;
-use crate::commands::{Reply, Request, error_reply};
+use crate::commands::{Reply, Request, bulk, error_reply};
 use crate::merge;
 use crate::metrics::{ChannelMetrics, Snapshot, process_stats};
 use crate::owner::{CheckpointDone, CheckpointJob, Owner};
@@ -67,6 +67,10 @@ const DEFAULT_SCAN_WAIT: Duration = Duration::from_secs(30 * 60);
 /// up while the server went on to make a snapshot nobody removed.
 pub const SNAPSHOT_WAIT: Duration = Duration::from_secs(15 * 60);
 
+/// How long shutdown waits for the snapshot seal and reclaim tasks
+/// before leaving them detached.
+const SHUTDOWN_JOIN_WAIT: Duration = Duration::from_secs(30);
+
 /// One command's argument vector, the flag that abandons the work
 /// behind it, and the channel its reply goes to.
 type Command = (Vec<Vec<u8>>, Option<Arc<AtomicBool>>, oneshot::Sender<Value>);
@@ -89,6 +93,100 @@ struct MergeResult {
     partition: u8,
     outcome: std::io::Result<MergeDone>,
     seconds: f64,
+}
+
+/// An admitted `CHANNEL.SNAPSHOT` the owner loop still has to answer.
+///
+/// The sender is `Some` until the seal task takes it. [`Drop`] answers
+/// a request that never reached the seal, so no early return can leave
+/// the client waiting for `SNAPSHOT_WAIT`, and removes the staging
+/// directory the request recorded, if any.
+struct SnapshotRequest {
+    reply: Option<oneshot::Sender<Value>>,
+    staging: Option<PathBuf>,
+    /// Why the request failed, for the reply [`Drop`] sends.
+    reason: String,
+}
+
+impl SnapshotRequest {
+    fn new(reply: oneshot::Sender<Value>) -> SnapshotRequest {
+        SnapshotRequest {
+            reply: Some(reply),
+            staging: None,
+            reason: "aborted".to_string(),
+        }
+    }
+
+    /// Take the reply sender so the seal task can answer it.
+    fn take(&mut self) -> Option<oneshot::Sender<Value>> {
+        self.reply.take()
+    }
+
+    /// Take the staging path so the seal task owns its removal.
+    fn take_staging(&mut self) -> Option<PathBuf> {
+        self.staging.take()
+    }
+
+    /// Fail the request with *reason*; [`Drop`] sends the reply.
+    fn fail(mut self, reason: &str) {
+        self.reason = reason.to_string();
+    }
+}
+
+impl Drop for SnapshotRequest {
+    fn drop(&mut self) {
+        if let Some(sender) = self.reply.take() {
+            let message: String = format!("snapshot failed: {}", self.reason);
+            let _ = sender.send(error_reply(&message));
+        }
+        if let Some(path) = self.staging.take() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Where an admitted snapshot request is in its ride on a checkpoint.
+enum SnapshotState {
+    /// No request outstanding.
+    Idle,
+    /// Waiting for the next checkpoint to begin.
+    Pending(SnapshotRequest),
+    /// Attached to the checkpoint now running. The number counts the
+    /// supersedes it has survived, so a second one is not retried.
+    Riding(SnapshotRequest, u8),
+    /// Linked, being fsynced and renamed by the seal task.
+    Sealing,
+}
+
+/// What a finished checkpoint means for a request riding it.
+enum CheckpointOutcome {
+    /// The checkpoint published.
+    Published,
+    /// Another checkpoint or a reopen made it stale.
+    Superseded,
+    /// The begin, run or finish failed.
+    Failed(String),
+}
+
+/// The owner loop's snapshot bookkeeping: the request's place in the
+/// state machine, the seal task publishing it, the process-unique link
+/// counter, and whether a linked snapshot is not yet sealed.
+struct SnapshotSlot {
+    state: SnapshotState,
+    seal_task: Option<JoinHandle<()>>,
+    counter: u64,
+    in_flight: bool,
+}
+
+impl SnapshotSlot {
+    fn idle() -> SnapshotSlot {
+        SnapshotSlot {
+            state: SnapshotState::Idle,
+            seal_task: None,
+            counter: 0,
+            in_flight: false,
+        }
+    }
 }
 
 /// How the owner loop learns the data directory's free space. The
@@ -114,8 +212,25 @@ pub struct TestHooks {
     /// Hold a checkpoint's background run before it starts, so a test
     /// can show the owner serves commands while one is in flight.
     pub checkpoint_gate: Option<Arc<BatchGate>>,
+    /// Hold the snapshot seal after the link pass and before the
+    /// rename, so a test can show the owner serves commands while a
+    /// snapshot is sealing.
+    pub snapshot_gate: Option<Arc<BatchGate>>,
+    /// Fail the next checkpoint once, at the given phase.
+    pub fail_checkpoint: Option<Arc<Mutex<Option<CheckpointPhase>>>>,
+    /// Panic the next seal task once, after the rename.
+    pub panic_seal: Option<Arc<AtomicBool>>,
+    /// Panic the next reclaim sweep once, before it removes anything.
+    pub panic_reclaim: Option<Arc<AtomicBool>>,
+    /// The clock the snapshot link stamp uses; `now_seconds` is left
+    /// alone, so lease expiry and INFO are untouched.
+    pub snapshot_clock: Option<Arc<AtomicU64>>,
     /// Lease-expiry tick override.
     pub lease_tick: Option<Duration>,
+    /// Reclaim-sweep tick override.
+    pub reclaim_tick: Option<Duration>,
+    /// `CHANNEL.SNAPSHOT` wait override.
+    pub snapshot_wait: Option<Duration>,
     /// WAL rollover threshold override (tests make truncation
     /// observable).
     pub wal_segment_bytes: Option<u64>,
@@ -142,6 +257,33 @@ pub struct BatchGate {
     pub release: tokio::sync::Semaphore,
 }
 
+/// The phase of a checkpoint a test can make fail once.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointPhase {
+    /// Before the checkpoint begins on the owner.
+    Begin,
+    /// While the checkpoint's file rewrite runs off the owner.
+    Run,
+    /// When the finished checkpoint is published on the owner.
+    Finish,
+}
+
+/// Take *phase* from a test's failure hook, if that is the armed phase.
+#[cfg(test)]
+fn take_phase(
+    hook: &Option<Arc<Mutex<Option<CheckpointPhase>>>>,
+    phase: CheckpointPhase,
+) -> Option<CheckpointPhase> {
+    let hook: &Arc<Mutex<Option<CheckpointPhase>>> = hook.as_ref()?;
+    let mut slot = hook.lock().ok()?;
+    if *slot == Some(phase) {
+        *slot = None;
+        return Some(phase);
+    }
+    None
+}
+
 /// Everything the owner loop needs beyond the [`Owner`] itself.
 pub struct OwnerRuntime {
     /// Lease-expiry tick.
@@ -150,6 +292,13 @@ pub struct OwnerRuntime {
     pub checkpoint_interval: Duration,
     /// Merge scheduler period.
     pub merge_interval: Duration,
+    /// Seconds a snapshot directory may live before the reclaim sweep
+    /// removes it.
+    pub snapshot_max_age: Duration,
+    /// Reclaim sweep period; the first run is the startup sweep.
+    pub reclaim_interval: Duration,
+    /// How long the connection layer waits for `CHANNEL.SNAPSHOT`.
+    pub snapshot_wait: Duration,
     /// Free space below which merges are skipped.
     pub reserve_bytes: u64,
     /// Fraction of partitions merges may rewrite while a snapshot is
@@ -185,6 +334,9 @@ impl OwnerRuntime {
             lease_tick: Duration::from_secs(10),
             checkpoint_interval: Duration::from_secs(60),
             merge_interval: Duration::from_secs(3_600),
+            snapshot_max_age: Duration::from_secs(3_600),
+            reclaim_interval: Duration::from_secs(300),
+            snapshot_wait: SNAPSHOT_WAIT,
             reserve_bytes: 0,
             backup_merge_fraction: 0.1,
             pacer: Pacer::new(WritePacing::default()),
@@ -208,6 +360,8 @@ pub struct ChannelApp {
     metrics: Arc<Mutex<String>>,
     /// How long a scan may run before the connection layer gives up.
     scan_wait: Duration,
+    /// How long the connection layer waits for `CHANNEL.SNAPSHOT`.
+    snapshot_wait: Duration,
 }
 
 /// The owner task's join handle, for a graceful shutdown.
@@ -245,6 +399,7 @@ pub fn spawn_owner_with(
     let cached_info: Arc<Mutex<String>> = Arc::clone(&info);
     let cached_metrics: Arc<Mutex<String>> = Arc::clone(&metrics_body);
     let scan_wait: Duration = rt.scan_wait;
+    let snapshot_wait: Duration = rt.snapshot_wait;
     let handle: JoinHandle<()> = tokio::spawn(async move {
         let mut owner: Owner = owner;
         // The server runs Deferred: one fsync per batch, not per
@@ -268,7 +423,13 @@ pub fn spawn_owner_with(
         let mut lease_tick = interval(rt.lease_tick);
         let mut ckpt_tick = interval(rt.checkpoint_interval);
         let mut merge_tick = interval(rt.merge_interval);
-        for tick in [&mut lease_tick, &mut ckpt_tick, &mut merge_tick] {
+        let mut reclaim_tick = interval(rt.reclaim_interval);
+        for tick in [
+            &mut lease_tick,
+            &mut ckpt_tick,
+            &mut merge_tick,
+            &mut reclaim_tick,
+        ] {
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         }
         let mut merge_task: Option<JoinHandle<()>> = None;
@@ -278,6 +439,13 @@ pub fn spawn_owner_with(
         // starts when it finishes.
         let mut ckpt_task: Option<JoinHandle<()>> = None;
         let mut ckpt_wanted: bool = false;
+        // The one outstanding snapshot request and the seal task that
+        // publishes it. The request's guard answers it on every path
+        // short of the seal.
+        let mut snapshot: SnapshotSlot = SnapshotSlot::idle();
+        // At most one reclaim sweep runs at a time; the first tick is
+        // immediate, which is the startup sweep.
+        let mut reclaim_task: Option<JoinHandle<Vec<(PathBuf, u64)>>> = None;
         let mut stop: watch::Receiver<bool> = rt.stop.clone();
         loop {
             tokio::select! {
@@ -302,14 +470,20 @@ pub fn spawn_owner_with(
                     let now: u32 = now_seconds();
                     let mut ready: Vec<Ready> = Vec::with_capacity(size);
                     let mut scans_ready: Vec<ScanReady> = Vec::new();
+                    let mut snapshot_req: Option<SnapshotRequest> = None;
                     for (args, abandon, reply) in batch {
                         match Request::parse(&args) {
                             Ok(request) => {
-                                let snapshot: bool =
-                                    matches!(request, Request::Snapshot);
                                 match owner.dispatch(request, now) {
                                     Reply::Now(value) => {
-                                        ready.push((reply, value, snapshot));
+                                        ready.push((reply, value));
+                                    }
+                                    Reply::Snapshot => {
+                                        // Admitted and the slot is
+                                        // claimed: the request rides
+                                        // the next checkpoint.
+                                        snapshot_req =
+                                            Some(SnapshotRequest::new(reply));
                                     }
                                     Reply::Scan(job) => {
                                         scans_ready
@@ -318,7 +492,7 @@ pub fn spawn_owner_with(
                                 }
                             }
                             Err(text) => {
-                                ready.push((reply, error_reply(text), false));
+                                ready.push((reply, error_reply(text)));
                             }
                         }
                     }
@@ -340,12 +514,25 @@ pub fn spawn_owner_with(
                     if let Some(counter) = &rt.hooks.syncs {
                         counter.store(owner.store.sync_count(), Relaxed);
                     }
-                    for (reply, value, snapshot) in ready {
-                        if let Err(value) = reply.send(value)
-                            && snapshot
-                        {
-                            discard_snapshot(value);
-                        }
+                    for (reply, value) in ready {
+                        let _ = reply.send(value);
+                    }
+                    // Only now, with the batch durable, does the
+                    // request become the one the loop waits on.
+                    if let Some(req) = snapshot_req {
+                        snapshot.state = SnapshotState::Pending(req);
+                        ckpt_wanted = true;
+                    }
+                    if ckpt_wanted && ckpt_task.is_none() {
+                        start_checkpoint(
+                            &mut owner,
+                            &rt,
+                            &metrics,
+                            &mut ckpt_task,
+                            &mut ckpt_wanted,
+                            &ckpt_tx,
+                            &mut snapshot.state,
+                        );
                     }
                     for (reply, job, abandon) in scans_ready {
                         spawn_scan(job, reply, abandon, &scans);
@@ -377,11 +564,11 @@ pub fn spawn_owner_with(
                         start_merge(
                             &mut owner,
                             &rt,
-                            &metrics,
                             &mut last_partition,
                             &mut merge_task,
                             &merge_tx,
                             &mut backup_budget,
+                            snapshot.in_flight,
                         );
                     }
                     if ckpt_wanted && ckpt_task.is_none() {
@@ -392,6 +579,7 @@ pub fn spawn_owner_with(
                             &mut ckpt_task,
                             &mut ckpt_wanted,
                             &ckpt_tx,
+                            &mut snapshot.state,
                         );
                     }
                     refresh_views(
@@ -404,8 +592,16 @@ pub fn spawn_owner_with(
                 }
                 Some(done) = ckpt_rx.recv() => {
                     ckpt_task = None;
-                    complete_checkpoint(&mut owner, &metrics, done);
-                    if ckpt_wanted {
+                    let outcome: CheckpointOutcome =
+                        complete_checkpoint(&mut owner, &rt, &metrics, done);
+                    apply_outcome(
+                        &mut owner,
+                        &rt,
+                        &mut snapshot,
+                        outcome,
+                        &mut ckpt_wanted,
+                    );
+                    if ckpt_wanted && ckpt_task.is_none() {
                         start_checkpoint(
                             &mut owner,
                             &rt,
@@ -413,6 +609,7 @@ pub fn spawn_owner_with(
                             &mut ckpt_task,
                             &mut ckpt_wanted,
                             &ckpt_tx,
+                            &mut snapshot.state,
                         );
                     }
                     refresh_views(
@@ -457,6 +654,7 @@ pub fn spawn_owner_with(
                             &mut ckpt_task,
                             &mut ckpt_wanted,
                             &ckpt_tx,
+                            &mut snapshot.state,
                         );
                     }
                 }
@@ -464,18 +662,80 @@ pub fn spawn_owner_with(
                     start_merge(
                         &mut owner,
                         &rt,
-                        &metrics,
                         &mut last_partition,
                         &mut merge_task,
                         &merge_tx,
                         &mut backup_budget,
+                        snapshot.in_flight,
                     );
+                }
+                _ = reclaim_tick.tick(), if reclaim_task.is_none() => {
+                    let data_dir: PathBuf = owner.store.dir().to_path_buf();
+                    let now: u64 = snapshot_now(&rt);
+                    let max_age: Duration = rt.snapshot_max_age;
+                    #[cfg(test)]
+                    let panic_reclaim: Option<Arc<AtomicBool>> =
+                        rt.hooks.panic_reclaim.clone();
+                    reclaim_task =
+                        Some(tokio::task::spawn_blocking(move || {
+                            #[cfg(test)]
+                            if let Some(flag) = panic_reclaim
+                                && flag.swap(false, Relaxed)
+                            {
+                                panic!("injected reclaim panic");
+                            }
+                            crate::snapshot::reclaim(&data_dir, now, max_age)
+                        }));
+                }
+                joined = async {
+                    reclaim_task.as_mut().unwrap().await
+                }, if reclaim_task.is_some() => {
+                    reclaim_task = None;
+                    match joined {
+                        Ok(removed) => {
+                            let count: u64 = removed.len() as u64;
+                            if count > 0 {
+                                metrics.snapshots_reclaimed(count);
+                            }
+                            refresh_views(
+                                &cached_info,
+                                &cached_metrics,
+                                &owner,
+                                &rt,
+                                expired_total,
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "snapshot reclaim task panicked"
+                            );
+                        }
+                    }
+                }
+                joined = async {
+                    snapshot.seal_task.as_mut().unwrap().await
+                }, if snapshot.seal_task.is_some() => {
+                    // Completion and panic both land here: the seal
+                    // task holds no sender the owner keeps open.
+                    snapshot.seal_task = None;
+                    snapshot.in_flight = false;
+                    snapshot.state = SnapshotState::Idle;
+                    owner.release_snapshot_slot();
+                    if let Err(err) = joined {
+                        warn!(error = %err, "snapshot seal task panicked");
+                    }
                 }
                 _ = stop.changed() => break,
             }
         }
-        // Shut down: finish an in-flight merge and checkpoint, fsync
-        // everything and write the final checkpoint before returning.
+        // Shut down: answer a request that will never get its
+        // checkpoint before the drains below run, so the checkpoint
+        // drain starts no link. A request already sealing is allowed
+        // to finish; its handle is awaited after the drains.
+        fail_waiting(&mut owner, &mut snapshot.state, "shutting down");
+        // Finish an in-flight merge and checkpoint, fsync everything
+        // and write the final checkpoint before returning.
         if let Some(task) = merge_task.take() {
             let _ = task.await;
             while let Ok(done) = merge_rx.try_recv() {
@@ -485,7 +745,31 @@ pub fn spawn_owner_with(
         if let Some(task) = ckpt_task.take() {
             let _ = task.await;
             while let Ok(done) = ckpt_rx.try_recv() {
-                complete_checkpoint(&mut owner, &metrics, done);
+                let _ = complete_checkpoint(&mut owner, &rt, &metrics, done);
+            }
+        }
+        // Let a sealing snapshot and a reclaim sweep finish, within a
+        // bound so a wedged blocking thread cannot hold shutdown.
+        if let Some(task) = snapshot.seal_task.take() {
+            match tokio::time::timeout(SHUTDOWN_JOIN_WAIT, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(error = %err, "snapshot seal task panicked");
+                }
+                Err(_) => {
+                    warn!("timed out awaiting the snapshot seal task");
+                }
+            }
+        }
+        if let Some(task) = reclaim_task.take() {
+            match tokio::time::timeout(SHUTDOWN_JOIN_WAIT, task).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    warn!(error = %err, "snapshot reclaim task panicked");
+                }
+                Err(_) => {
+                    warn!("timed out awaiting the snapshot reclaim task");
+                }
             }
         }
         if let Err(err) = owner.store.sync_pending() {
@@ -509,46 +793,14 @@ pub fn spawn_owner_with(
             info,
             metrics: metrics_body,
             scan_wait,
+            snapshot_wait,
         }),
         OwnerTask { join: handle },
     )
 }
 
-/// A reply the owner holds until the batch is durable, and whether it
-/// answers `CHANNEL.SNAPSHOT`.
-type Ready = (oneshot::Sender<Value>, Value, bool);
-
-/// Remove the snapshot a `CHANNEL.SNAPSHOT` reply names when the client
-/// is gone. Nobody else knows its path, and while it exists merges are
-/// capped, so the WAL would fill to its cap and the server would refuse
-/// every claim. The removal runs off the owner task.
-fn discard_snapshot(reply: Value) {
-    let Value::Bulk(Some(raw)) = reply else {
-        return;
-    };
-    let path: PathBuf = PathBuf::from(String::from_utf8_lossy(&raw).as_ref());
-    let under_snapshots: bool = path
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == crate::snapshot::SNAPSHOTS_DIR);
-    if !under_snapshots {
-        warn!(path = %path.display(), "not removing an unexpected path");
-        return;
-    }
-    warn!(
-        path = %path.display(),
-        "client left before the snapshot reply; removing the snapshot"
-    );
-    tokio::task::spawn_blocking(move || {
-        if let Err(err) = std::fs::remove_dir_all(&path) {
-            warn!(
-                path = %path.display(),
-                error = %err,
-                "could not remove the abandoned snapshot"
-            );
-        }
-    });
-}
+/// A reply the owner holds until the batch is durable.
+type Ready = (oneshot::Sender<Value>, Value);
 
 /// A scan whose reply waits for the batch's fsync, with the flag the
 /// connection layer sets when the client goes away.
@@ -565,38 +817,40 @@ pub(crate) fn fatal_sync(err: &crate::store::StoreError) -> ! {
 }
 
 /// Start one merge if the disk reserve allows it and a partition is
-/// dirty. At most one merge runs at a time.
+/// dirty. At most one merge runs at a time. *in_flight* counts a
+/// snapshot that is linked but not yet sealed as a live snapshot for
+/// the merge budget.
 fn start_merge(
     owner: &mut Owner,
     rt: &OwnerRuntime,
-    metrics: &ChannelMetrics,
     last_partition: &mut Option<u8>,
     merge_task: &mut Option<JoinHandle<()>>,
     merge_tx: &mpsc::Sender<MergeResult>,
     backup: &mut crate::snapshot::BackupMergeBudget,
+    in_flight: bool,
 ) {
     if merge_task.is_some() {
         return;
     }
     let free: u64 = (rt.free_space)(&rt.data_dir);
-    metrics.set_fs_free(free);
+    rt.metrics.set_fs_free(free);
     if free < rt.reserve_bytes {
-        metrics.merge_skipped("reserve");
+        rt.metrics.merge_skipped("reserve");
         return;
     }
     let dirty: Vec<u8> = owner.store.dirty_partitions();
     let Some(partition) = next_partition(&dirty, *last_partition) else {
         return;
     };
-    if !backup.allow(&rt.data_dir, partition) {
-        metrics.merge_skipped("backup");
+    if !backup.allow(&rt.data_dir, partition, in_flight) {
+        rt.metrics.merge_skipped("backup");
         return;
     }
     let job = match owner.store.freeze(partition) {
         Ok(job) => job,
         Err(err) => {
             warn!(partition, error = %err, "freeze failed");
-            metrics.merge_skipped("frozen");
+            rt.metrics.merge_skipped("frozen");
             return;
         }
     };
@@ -690,6 +944,11 @@ struct CheckpointResult {
 
 /// Begin a checkpoint on the owner task and run its file rewrite on
 /// the blocking pool, so commands keep being served meanwhile.
+///
+/// A [`SnapshotState::Pending`] request becomes
+/// [`SnapshotState::Riding`] on a successful begin. A failed begin
+/// fails a waiting request here, because no completion event will
+/// follow to do it.
 fn start_checkpoint(
     owner: &mut Owner,
     rt: &OwnerRuntime,
@@ -697,19 +956,38 @@ fn start_checkpoint(
     task: &mut Option<JoinHandle<()>>,
     wanted: &mut bool,
     tx: &mpsc::Sender<CheckpointResult>,
+    state: &mut SnapshotState,
 ) {
     *wanted = false;
+    #[cfg(test)]
+    if take_phase(&rt.hooks.fail_checkpoint, CheckpointPhase::Begin)
+        .is_some()
+    {
+        metrics.checkpoint_failed();
+        error!("checkpoint failed");
+        fail_waiting(owner, state, "injected checkpoint begin failure");
+        return;
+    }
     let job: CheckpointJob = match owner.begin_checkpoint() {
         Ok(job) => job,
         Err(err) => {
             metrics.checkpoint_failed();
             error!(error = %err, "checkpoint failed");
+            fail_waiting(owner, state, &err.to_string());
             return;
         }
     };
+    if let SnapshotState::Pending(req) =
+        std::mem::replace(state, SnapshotState::Idle)
+    {
+        *state = SnapshotState::Riding(req, 0);
+    }
     let tx: mpsc::Sender<CheckpointResult> = tx.clone();
     #[cfg(test)]
     let gate: Option<Arc<BatchGate>> = rt.hooks.checkpoint_gate.clone();
+    #[cfg(test)]
+    let fail_run: Option<Arc<Mutex<Option<CheckpointPhase>>>> =
+        rt.hooks.fail_checkpoint.clone();
     #[cfg(not(test))]
     let _ = rt;
     *task = Some(tokio::spawn(async move {
@@ -728,6 +1006,20 @@ fn start_checkpoint(
                 "checkpoint task panicked: {err}"
             ))),
         };
+        #[cfg(test)]
+        let outcome: std::io::Result<CheckpointDone> = match outcome {
+            Ok(done) => {
+                if take_phase(&fail_run, CheckpointPhase::Run).is_some() {
+                    done.discard();
+                    Err(std::io::Error::other(
+                        "injected checkpoint run failure",
+                    ))
+                } else {
+                    Ok(done)
+                }
+            }
+            Err(err) => Err(err),
+        };
         let _ = tx
             .send(CheckpointResult {
                 outcome,
@@ -737,33 +1029,230 @@ fn start_checkpoint(
     }));
 }
 
+/// Fail a request waiting for a checkpoint that will never complete,
+/// and release the slot it holds.
+fn fail_waiting(owner: &mut Owner, state: &mut SnapshotState, reason: &str) {
+    let current: SnapshotState =
+        std::mem::replace(state, SnapshotState::Idle);
+    match current {
+        SnapshotState::Pending(req) | SnapshotState::Riding(req, _) => {
+            req.fail(reason);
+            owner.release_snapshot_slot();
+        }
+        other => *state = other,
+    }
+}
+
 /// Publish a checkpoint whose background run finished.
 fn complete_checkpoint(
     owner: &mut Owner,
+    rt: &OwnerRuntime,
     metrics: &ChannelMetrics,
     done: CheckpointResult,
-) {
+) -> CheckpointOutcome {
     metrics.observe_checkpoint_run(done.seconds);
     let result: CheckpointDone = match done.outcome {
         Ok(result) => result,
         Err(err) => {
             metrics.checkpoint_failed();
             error!(error = %err, "checkpoint failed");
-            return;
+            return CheckpointOutcome::Failed(err.to_string());
         }
     };
     let started: Instant = Instant::now();
-    match owner.finish_checkpoint(result) {
-        Ok(true) => {}
+    let outcome: CheckpointOutcome = match owner.finish_checkpoint(result) {
+        Ok(true) => CheckpointOutcome::Published,
         Ok(false) => {
             info!("checkpoint superseded by a newer one; discarded");
+            CheckpointOutcome::Superseded
         }
         Err(err) => {
             metrics.checkpoint_failed();
             error!(error = %err, "publishing checkpoint failed");
+            CheckpointOutcome::Failed(err.to_string())
+        }
+    };
+    metrics.observe_checkpoint_finish(started.elapsed().as_secs_f64());
+    #[cfg(test)]
+    if matches!(outcome, CheckpointOutcome::Published)
+        && take_phase(&rt.hooks.fail_checkpoint, CheckpointPhase::Finish)
+            .is_some()
+    {
+        return CheckpointOutcome::Failed(
+            "injected checkpoint finish failure".to_string(),
+        );
+    }
+    #[cfg(not(test))]
+    let _ = rt;
+    outcome
+}
+
+/// Act on a finished checkpoint for the outstanding snapshot request.
+fn apply_outcome(
+    owner: &mut Owner,
+    rt: &OwnerRuntime,
+    slot: &mut SnapshotSlot,
+    outcome: CheckpointOutcome,
+    ckpt_wanted: &mut bool,
+) {
+    let current: SnapshotState =
+        std::mem::replace(&mut slot.state, SnapshotState::Idle);
+    match (current, outcome) {
+        (SnapshotState::Riding(mut req, _), CheckpointOutcome::Published) => {
+            if req.reply.as_ref().is_none_or(|tx| tx.is_closed()) {
+                // The client is gone: nobody will take a directory.
+                req.reply = None;
+                owner.release_snapshot_slot();
+                return;
+            }
+            let now: u64 = snapshot_now(rt);
+            let unique: u64 = slot.counter;
+            slot.counter = slot.counter.wrapping_add(1);
+            match crate::snapshot::link_staged(owner.store.dir(), now, unique) {
+                Ok(staged) => {
+                    req.staging = Some(staged.staging.clone());
+                    let reply: oneshot::Sender<Value> =
+                        req.take().expect("a request riding a checkpoint");
+                    let staging: PathBuf = req
+                        .take_staging()
+                        .expect("the staging path just recorded");
+                    drop(req);
+                    slot.in_flight = true;
+                    slot.state = SnapshotState::Sealing;
+                    slot.seal_task = Some(spawn_seal(
+                        rt,
+                        owner.store.dir().to_path_buf(),
+                        staged,
+                        staging,
+                        reply,
+                    ));
+                }
+                Err(err) => {
+                    req.fail(&err.to_string());
+                    owner.release_snapshot_slot();
+                }
+            }
+        }
+        // One supersede retries on a later checkpoint; a second gives
+        // up rather than looping for ever.
+        (SnapshotState::Riding(req, 0), CheckpointOutcome::Superseded) => {
+            slot.state = SnapshotState::Riding(req, 1);
+            *ckpt_wanted = true;
+        }
+        (SnapshotState::Riding(req, _), CheckpointOutcome::Superseded) => {
+            req.fail("superseded");
+            owner.release_snapshot_slot();
+        }
+        // The checkpoint did not start after the request, so it does
+        // not count; the request keeps waiting for the next one. The
+        // same holds when that earlier checkpoint fails: its run began
+        // before the request, so its failure says nothing about the
+        // checkpoint the request still needs.
+        (SnapshotState::Pending(req), CheckpointOutcome::Published)
+        | (SnapshotState::Pending(req), CheckpointOutcome::Failed(_)) => {
+            slot.state = SnapshotState::Pending(req);
+        }
+        (SnapshotState::Riding(req, _), CheckpointOutcome::Failed(err)) => {
+            req.fail(&err);
+            owner.release_snapshot_slot();
+        }
+        (other, _) => slot.state = other,
+    }
+}
+
+/// The clock the link stamp uses: a test may inject one without
+/// touching lease expiry or INFO.
+fn snapshot_now(rt: &OwnerRuntime) -> u64 {
+    #[cfg(test)]
+    if let Some(clock) = &rt.hooks.snapshot_clock {
+        return clock.load(Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = rt;
+    u64::from(now_seconds())
+}
+
+/// Removes a snapshot's directory if the seal task unwinds before it
+/// has answered the client. `published` is set once the rename
+/// happened, `staging` before it.
+struct SealGuard {
+    staging: Option<PathBuf>,
+    published: Option<PathBuf>,
+}
+
+impl Drop for SealGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.published.take() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if let Some(path) = self.staging.take() {
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
-    metrics.observe_checkpoint_finish(started.elapsed().as_secs_f64());
+}
+
+/// Seal a staged snapshot off the owner task and answer the client.
+///
+/// A failed send removes the published directory, as f2473a0 does: the
+/// client will never copy or remove it, and while it exists merges are
+/// capped. A panic removes whatever the seal left behind.
+fn spawn_seal(
+    rt: &OwnerRuntime,
+    data_dir: PathBuf,
+    staged: crate::snapshot::Staged,
+    staging: PathBuf,
+    reply: oneshot::Sender<Value>,
+) -> JoinHandle<()> {
+    #[cfg(test)]
+    let gate: Option<Arc<BatchGate>> = rt.hooks.snapshot_gate.clone();
+    #[cfg(test)]
+    let panic_seal: Option<Arc<AtomicBool>> = rt.hooks.panic_seal.clone();
+    #[cfg(not(test))]
+    let _ = rt;
+    tokio::spawn(async move {
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            if let Ok(permit) = gate.release.acquire().await {
+                permit.forget();
+            }
+        }
+        let mut guard: SealGuard = SealGuard {
+            staging: Some(staging),
+            published: None,
+        };
+        let sealed = tokio::task::spawn_blocking(move || {
+            crate::snapshot::seal(&data_dir, staged)
+        })
+        .await;
+        let path: PathBuf = match sealed {
+            Ok(Ok(path)) => path,
+            Ok(Err(err)) => {
+                let _ = reply
+                    .send(error_reply(format!("snapshot failed: {err}")));
+                return;
+            }
+            Err(err) => {
+                let _ = reply.send(error_reply(format!(
+                    "snapshot failed: seal task panicked: {err}"
+                )));
+                return;
+            }
+        };
+        guard.published = Some(path.clone());
+        #[cfg(test)]
+        if let Some(flag) = panic_seal
+            && flag.swap(false, Relaxed)
+        {
+            panic!("injected seal panic");
+        }
+        if reply.send(bulk(&path.to_string_lossy())).is_err() {
+            // The client is gone; the guard removes the directory.
+            return;
+        }
+        // Delivered: the snapshot belongs to the client now.
+        guard.published = None;
+        guard.staging = None;
+    })
 }
 
 /// Put a failed merge's frozen delta back into the live one, unless
@@ -866,6 +1355,10 @@ fn build_snapshot(owner: &Owner, expired_total: u64) -> Snapshot {
         wal_cap: caps.wal_hard,
         busy_replies: owner.busy_replies(),
         snapshots: crate::snapshot::count(owner.store.dir()),
+        oldest_snapshot_age: crate::snapshot::oldest_age(
+            owner.store.dir(),
+            u64::from(now_seconds()),
+        ),
     }
 }
 
@@ -939,7 +1432,7 @@ impl AppHandler for ChannelApp {
         if is_scan(cmd) {
             self.scan_wait
         } else if matches!(Request::parse(cmd), Ok(Request::Snapshot)) {
-            SNAPSHOT_WAIT
+            self.snapshot_wait
         } else {
             conn::OWNER_WAIT
         }
@@ -1079,6 +1572,680 @@ mod tests {
         assert_eq!(crate::snapshot::count(dir.path()), 1);
         drop(app);
         task.await.unwrap();
+    }
+
+    // ---- Task 4: the snapshot state machine in the owner loop ----
+
+    /// One argument vector from string parts.
+    fn command(parts: &[&str]) -> Vec<Vec<u8>> {
+        parts.iter().map(|part| part.as_bytes().to_vec()).collect()
+    }
+
+    /// A gate whose permits the test hands out one at a time.
+    fn gate() -> (Arc<BatchGate>, mpsc::UnboundedReceiver<()>) {
+        let (entered, released): (
+            mpsc::UnboundedSender<()>,
+            mpsc::UnboundedReceiver<()>,
+        ) = mpsc::unbounded_channel();
+        let gate: Arc<BatchGate> = Arc::new(BatchGate {
+            entered,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        (gate, released)
+    }
+
+    /// A runtime whose checkpoint period never fires again: the first
+    /// tick is immediate, and the tests drive later ones by hand.
+    fn quiet_runtime() -> OwnerRuntime {
+        let mut rt: OwnerRuntime = OwnerRuntime::standalone();
+        rt.checkpoint_interval = Duration::from_secs(3_600);
+        rt
+    }
+
+    async fn dispatch(app: &ChannelApp, parts: &[&str]) -> Value {
+        let command: Vec<Vec<u8>> = command(parts);
+        app.dispatch(&command, &mut ConnState::default()).await
+    }
+
+    async fn enqueue(app: &ChannelApp, id: crate::id::ChannelId) -> Value {
+        let text: String = id.to_string();
+        let parts: [&str; 6] =
+            ["CHANNEL.ENQUEUE", &text, "scheduled", "test", "0", "0"];
+        dispatch(app, &parts).await
+    }
+
+    async fn pop(app: &ChannelApp, n: usize, tiers: &str) -> Value {
+        let text: String = n.to_string();
+        dispatch(app, &["CHANNEL.POP", &text, tiers]).await
+    }
+
+    async fn finish(app: &ChannelApp, id: crate::id::ChannelId) -> Value {
+        let text: String = id.to_string();
+        dispatch(app, &["CHANNEL.MARK", &text, "terminated", "-", "-", "-"])
+            .await
+    }
+
+    /// The value of a `/metrics` line named *name*.
+    fn metric_value(body: &str, name: &str) -> Option<u64> {
+        for line in body.lines() {
+            let Some(rest) = line.strip_prefix(name) else {
+                continue;
+            };
+            let value: Option<&str> = rest.split_whitespace().last();
+            if let Some(value) = value
+                && let Ok(number) = value.parse()
+            {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    /// Wait until *name* reads at least *at_least*. INFO is dispatched
+    /// so the cached body is rebuilt at least once a clock second.
+    async fn wait_metric(app: &ChannelApp, name: &str, at_least: u64) {
+        for _ in 0..400 {
+            if metric_value(&app.metrics(), name).is_some_and(|v| v >= at_least)
+            {
+                return;
+            }
+            let _ = dispatch(app, &["CHANNEL.INFO"]).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("metric {name} never reached {at_least}");
+    }
+
+    /// Wait for the loop to have completed *want* checkpoints.
+    async fn wait_for_checkpoints(app: &ChannelApp, want: u64) {
+        wait_metric(app, "channel_checkpoint_run_seconds_count", want).await;
+    }
+
+    /// The path a snapshot reply names.
+    fn snapshot_path_of(value: Value) -> PathBuf {
+        match value {
+            Value::Bulk(Some(raw)) => {
+                PathBuf::from(String::from_utf8(raw).unwrap())
+            }
+            other => panic!("snapshot reply: {other:?}"),
+        }
+    }
+
+    /// Send a snapshot and wait for its path, retrying while the seal
+    /// of an earlier one still holds the slot.
+    async fn next_snapshot(app: &ChannelApp) -> PathBuf {
+        for _ in 0..100 {
+            let mut rx: oneshot::Receiver<Value> =
+                send_snapshot(app, true).await.unwrap();
+            let value: Value =
+                tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                    .await
+                    .expect("snapshot reply")
+                    .unwrap();
+            match value {
+                Value::Bulk(Some(_)) => return snapshot_path_of(value),
+                Value::Error(text) if text.contains("BUSY") => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                other => panic!("snapshot reply: {other:?}"),
+            }
+        }
+        panic!("the snapshot slot never freed");
+    }
+
+    fn staging_entries(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join(crate::snapshot::STAGING_DIR))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn owner_serves_while_snapshot_checkpoint_runs() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (batch, mut entered) = gate();
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.checkpoint_gate = Some(Arc::clone(&batch));
+        let (app, task) = spawn_owner_with(owner, rt);
+        // The loop's first tick checkpoints at once; let it pass so the
+        // request below gets a checkpoint that starts after it.
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the first checkpoint")
+            .unwrap();
+        batch.release.add_permits(1);
+        wait_for_checkpoints(&app, 1).await;
+
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the snapshot's checkpoint")
+            .unwrap();
+        // While the checkpoint is gated the owner keeps answering.
+        let info: Value =
+            tokio::time::timeout(Duration::from_secs(1), async {
+                dispatch(&app, &["CHANNEL.INFO"]).await
+            })
+            .await
+            .expect("INFO blocked behind the checkpoint");
+        assert!(matches!(info, Value::Map(_)), "{info:?}");
+        let id: crate::id::ChannelId = crate::id::ChannelId(7);
+        let reply: Value = tokio::time::timeout(Duration::from_secs(1), async {
+            enqueue(&app, id).await
+        })
+        .await
+        .expect("ENQUEUE blocked behind the checkpoint");
+        assert_eq!(reply, Value::Int(1));
+        batch.release.add_permits(1);
+        let value: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                .await
+                .expect("snapshot reply")
+                .unwrap();
+        assert!(snapshot_path_of(value).is_dir());
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_serves_while_snapshot_seals() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (batch, mut entered) = gate();
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.snapshot_gate = Some(Arc::clone(&batch));
+        let (app, task) = spawn_owner_with(owner, rt);
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered.recv())
+            .await
+            .expect("the seal")
+            .unwrap();
+        // The snapshot is linked and sealing; the owner still serves.
+        let info: Value =
+            tokio::time::timeout(Duration::from_secs(1), async {
+                dispatch(&app, &["CHANNEL.INFO"]).await
+            })
+            .await
+            .expect("INFO blocked behind the seal");
+        assert!(matches!(info, Value::Map(_)), "{info:?}");
+        let id: crate::id::ChannelId = crate::id::ChannelId(8);
+        let reply: Value = tokio::time::timeout(Duration::from_secs(1), async {
+            enqueue(&app, id).await
+        })
+        .await
+        .expect("ENQUEUE blocked behind the seal");
+        assert_eq!(reply, Value::Int(1));
+        batch.release.add_permits(1);
+        let value: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                .await
+                .expect("snapshot reply")
+                .unwrap();
+        assert!(snapshot_path_of(value).is_dir());
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_waits_for_a_later_checkpoint() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (batch, mut entered) = gate();
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.checkpoint_gate = Some(Arc::clone(&batch));
+        let (app, task) = spawn_owner_with(owner, rt);
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the periodic checkpoint")
+            .unwrap();
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        // The checkpoint already running started before the request,
+        // so its publication must not answer it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut rx)
+                .await
+                .is_err(),
+            "answered by a checkpoint that started before the request"
+        );
+        batch.release.add_permits(1);
+        // A later checkpoint starts and is gated before the reply.
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("a later checkpoint")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut rx)
+                .await
+                .is_err(),
+            "answered before the later checkpoint ran"
+        );
+        batch.release.add_permits(1);
+        let value: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                .await
+                .expect("snapshot reply")
+                .unwrap();
+        assert!(snapshot_path_of(value).is_dir());
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_snapshots_in_one_batch_one_is_busy() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (batch, mut entered) = gate();
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.batch_gate = Some(Arc::clone(&batch));
+        let (app, task) = spawn_owner_with(owner, rt);
+        let mut first: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        // Hold the batch after its first command, then add the second.
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the held batch")
+            .unwrap();
+        let mut second: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        batch.release.add_permits(1);
+        let one: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut first)
+                .await
+                .expect("first reply")
+                .unwrap();
+        let two: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut second)
+                .await
+                .expect("second reply")
+                .unwrap();
+        let mut paths: u8 = 0;
+        let mut busy: u8 = 0;
+        for value in [one, two] {
+            match value {
+                Value::Bulk(Some(_)) => paths += 1,
+                Value::Error(text) => {
+                    assert_eq!(text, "BUSY snapshot in progress");
+                    busy += 1;
+                }
+                other => panic!("snapshot reply: {other:?}"),
+            }
+        }
+        assert_eq!((paths, busy), (1, 1));
+        assert_eq!(crate::snapshot::count(dir.path()), 1);
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_snapshot_after_one_succeeds() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (app, task) = spawn_owner_with(owner, quiet_runtime());
+        let first: PathBuf = next_snapshot(&app).await;
+        // The slot is released on the seal's outcome, so a later
+        // request is admitted again.
+        let second: PathBuf = next_snapshot(&app).await;
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        assert_ne!(first, second);
+        assert_eq!(crate::snapshot::count(dir.path()), 2);
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    /// Drive one checkpoint failure at *phase* and check the reply, the
+    /// directory and a later success.
+    async fn checkpoint_failure(phase: CheckpointPhase) {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let mut rt: OwnerRuntime = quiet_runtime();
+        let hook: Arc<Mutex<Option<CheckpointPhase>>> =
+            Arc::new(Mutex::new(None));
+        rt.hooks.fail_checkpoint = Some(Arc::clone(&hook));
+        let (app, task) = spawn_owner_with(owner, rt);
+        // Settle the startup checkpoint first: the hook is one-shot.
+        wait_for_checkpoints(&app, 1).await;
+        *hook.lock().unwrap() = Some(phase);
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        let value: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                .await
+                .expect("snapshot reply")
+                .unwrap();
+        match value {
+            Value::Error(text) => assert!(
+                text.starts_with("ERR snapshot failed"),
+                "unexpected reply: {text}"
+            ),
+            other => panic!("snapshot reply: {other:?}"),
+        }
+        assert_eq!(crate::snapshot::count(dir.path()), 0);
+        assert_eq!(staging_entries(dir.path()), 0);
+        let path: PathBuf = next_snapshot(&app).await;
+        assert!(path.is_dir());
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_at_begin_answers_snapshot() {
+        checkpoint_failure(CheckpointPhase::Begin).await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_at_run_answers_snapshot() {
+        checkpoint_failure(CheckpointPhase::Run).await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_at_finish_answers_snapshot() {
+        checkpoint_failure(CheckpointPhase::Finish).await;
+    }
+
+    #[tokio::test]
+    async fn seal_panic_clears_slot_and_budget() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.merge_interval = Duration::from_millis(20);
+        // A budget of zero: merges only run when no snapshot exists and
+        // none is in flight.
+        rt.backup_merge_fraction = 0.0;
+        let panic_seal: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
+        rt.hooks.panic_seal = Some(Arc::clone(&panic_seal));
+        let (app, task) = spawn_owner_with(owner, rt);
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        // The seal panics after the rename: the reply never arrives.
+        let reply: Result<Result<Value, _>, _> =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx).await;
+        assert!(
+            reply.is_err() || reply.unwrap().is_err(),
+            "a panicking seal answered the client"
+        );
+        assert!(!panic_seal.load(Relaxed), "the seal never panicked");
+        assert_eq!(crate::snapshot::count(dir.path()), 0);
+        assert_eq!(staging_entries(dir.path()), 0);
+        // The slot and the in-flight flag are cleared on the panic, so
+        // the zero budget admits a merge again.
+        let id: crate::id::ChannelId = crate::id::ChannelId(11);
+        assert_eq!(enqueue(&app, id).await, Value::Int(1));
+        wait_metric(&app, "channel_merge_seconds_count", 1).await;
+        // And a later snapshot is admitted.
+        let path: PathBuf = next_snapshot(&app).await;
+        assert!(path.is_dir());
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_snapshot_restores_with_writes_during_checkpoint() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (batch, mut entered) = gate();
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.checkpoint_gate = Some(Arc::clone(&batch));
+        let (app, task) = spawn_owner_with(owner, rt);
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the periodic checkpoint")
+            .unwrap();
+        batch.release.add_permits(1);
+        wait_for_checkpoints(&app, 1).await;
+
+        let a: crate::id::ChannelId = crate::id::ChannelId(101);
+        let b: crate::id::ChannelId = crate::id::ChannelId(102);
+        let c: crate::id::ChannelId = crate::id::ChannelId(103);
+        assert_eq!(enqueue(&app, a).await, Value::Int(1));
+        assert_eq!(enqueue(&app, b).await, Value::Int(1));
+        let popped: Value = pop(&app, 2, "0,1").await;
+        assert!(matches!(&popped, Value::Array(Some(_))), "{popped:?}");
+
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the snapshot's checkpoint")
+            .unwrap();
+        // Writes made while the checkpoint's rewrite is gated.
+        assert_eq!(enqueue(&app, c).await, Value::Int(1));
+        assert!(matches!(finish(&app, b).await, Value::Simple(_)));
+        batch.release.add_permits(1);
+        let value: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                .await
+                .expect("snapshot reply")
+                .unwrap();
+        let path: PathBuf = snapshot_path_of(value);
+        let restored: Owner = dummy_owner(&path);
+        // A was enqueued and leased before the request: both survive.
+        assert!(restored.store.get(a).is_some(), "A was lost");
+        assert!(restored.leases.is_leased(a), "A's lease was lost");
+        // B is either still leased or finished, never torn.
+        let channel: crate::store::Channel =
+            restored.store.get(b).expect("B was lost");
+        if restored.leases.is_leased(b) {
+            assert_eq!(channel.rec.state, State::Scheduled);
+        } else {
+            assert!(channel.rec.state.is_terminal(), "{:?}", channel.rec.state);
+        }
+        // C was written after the checkpoint began: whole or absent.
+        if let Some(channel) = restored.store.get(c) {
+            assert_eq!(channel.rec.state, State::Scheduled);
+            assert!(!restored.leases.is_leased(c));
+        }
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn budget_held_while_sealing() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.merge_interval = Duration::from_millis(20);
+        rt.backup_merge_fraction = 0.1;
+        let (batch, mut entered) = gate();
+        rt.hooks.snapshot_gate = Some(Arc::clone(&batch));
+        let (app, task) = spawn_owner_with(owner, rt);
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered.recv())
+            .await
+            .expect("the seal")
+            .unwrap();
+        // Dirty 27 distinct partitions while the snapshot is in flight;
+        // the budget is 26 of 256.
+        let ids: Vec<crate::id::ChannelId> = distinct_partitions(27);
+        for id in &ids {
+            assert_eq!(enqueue(&app, *id).await, Value::Int(1));
+        }
+        wait_metric(&app, "channel_merge_seconds_count", 26).await;
+        wait_metric(&app, "channel_merge_skipped_total", 1).await;
+        batch.release.add_permits(1);
+        let value: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                .await
+                .expect("snapshot reply")
+                .unwrap();
+        assert!(snapshot_path_of(value).is_dir());
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    /// One channel ID per partition, for the first *n* partitions found.
+    fn distinct_partitions(n: usize) -> Vec<crate::id::ChannelId> {
+        let mut seen: Vec<u8> = Vec::with_capacity(n);
+        let mut ids: Vec<crate::id::ChannelId> = Vec::with_capacity(n);
+        let mut raw: u128 = 1;
+        while ids.len() < n {
+            let id: crate::id::ChannelId = crate::id::ChannelId(raw);
+            let partition: u8 = id.partition();
+            if !seen.contains(&partition) {
+                seen.push(partition);
+                ids.push(id);
+            }
+            raw += 1;
+        }
+        ids
+    }
+
+    // ---- Task 5: reclaim, startup sweep and shutdown ----
+
+    /// Create a snapshot directory named for *stamp_secs*.
+    fn snapshot_dir(dir: &Path, stamp_secs: u64) -> PathBuf {
+        let path: PathBuf = dir
+            .join(crate::snapshot::SNAPSHOTS_DIR)
+            .join(backlog_core::snapshot::utc_stamp(stamp_secs));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// Wait until *path* is gone, or panic after a few seconds.
+    async fn wait_gone(path: &Path) {
+        for _ in 0..500 {
+            if !path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} was never removed", path.display());
+    }
+
+    #[tokio::test]
+    async fn pending_snapshot_survives_failure_of_earlier_checkpoint() {
+        // The gated checkpoint began before the request, so its failure
+        // must not answer the request: it still needs a later one.
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (batch, mut entered) = gate();
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.checkpoint_gate = Some(Arc::clone(&batch));
+        let hook: Arc<Mutex<Option<CheckpointPhase>>> =
+            Arc::new(Mutex::new(None));
+        rt.hooks.fail_checkpoint = Some(Arc::clone(&hook));
+        let (app, task) = spawn_owner_with(owner, rt);
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the first checkpoint")
+            .unwrap();
+        *hook.lock().unwrap() = Some(CheckpointPhase::Run);
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        // Pending behind the checkpoint that started before it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut rx)
+                .await
+                .is_err(),
+            "answered before the earlier checkpoint even failed"
+        );
+        // Release it: the injected run failure must not fail the
+        // request, which waits for the retry checkpoint.
+        batch.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the retry checkpoint")
+            .unwrap();
+        batch.release.add_permits(1);
+        let value: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                .await
+                .expect("snapshot reply")
+                .unwrap();
+        assert!(snapshot_path_of(value).is_dir());
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_answers_waiting_snapshot() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let owner: Owner = dummy_owner(dir.path());
+        let (batch, mut entered) = gate();
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.checkpoint_gate = Some(Arc::clone(&batch));
+        let stop_tx: watch::Sender<bool> = rt.stop_tx.clone();
+        let (app, task) = spawn_owner_with(owner, rt);
+        tokio::time::timeout(Duration::from_secs(5), entered.recv())
+            .await
+            .expect("the first checkpoint")
+            .unwrap();
+        let mut rx: oneshot::Receiver<Value> =
+            send_snapshot(&app, true).await.unwrap();
+        // INFO is answered after the batch: the request is pending.
+        let _ = dispatch(&app, &["CHANNEL.INFO"]).await;
+        stop_tx.send(true).unwrap();
+        batch.release.add_permits(1);
+        let value: Value =
+            tokio::time::timeout(Duration::from_secs(10), &mut rx)
+                .await
+                .expect("snapshot reply at shutdown")
+                .unwrap();
+        match value {
+            Value::Error(text) => assert!(
+                text.contains("snapshot failed: shutting down"),
+                "unexpected reply: {text}"
+            ),
+            other => panic!("snapshot reply: {other:?}"),
+        }
+        task.join.await.unwrap();
+        assert_eq!(crate::snapshot::count(dir.path()), 0);
+        assert_eq!(staging_entries(dir.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn reclaim_runs_at_startup_and_on_tick() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let now: u64 = 2_000_000_000;
+        let first: PathBuf = snapshot_dir(dir.path(), now - 7_200);
+        let owner: Owner = dummy_owner(dir.path());
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.snapshot_clock = Some(Arc::new(AtomicU64::new(now)));
+        rt.snapshot_max_age = Duration::from_secs(3_600);
+        rt.reclaim_interval = Duration::from_millis(50);
+        let (app, task) = spawn_owner_with(owner, rt);
+        // The first tick is the startup sweep.
+        wait_gone(&first).await;
+        wait_metric(&app, "channel_snapshots_reclaimed_total", 1).await;
+        // A later one ages out on a tick.
+        let second: PathBuf = snapshot_dir(dir.path(), now - 7_200);
+        wait_gone(&second).await;
+        wait_metric(&app, "channel_snapshots_reclaimed_total", 2).await;
+        drop(app);
+        task.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reclaim_panic_does_not_stop_the_tick() {
+        let dir: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let now: u64 = 2_000_000_000;
+        let first: PathBuf = snapshot_dir(dir.path(), now - 7_200);
+        let owner: Owner = dummy_owner(dir.path());
+        let mut rt: OwnerRuntime = quiet_runtime();
+        rt.hooks.snapshot_clock = Some(Arc::new(AtomicU64::new(now)));
+        rt.snapshot_max_age = Duration::from_secs(3_600);
+        rt.reclaim_interval = Duration::from_millis(50);
+        let panic_reclaim: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
+        rt.hooks.panic_reclaim = Some(Arc::clone(&panic_reclaim));
+        let (app, task) = spawn_owner_with(owner, rt);
+        for _ in 0..500 {
+            if !panic_reclaim.load(Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!panic_reclaim.load(Relaxed), "the sweep never panicked");
+        // The panicking sweep removed nothing; the next tick still
+        // runs and removes a later expired snapshot.
+        assert!(first.is_dir(), "the panicking sweep removed a directory");
+        let second: PathBuf = snapshot_dir(dir.path(), now - 7_200);
+        wait_gone(&second).await;
+        wait_metric(&app, "channel_snapshots_reclaimed_total", 1).await;
+        drop(app);
+        task.join.await.unwrap();
     }
 
     #[test]

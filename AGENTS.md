@@ -1,16 +1,10 @@
+read project information from ~/src/AGENTS.md
 read settings, connectionstrings from LOCAL.md if the file exists.
-remember conversations about this code base and repo between sessions
-only use subagents if the user explicitly request them, unless the subagent is a local agent
-use uv for python package management
-use unittest for testing instead of pytest
-use pydantic-settings for environment variables and command line arguments
-use f-strings instead of strings with '%s %d'
-This is a public repository, so do not include any sensitive information in the code or in the commit messages. If you need to include sensitive information, please use environment variables or a secure vault. The only hostnames that should be mentioned in the code is localhost, scrape.exchange, appserver.scrape.exchange, www.scrape.exchange, files.scrape.exchange and api.scrape.exchange. IP addresses should not be mentioned in the code except for loopback addresses
-Do not make any changes until you have 95% confidence that the change is correct. Ask me follow-up questions until you reach that confidence level.
-Code layout: All unit tests under tests/unit, all integration tests under tests/integration.
-After writing database scripts (MongoDB, Postgres), always test with a dry-run or LIMIT/findOne query first to verify field names and null handling before running full operations.
 
-The scrape.exchange API server is highly available and performant. The network path between the host running the scrapers and the API server is high capacity, has no packet loss and is highly available
+# Python
+This is a public repository, so do not include any sensitive information in the code or in the commit messages. If you need to include sensitive information, please use environment variables or a secure vault.
+
+
 Management of files produced by the scraping tools is done by the AssetFileManagement class in server_exchange/file_management.py
 
 ## YouTube scraping tools and models
@@ -29,17 +23,10 @@ The TikTok creator model is scrape_exchange/tiktok/tiktok_creator.py, which defi
 Additional data modelling for TikTok creators and videos are in scrape_exchange/tiktok/tiktok_{caption,course,external_link,format,playlist,post,product,thumbnail,videochapter}.py, which includes data classes for representing video and creator metadata.
 The CreatorSettings, VideoSettings classes in the scraping tools are derived from scrape_exchange/tiktok/settings.py:TikTokScraperSettings(ScraperSettings), which derives from scrape_exchange/settings.py:ScraperSettings(pydantic.BaseSettings)
 
-for linting, don't generate lines longer than 80 characters
-always specify typing when using variables
 assume that the scraping tools will be used by others with no knowledge of the code base, and keep the tools easy to use for them
 terminology: each supervisor with num_processes>1 launches a number of worker processes (aka workers), each worker process launching concurrency amount of asyncio tasks (aka tasks)
 The YouTube video model is scrape_exchange/youtube/youtube_video.py, which defines the structure of a YouTube video object and includes methods for scraping video details and saving them to files.
 The YouTube channel model is scrape_exchange/youtube/youtube_channel.py, which defines the structure of a YouTube channel object and includes methods for scraping channel details and saving them to files.
-
-
-
-## Performance & scaling notes
-The scrapers will scrape billions of assets, at up to 1000 scrapes per second
 
 ### Video scraper parallelism model
 
@@ -77,7 +64,7 @@ rate-limiter backend (see below) overlapping proxies are still held
 to the configured per-proxy ceilings fleet-wide. Overlap just means
 multiple workers contend for the same token bucket.
 
-### Rate limiter: cross-host coordination via Redis
+### Rate limiter: cross-host coordination via Redis/Dragonfly
 
 `YouTubeRateLimiter` selects a backend at construction time based on
 the settings it's handed (see `RateLimiter.__init__`):
@@ -218,3 +205,19 @@ sleep, extract_info_active). Call out the expected vs observed
 direction for each signal, and finish with one explicit action
 recommendation per scraper (scale up, scale down, wait, investigate).
 
+
+## Rust work in the Hermes implementer container
+
+The backlog-server and channel-server under `backlog-server/` are Rust
+(cargo workspace). The agentbus implementer image
+(`agentbus-implementer:latest`) has the Rust toolchain on board:
+cargo/rustc 1.97, clippy and rustfmt, with `CARGO_HOME=/cargo-home`,
+`CARGO_TARGET_DIR=/cargo-target` and `CARGO_NET_OFFLINE=true`. The
+Hermes implementer profile mounts `~/.cache/agentbus-cargo` at
+`/cargo-home`, and that cache holds every crate the workspace needs
+today, so `cargo build`, `cargo test` and `cargo clippy` for
+`channel_server` and `backlog_core` work in the air-gapped container.
+Rust `implement` tasks can therefore be offloaded like Python ones.
+A change that adds or bumps a crate dependency needs the cache seeded
+first (with network, after asking the user), or the offline build
+fails.

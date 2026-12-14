@@ -928,6 +928,10 @@ pub enum Reply {
     Now(Value),
     /// Run this scan off the owner task and reply when it finishes.
     Scan(ScanJob),
+    /// A `CHANNEL.SNAPSHOT` was admitted and its slot claimed: the
+    /// caller makes the snapshot and then calls
+    /// [`Owner::release_snapshot_slot`].
+    Snapshot,
 }
 
 impl Owner {
@@ -935,10 +939,16 @@ impl Owner {
     ///
     /// Scans run inline here, both phases of `REAPSOFT` included; the
     /// server loop uses [`Owner::dispatch`] to move them off the owner.
+    /// A snapshot runs here too, on the caller's thread.
     pub fn handle(&mut self, req: Request, now: u32) -> Value {
         match self.dispatch(req, now) {
             Reply::Now(value) => value,
             Reply::Scan(job) => job.run(),
+            Reply::Snapshot => {
+                let value: Value = crate::snapshot::handle(self);
+                self.release_snapshot_slot();
+                value
+            }
         }
     }
 
@@ -984,6 +994,16 @@ impl Owner {
                 Reply::Scan(ScanJob::sched_stats(view, stats, leased, tiers))
             }
             Request::ReapSoft => Reply::Now(self.reap_soft(now)),
+            Request::Snapshot => {
+                if let Err(err) = crate::snapshot::admit(self) {
+                    return Reply::Now(err);
+                }
+                if self.snapshot_slot_taken() {
+                    return Reply::Now(busy("snapshot in progress"));
+                }
+                self.claim_snapshot_slot();
+                Reply::Snapshot
+            }
             Request::IterState {
                 state,
                 cursor,
@@ -1135,7 +1155,9 @@ impl Owner {
             Request::UpdateParked { id, state, extras } => {
                 self.update_parked(id, state, &extras)
             }
-            Request::Snapshot => crate::snapshot::handle(self),
+            Request::Snapshot => {
+                unreachable!("snapshots are dispatched as Reply::Snapshot")
+            }
             Request::ImportBegin => crate::import::begin(self),
             Request::ImportBatch { rows } => {
                 let tiers: u8 = self.config().tiers;
@@ -1848,7 +1870,13 @@ fn apply_source(
 /// The refusal reply for a write at the hard cap: a `BUSY` error, not
 /// an `ERR` the client would treat as a bug.
 fn busy_reply() -> Value {
-    Value::Error("BUSY store full".to_string())
+    busy("store full")
+}
+
+/// A refusal the client should retry rather than treat as a bug:
+/// `-BUSY <message>` on the wire.
+fn busy(message: &str) -> Value {
+    Value::Error(format!("BUSY {message}"))
 }
 
 /// The POP reply at the cap: `[retry_after_seconds, []]`.

@@ -30,6 +30,9 @@ pub const DEFAULT_SCAN_WAIT_SECS: u64 = 30 * 60;
 pub const DEFAULT_MERGE_INTERVAL: u64 = 60;
 /// Default checkpoint period.
 pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 60;
+/// Default seconds a snapshot directory may live under `snapshots/`
+/// before the reclaim sweep removes it.
+pub const DEFAULT_SNAPSHOT_MAX_AGE: u64 = 3_600;
 /// Default free-space reserve for other stores' merges and backups.
 pub const DEFAULT_DISK_RESERVE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Default limit on the partitions merges may rewrite while a snapshot
@@ -117,6 +120,17 @@ pub struct ServeConfig {
         default_value_t = DEFAULT_CHECKPOINT_INTERVAL
     )]
     pub checkpoint_interval: u64,
+    /// Seconds a snapshot directory may live under `snapshots/` before
+    /// the reclaim sweep removes it. The effective copy budget is this
+    /// minus the checkpoint time, because the name is stamped at link
+    /// time. The floor is ten times the time the backup's copy takes
+    /// (about one minute today).
+    #[arg(
+        long,
+        env = "CHANNEL_SERVER_SNAPSHOT_MAX_AGE",
+        default_value_t = DEFAULT_SNAPSHOT_MAX_AGE
+    )]
+    pub snapshot_max_age: u64,
     /// Free space below which merges are skipped.
     #[arg(
         long,
@@ -199,6 +213,9 @@ impl ServeConfig {
         if self.checkpoint_interval == 0 {
             bail!("CHANNEL_SERVER_CHECKPOINT_INTERVAL must be positive");
         }
+        if self.snapshot_max_age == 0 {
+            bail!("CHANNEL_SERVER_SNAPSHOT_MAX_AGE must be positive");
+        }
         if self.max_connections == 0 {
             bail!("CHANNEL_SERVER_MAX_CONNECTIONS must be positive");
         }
@@ -223,6 +240,8 @@ impl ServeConfig {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use clap::Parser;
 
@@ -233,10 +252,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_config(extra: &[&str]) -> ServeConfig {
+        let _guard = ENV_LOCK.lock().unwrap();
         let mut argv: Vec<&str> = vec!["x", "--data-dir", "/nonexistent"];
         argv.extend_from_slice(extra);
         Wrap::try_parse_from(argv).unwrap().cfg
     }
+
+    /// Serialises every parse in the crate: one test sets an env var
+    /// that clap would otherwise see from a parse running alongside.
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn defaults_match_the_plan() {
@@ -250,6 +274,7 @@ pub(crate) mod tests {
         assert_eq!(c.reserve_fraction, 0.1);
         assert_eq!(c.merge_interval, 60);
         assert_eq!(c.checkpoint_interval, 60);
+        assert_eq!(c.snapshot_max_age, 3_600);
         assert_eq!(c.disk_reserve_bytes, 10 * 1024 * 1024 * 1024);
         assert_eq!(c.backup_merge_fraction, 0.1);
         assert_eq!(c.max_connections, 4_096);
@@ -257,6 +282,25 @@ pub(crate) mod tests {
         assert_eq!(caps.delta_soft, caps.delta_hard / 2);
         assert_eq!(caps.wal_soft, caps.wal_hard / 2);
         c.validate().unwrap();
+    }
+
+    #[test]
+    fn config_reads_snapshot_max_age() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: every parse in this crate holds ENV_LOCK, so no
+        // other test parses while the variable is set.
+        unsafe {
+            std::env::set_var("CHANNEL_SERVER_SNAPSHOT_MAX_AGE", "42");
+        }
+        let parsed: ServeConfig =
+            Wrap::try_parse_from(["x", "--data-dir", "/nonexistent"])
+                .unwrap()
+                .cfg;
+        // SAFETY: see above.
+        unsafe {
+            std::env::remove_var("CHANNEL_SERVER_SNAPSHOT_MAX_AGE");
+        }
+        assert_eq!(parsed.snapshot_max_age, 42);
     }
 
     #[test]
@@ -307,6 +351,9 @@ pub(crate) mod tests {
             test_config(&["--checkpoint-interval", "0"])
                 .validate()
                 .is_err()
+        );
+        assert!(
+            test_config(&["--snapshot-max-age", "0"]).validate().is_err()
         );
         assert!(test_config(&["--max-connections", "0"]).validate().is_err());
         assert!(test_config(&["--tiers", "255"]).validate().is_ok());

@@ -151,13 +151,25 @@ password. Point every client DSN at it with the same password. The data
 directory is mounted at `/data` and owned by uid 1002, like the video
 store.
 
+Server-side settings, as an env var or the matching `--flag`:
+
+- `CHANNEL_SERVER_SNAPSHOT_MAX_AGE` — seconds a snapshot directory
+  under `snapshots/` may live before the reclaim sweep removes it.
+  Default `3600`; its floor is ten times the observed backup copy
+  time.
+
+The reclaim sweep runs once at startup and every 5 minutes, so a
+snapshot that nobody deletes (a copy that was killed, say) ages out
+instead of pinning a whole generation of data files for ever.
+
 Nightly backup: set `CHANNEL_BACKUP_TARGET` (and `CHANNEL_DATA_DIR_HOST`)
 next to the video store's variables and `files/backlog-backup.sh` also
 runs `CHANNEL.SNAPSHOT` and rsyncs it the same way. Restore by copying a
 backup directory into an empty data directory and starting the server;
 it recovers from the checkpoint exactly like after a crash. Remove an
 unused snapshot when done: a snapshot pins a whole generation of data
-files on disk.
+files on disk. One left behind is also removed by the reclaim sweep once
+it is older than `CHANNEL_SERVER_SNAPSHOT_MAX_AGE`.
 
 Migration tools (see the rollout runbook in the design doc):
 

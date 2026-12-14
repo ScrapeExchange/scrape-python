@@ -80,6 +80,9 @@ pub(crate) fn begin(owner: &mut Owner) -> Value {
     if owner.import_in_progress() {
         return error_reply("import in progress");
     }
+    if owner.snapshot_slot_taken() {
+        return error_reply("snapshot in progress");
+    }
     if !owner.import_ready() {
         return error_reply("store not empty");
     }

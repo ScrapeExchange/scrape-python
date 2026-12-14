@@ -93,6 +93,7 @@ pub struct ChannelMetrics {
     inner: Mutex<Counters>,
     merge_failures: AtomicU64,
     checkpoint_failures: AtomicU64,
+    snapshots_reclaimed: AtomicU64,
     scans_running: Arc<AtomicUsize>,
     fs_free_bytes: AtomicU64,
 }
@@ -115,6 +116,7 @@ impl ChannelMetrics {
             }),
             merge_failures: AtomicU64::new(0),
             checkpoint_failures: AtomicU64::new(0),
+            snapshots_reclaimed: AtomicU64::new(0),
             scans_running: Arc::new(AtomicUsize::new(0)),
             fs_free_bytes: AtomicU64::new(0),
         }
@@ -157,6 +159,11 @@ impl ChannelMetrics {
     /// Count a failed merge.
     pub fn merge_failed(&self) {
         self.merge_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count *n* snapshot directories removed by the reclaim sweep.
+    pub fn snapshots_reclaimed(&self, n: u64) {
+        self.snapshots_reclaimed.fetch_add(n, Ordering::Relaxed);
     }
 
     /// Count a merge the scheduler did not start, by reason.
@@ -266,6 +273,12 @@ impl ChannelMetrics {
         );
         simple_gauge(
             &mut out,
+            "channel_snapshot_oldest_age_seconds",
+            "Age of the oldest snapshot directory",
+            snap.oldest_snapshot_age,
+        );
+        simple_gauge(
+            &mut out,
             "channel_scans_running",
             "Background scans currently running",
             self.scans_running.load(Ordering::Relaxed) as u64,
@@ -291,6 +304,17 @@ impl ChannelMetrics {
             out,
             "channel_checkpoint_failures_total {}",
             self.checkpoint_failures.load(Ordering::Relaxed)
+        );
+        family(
+            &mut out,
+            "channel_snapshots_reclaimed_total",
+            "counter",
+            "Snapshot directories removed by the reclaim sweep",
+        );
+        let _ = writeln!(
+            out,
+            "channel_snapshots_reclaimed_total {}",
+            self.snapshots_reclaimed.load(Ordering::Relaxed)
         );
         family(
             &mut out,
@@ -409,6 +433,8 @@ pub struct Snapshot {
     pub busy_replies: u64,
     /// Snapshot directories under the data directory.
     pub snapshots: u64,
+    /// Age in seconds of the oldest snapshot directory, 0 when none.
+    pub oldest_snapshot_age: u64,
 }
 
 #[cfg(test)]
@@ -431,7 +457,25 @@ mod tests {
             wal_cap: 400,
             busy_replies: 7,
             snapshots: 2,
+            oldest_snapshot_age: 0,
         }
+    }
+
+    #[test]
+    fn render_lists_snapshot_age_and_reclaims() {
+        let m: ChannelMetrics = ChannelMetrics::new();
+        m.snapshots_reclaimed(3);
+        let mut snap: Snapshot = snapshot();
+        snap.oldest_snapshot_age = 1_234;
+        let proc: ProcessStats = ProcessStats {
+            connections: 1,
+            connection_limit: 4096,
+            open_fds: 40,
+            fd_limit: 65_536,
+        };
+        let s: String = m.render(&snap, &proc);
+        assert!(s.contains("channel_snapshot_oldest_age_seconds 1234"));
+        assert!(s.contains("channel_snapshots_reclaimed_total 3"));
     }
 
     #[test]

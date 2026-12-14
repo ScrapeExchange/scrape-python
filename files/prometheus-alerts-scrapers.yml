@@ -653,26 +653,30 @@ groups:
             Check channel_delta_bytes/channel_wal_bytes against their
             caps, channel_fs_free_bytes, and channel_merge_failures_total.
 
-      # A nightly backup's snapshot lives for minutes. While any
-      # snapshot exists the server merges at most 10% of partitions,
-      # so the WAL cannot be truncated and fills to its cap in a few
-      # hours, after which every claim is refused.
+      # A nightly backup's snapshot lives for minutes, and the server
+      # removes any snapshot older than CHANNEL_SERVER_SNAPSHOT_MAX_AGE
+      # (default 1 h). One that survives 2 h means that reclaim failed.
+      # While any snapshot exists the server merges at most 10% of
+      # partitions, so the WAL cannot be truncated and fills to its cap.
       - alert: ChannelServerSnapshotStale
-        expr: channel_snapshots > 0
-        for: 2h
+        expr: channel_snapshot_oldest_age_seconds > 7200
+        for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "channel-server has kept a snapshot for over 2 hours"
+          summary: >-
+            channel-server has kept a snapshot for
+            {{ $value | humanizeDuration }}
           description: >-
-            {{ $value }} snapshot directories exist under the channel
-            data directory's snapshots/. A backup removes its snapshot
-            once the copy is done, so this one is orphaned: the backup
-            was killed, or CHANNEL.SNAPSHOT timed out on the client
-            while the server still made the snapshot. Merges are
-            limited to 10% of partitions while it exists, so
-            channel_wal_bytes climbs to its cap and claims stop. Check
-            the backup log, then remove the directory with
+            The oldest directory under the channel data directory's
+            snapshots/ is older than 2 hours, although the server's
+            reclaim sweep removes snapshots past
+            CHANNEL_SERVER_SNAPSHOT_MAX_AGE. The reclaim itself failed:
+            check the channel-server log for "failed to reclaim a stale
+            channel snapshot" or "snapshot reclaim task panicked", and
+            channel_snapshots_reclaimed_total. Merges are limited to 10%
+            of partitions while it exists, so channel_wal_bytes climbs
+            to its cap and claims stop. Remove it with
             `docker exec channel-server rm -rf -- /data/snapshots/<stamp>`.
 
       - alert: ChannelServerWalNearCap
