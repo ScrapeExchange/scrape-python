@@ -1,8 +1,8 @@
 # Channel-server: structurally shared delta maps and jemalloc
 
 Date: 2026-12-14
-Status: draft rev 4 (review findings and Hermes design reviews rounds
-1-2 folded in); approach A with jemalloc chosen
+Status: draft rev 4.1 (review findings and Hermes design reviews rounds
+1-2 folded in; imbl node size corrected to the pinned 7.0.2); approach A with jemalloc chosen
 
 ## Intent
 
@@ -156,14 +156,14 @@ the view shares copies that node and its path to the root; the view
 keeps the old nodes alive until it is dropped. Later writes to the same
 already-copied nodes copy nothing.
 
-- Per entry written: at most depth x node bytes of old nodes. With the
-  pinned `imbl` node size (64 entries at the time of writing; the
-  builder confirms it against the pinned version) and ~140 bytes per
-  entry (key, record, `Blobs` pointer), a full node is ~9 KB; depth is
-  2-4 for 10^4-10^6 entries per partition and 5 for a skewed partition
-  of 10^7, so ≤ ~45 KB per entry.
+- Per entry written: at most depth x node bytes of old nodes. The
+  pinned `imbl` 7.0.2 `OrdMap` node holds 16 entries (`ORD_CHUNK_SIZE`,
+  minimum fill 8); at ~140 bytes per entry (key, record, `Blobs`
+  pointer) a full node is ~2.2 KB. Depth is 5-7 for 10^4-10^6 entries
+  per partition and 8 for a skewed partition of 10^7, so ≤ ~18 KB per
+  entry.
 - Per group commit: up to `GROUP_COMMIT_MAX` = 256 entries, so up to
-  ~11 MB if every entry hits a different path of one held partition.
+  ~4.6 MB if every entry hits a different path of one held partition.
 - Per view: at most the node structure of the maps it holds (every
   node copied once), without blob payloads, which stay shared.
 - Maps a view holds after the store dropped them: a view taken before
