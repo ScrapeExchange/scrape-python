@@ -1,8 +1,8 @@
 # Channel-server: structurally shared delta maps and jemalloc
 
 Date: 2026-12-14
-Status: draft rev 3 (review findings and Hermes design review round 1
-folded in); approach A with jemalloc chosen
+Status: draft rev 4 (review findings and Hermes design reviews rounds
+1-2 folded in); approach A with jemalloc chosen
 
 ## Intent
 
@@ -55,6 +55,10 @@ The cost of holding a view must not depend on how big the delta is.
 - Changing the base generation format, merges or the WAL.
 - Changing `backlog-server` (the video queue).
 - Making the delta cap (`CHANNEL_SERVER_DELTA_CAP`) exact.
+- Making paged scans resume at the cursor instead of re-walking each
+  partition from its start (O(n²) CPU over a full walk). Worth doing,
+  but it changes scan cost between the builds this change compares, so
+  it is a separate follow-up.
 
 ## Anti-goals
 
@@ -74,7 +78,9 @@ The cost of holding a view must not depend on how big the delta is.
   cache at `~/.cache/agentbus-cargo` (network, user's OK) before an
   offline build works.
 - `tikv-jemalloc-sys` builds jemalloc from C: the Docker builder stage
-  (`rust:1.97-slim-trixie`) may need `make`.
+  (`rust:1.97-slim-trixie`) and the Hermes implementer image need `make`
+  and a C compiler; an offline `cargo build -p channel_server` in each
+  is the check.
 - No hostnames or IPs other than localhost in code, tests or docs.
 - Rust edition 2024, clippy clean.
 
@@ -103,7 +109,11 @@ The cost of holding a view must not depend on how big the delta is.
   `MergeJob.delta`, the merge iterator's delta reference) becomes a
   `DeltaMap`, with no outer `Arc`.
 - Writes (`commit`'s apply, `unfreeze`) insert directly; `imbl`
-  copies a node only when it is shared. `freeze` moves the live map
+  copies a node only when it is shared. `apply_put`'s in-place record
+  update relies on `OrdMap::get_mut` copying shared nodes (and the
+  value) before handing out `&mut`; if the pinned `imbl` does not do
+  that, the path uses `insert(id, Channel { rec, .. })` instead. A
+  point-in-time test pins this either way. `freeze` moves the live map
   out with `std::mem::take`.
 - `for_each_in_partition` keeps its ordered three-way merge;
   `OrdMap::iter()` and `range(..)` are key-ordered.
@@ -114,15 +124,16 @@ The cost of holding a view must not depend on how big the delta is.
 
 - A copied tree node clones every value in it, so a value clone must
   not copy blob payloads, and a one-field blob update must not copy the
-  other fields. Both are required:
-  - the outer map is shared: `Blobs(Arc<BTreeMap<BlobField,
-    Arc<str>>>)`, so cloning a `Channel` (and therefore copying a tree
-    node) is a record copy plus a refcount increment;
-  - the values are shared: a `set`/`remove` copies the small field map
-    (`Arc::make_mut`) and its `Arc<str>` pointers, never an untouched
-    payload such as a 1 MiB `listing_resume`.
-  Keeping the `Arc` inside `Blobs` keeps `Channel.blobs: Blobs` and most
-  call sites unchanged.
+  other fields:
+  - `Blobs(Option<Arc<BTreeMap<BlobField, Arc<str>>>>)`: `None` for no
+    blobs, so the common empty case (and `unwrap_or_default()` in
+    `ScanView::get` and `scan::record_item`, once per record) does not
+    allocate; cloning a `Channel` is a record copy plus at most one
+    refcount increment;
+  - `set`/`remove` copy the small field map (`Arc::make_mut`) and its
+    `Arc<str>` pointers, never an untouched payload such as a 1 MiB
+    `listing_resume`; removing the last field goes back to `None`.
+  `Channel.blobs: Blobs` and most call sites stay unchanged.
 - Type ripples to handle without adding payload clones:
   `ScanView::for_each_in_partition`'s visitor (`Option<&Blobs>`),
   `merge.rs` `channel_blobs` (`Option<Blobs>`), `PartitionBase::get`
@@ -145,19 +156,27 @@ the view shares copies that node and its path to the root; the view
 keeps the old nodes alive until it is dropped. Later writes to the same
 already-copied nodes copy nothing.
 
-- Per write: at most depth x node size of old nodes retained (node
-  size ~64 entries x ~140 bytes of key, record and `Arc` ≈ 9 KB; depth
-  2-4 at 10^4-10^6 entries per partition), so ≤ ~40 KB.
-- Per view: at most the node bytes of the delta itself (every node
-  copied once), i.e. about one delta's worth of structure, **not**
-  including blob payloads (shared). The old code had the same per-view
-  ceiling but paid it as whole-partition copies, payloads included, on
-  every page.
-- At once: at most (`MAX_SCANS` = 4 scans + 1 checkpoint) views, so the
-  worst case is ~5x the delta's node bytes, reached only if every
-  delta node is written during every view's life. A checkpoint held for
-  minutes under sustained writes is the realistic large case and is
-  measured explicitly in acceptance.
+- Per entry written: at most depth x node bytes of old nodes. With the
+  pinned `imbl` node size (64 entries at the time of writing; the
+  builder confirms it against the pinned version) and ~140 bytes per
+  entry (key, record, `Blobs` pointer), a full node is ~9 KB; depth is
+  2-4 for 10^4-10^6 entries per partition and 5 for a skewed partition
+  of 10^7, so ≤ ~45 KB per entry.
+- Per group commit: up to `GROUP_COMMIT_MAX` = 256 entries, so up to
+  ~11 MB if every entry hits a different path of one held partition.
+- Per view: at most the node structure of the maps it holds (every
+  node copied once), without blob payloads, which stay shared.
+- Maps a view holds after the store dropped them: a view taken before
+  a `publish` keeps that partition's frozen map (payloads included)
+  alive although `channel_delta_bytes` no longer counts it; likewise
+  the old live map after `freeze`. This is inherent to point-in-time
+  views and the same as today; it lasts only as long as the view.
+- At once: at most `MAX_SCANS` = 4 scan views plus 1 checkpoint view.
+
+Because these quantities are not visible to the store's own
+accounting, acceptance does not subtract `channel_delta_bytes`; it
+compares builds under the same workload and measures retention per
+entry directly in a unit-level test (see Testing).
 
 ### Cost of the new map
 
@@ -173,132 +192,142 @@ entries spread over 256 partitions):
 Acceptance: per-entry bytes within the calibrated estimate (+0/+25%),
 and get/insert p99 no more than 30% slower than `BTreeMap`.
 
-### Paged scans resume at the cursor
-
-`for_each_in_partition` today restarts each partition's base, frozen
-and live iterators from the first key and skips IDs `<= after`, so a
-full paged walk is O(n²) in CPU. Resume instead at the cursor:
-`OrdMap::range((Excluded(after), Unbounded))` for the deltas and a new
-`PartitionBase::iter_from(after)` that uses the base's existing sparse
-index. This keeps the acceptance workload's timing about the memory
-change, not about the quadratic walk.
-
 ### jemalloc
 
 - `tikv-jemallocator` as `#[global_allocator]` in
-  `channel-server/src/main.rs` only. `tikv-jemalloc-ctl` with its
-  `stats` feature (jemalloc built with stats) for the gauges.
+  `channel-server/src/main.rs` only, with its `background_threads`
+  cargo feature (jemalloc compiled with background-thread support;
+  the runtime option alone is rejected without it).
+  `tikv-jemalloc-ctl` with its `stats` feature for the gauges.
 - Background purging on (`background_thread:true`), default decay
-  times, set the way the crate supports (exported `malloc_conf` or the
-  build-time `JEMALLOC_SYS_WITH_MALLOC_CONF`), overridable at run time
-  with `_RJEM_MALLOC_CONF`.
-- Verified, not assumed: at startup the binary reads back
-  `opt.background_thread` and `config.stats` through
-  `tikv-jemalloc-ctl`; if either is off it logs an error (and the
-  allocator gauges are not exported when stats are off). A unit test
-  in the binary checks the read-back.
+  times, set through the crate's supported `malloc_conf` mechanism,
+  overridable at run time with `_RJEM_MALLOC_CONF`.
+- Verified at startup: the binary reads back `opt.background_thread`
+  and `config.stats`; if either is off it logs an error and the
+  allocator gauges stay off. A test in the binary asserts both are on,
+  so a build that misses the cargo feature fails CI, not production.
 - The library links jemalloc through `tikv-jemalloc-ctl`, but only the
-  binary uses it as allocator; allocator gauges are meaningful only in
-  `channel-server`, and are off unless the binary enables them.
-- The Docker builder stage and the Hermes implementer image need
-  `make` and a C compiler for `tikv-jemalloc-sys`; the offline cargo
-  cache needs all three crates.
+  binary uses it as allocator and only the binary enables the gauges
+  (a runtime flag). Cargo feature unification compiles `stats` into
+  the library tests too, so tests key off the runtime flag, not off
+  the compiled feature.
 
 ### Memory metrics
 
-Sampled every 5 s on a separate blocking task and cached; the owner
-loop's `refresh_views` (which runs every second and on every dirty
-batch) only renders the cached values, so `/proc` reads and the
-`mallctl` epoch advance never run on the owner:
+A sampler task off the owner loop keeps cached readings:
 
-- `channel_process_resident_anon_bytes`, `..._file_bytes` from
-  `/proc/self/status` (`RssAnon`, `RssFile`); a line that does not
-  parse is omitted, not exported as 0.
+- every 1 s: `RssAnon`, `RssFile` from `/proc/self/status` (one small
+  read), and the snapshot count and oldest age that `build_snapshot`
+  reads today with two `read_dir` passes on the owner;
+- every 5 s: the jemalloc stats (`epoch` advance plus
+  `stats.allocated/active/resident`), only when the binary enabled
+  them.
+
+`refresh_views` (every second and on every dirty batch) renders only
+cached values, so no `/proc` read, `read_dir` or `mallctl` runs on the
+owner. Exported:
+
+- `channel_process_resident_anon_bytes`, `..._file_bytes`; a line that
+  does not parse is omitted, not exported as 0.
 - `channel_allocator_allocated_bytes`, `..._active_bytes`,
-  `..._resident_bytes` from `tikv-jemalloc-ctl` (`stats.allocated`,
-  `stats.active`, `stats.resident`, after advancing `epoch`), exported
-  only when the binary enabled allocator stats.
-  allocated = what the process holds (deltas, view-held old versions,
-  checkpoint scratch); resident minus active = what jemalloc keeps
-  but does not use.
+  `..._resident_bytes`. allocated = what the process holds (deltas,
+  view-held old versions, checkpoint scratch); resident minus active =
+  allocator overhead plus unused pages jemalloc keeps.
 - Grafana: one panel with all five next to `channel_delta_bytes`.
-- Alert (warning), framed as a process-memory budget, not as proof
-  of allocator retention: anonymous RSS above 4x the delta cap for
-  15 minutes. Its description points at allocated vs resident to tell
-  "something holds data" from "the allocator keeps pages".
+- Alert (warning), a process-memory budget, not proof of allocator
+  retention: anonymous RSS above 4x the delta cap for 15 minutes. Its
+  description points at allocated vs resident.
+
+These gauges are for operations. Acceptance uses an external 1 s
+sampler (below), because current main exports none of them.
 
 ## Testing and acceptance
 
 ### Unit tests (debug, deterministic)
 
-- Existing channel_server tests pass, including the point-in-time
-  scan tests (`scan_view_sees_frozen_delta`,
-  `scan_view_iterates_in_id_order`, `scan_does_not_block_commit`).
-- Copy-count regression test, failing on the old code, using a
-  test-only `Channel` clone counter (a manual `impl Clone` under
-  `cfg(test)`) and a blob-payload copy counter:
+- Existing channel_server tests pass, except
+  `scan_does_not_block_commit`, which compares `Arc::as_ptr` of the old
+  `Arc` maps and is rewritten against the clone counter (same intent:
+  a write under a view does not change the view and does not copy
+  untouched partitions). The `store.rs` module docs and `ScanView` docs
+  that describe `Arc::make_mut` are updated.
+- Retention test, failing on the old code, with a test-only `Channel`
+  clone counter (a manual `impl Clone` under `cfg(test)`) and a
+  blob-payload copy counter:
   - with no view held, a `Put` makes no `Channel` clones beyond the
     one it inserts;
-  - with a view held across each write, repeated `Put`s (not blob
-    writes, which legitimately copy the small field map) to a
-    partition of N ≥ 50,000 entries, some with large blobs, clone at
-    most depth x node-size values per write (O(depth), independent of
-    N: the same bound holds at N and 4N) and copy 0 payload bytes. The
-    old code clones N per write.
-- A view taken before writes still returns the pre-write records for
-  every partition after writes to all partitions, with several views
-  held at once; and across freeze, unfreeze and publish.
-- `Blobs`: a one-field update with a 1 MiB `listing_resume` present
-  copies 0 payload bytes; `encoded_len() == encode().len()` for every
-  field mix.
-- Paged scans: a walk with `after` set visits each record once and
-  never iterates IDs `<= after` (count visited IDs per page).
+  - with a view held across each entry written, repeated `Put`s (not
+    blob writes, which legitimately copy the small field map) to a
+    partition of N ≥ 50,000 entries, some with large blobs: clones per
+    entry ≤ depth x the pinned node size, the same bound at N and 4N,
+    and 0 payload bytes copied. The old code clones N per entry.
+- Point-in-time: a view taken before writes still returns the
+  pre-write records for every partition after writes to all
+  partitions, with several views held, across freeze, unfreeze and
+  publish; and a view does not observe a record-only update made
+  through the `get_mut` path.
+- `Blobs`: an empty `Blobs` and `Blobs::default()` allocate nothing; a
+  one-field update with a 1 MiB `listing_resume` present copies 0
+  payload bytes; removing the last field returns to the empty form;
+  `encoded_len() == encode().len()` for every field mix.
 
 ### Workload reproduction (release, before rollout)
 
-A load driver (the existing `channel-load` tool, extended; no new
-dependencies) drives a release `channel-server serve` on localhost.
-Pass/fail is judged on **allocator overhead** = jemalloc
-`stats.allocated` − `channel_delta_bytes` (for the builds without
-jemalloc stats: anonymous RSS − `channel_delta_bytes`), so live delta
-growth and page return by jemalloc can neither hide nor fake a result.
+Three builds: current main (A), `OrdMap` without jemalloc (B),
+`OrdMap` with jemalloc (C). Measurement is external and identical for
+all three: the extended `channel-load` samples the server's
+`/proc/<pid>/status` `RssAnon` every 1 s by PID (it is started with
+`--server-pid`), and records committed writes, POP retries, BUSY
+replies and walker pages. Allocator gauges are read for C as
+supplementary data only.
 
-Two scenarios, each run against current main (A), `OrdMap` without
-jemalloc (B) and `OrdMap` with jemalloc (C), with comparable work
-checked (successful pages and committed writes within 10% of A, retry
-and BUSY replies under 1% of write attempts):
+Comparable work: the walker is paced at a fixed page rate (the same
+for every build, set to a rate A sustains), and the writer at a fixed
+op rate; a run is valid only if every build achieves its target page
+count and its committed writes are within 10% of A's, with retry and
+BUSY replies under 1% of write attempts.
 
 1. **Paged reconcile walk.** A store with ≥ 20 M channels and a
    realistic blob mix (a few percent with 100 KiB-1 MiB
-   `listing_resume`), sustained writes in deferred group-commit mode,
-   and one client issuing the same `ITERSTATE` sequence as
-   `reconcile --repair rss-seed` (scheduled by tier with `FIELDS
-   next_due`, then the terminal states), 1,000 per page.
-2. **Long checkpoint under load.** Delta held near the 2 GiB cap
-   (≥ 10 M delta entries), sustained writes, and checkpoints that take
-   at least several minutes (from the store size, or by lowering the
-   checkpoint pacing for the test); measured across at least three
-   checkpoints.
+   `listing_resume`); writes in deferred group-commit mode; one client
+   issuing the same `ITERSTATE` sequence as `reconcile --repair
+   rss-seed` (scheduled by tier with `FIELDS next_due`, then the
+   terminal states), 1,000 per page; normal checkpoints.
+2. **Long checkpoint under load.** Delta kept at 35-45% of
+   `delta_hard` (below the soft cap at 50%, so admission keeps
+   accepting writes while merges drain), sustained writes, and every
+   checkpoint held for 5 minutes after its job ran, through a
+   test-only hook: cargo feature `test-hooks`, env
+   `CHANNEL_SERVER_TEST_CHECKPOINT_HOLD_SECS`, which keeps the
+   `CheckpointJob` (and its view) alive that long before finishing.
+   The production build is compiled without the feature. No scan
+   client runs, so exactly one view (the checkpoint's) is held.
+   Measured over at least three checkpoints.
+
+For each run: `growth` = peak `RssAnon` during load minus `RssAnon` at
+the end of warm-up; `residual` = `RssAnon` 15 min after load stops
+minus `RssAnon` at the end of warm-up.
 
 Pass thresholds, fixed now:
 
-- A reproduces the problem in scenario 1: overhead peak ≥ 4 GiB and
-  ≥ 3x the delta's growth; otherwise the harness is invalid.
-- C, both scenarios: overhead peak ≤ 1 GiB + 1x the delta's node bytes
-  (the per-view bound above, for one checkpoint view); overhead 15 min
-  after load stops ≤ 0.5 GiB; jemalloc resident − active < 1 GiB after
-  drain.
-- B, scenario 1: overhead peak ≤ 25% of A's (shows the map change
-  itself works, independently of jemalloc).
-- C vs A: p99 command latency at most 20% higher, successful ops/s at
-  most 20% lower.
+- A reproduces the problem in scenario 1: `growth` ≥ 4 GiB; otherwise
+  the harness is invalid.
+- B, scenario 1: `growth` ≤ 25% of A's (the map change alone works).
+- C, both scenarios: `growth` ≤ 15% of A's in the same scenario, and
+  `residual` ≤ 0.5 GiB.
+- C, scenario 2: `growth` ≤ the unit-level per-entry retention bound
+  x entries written during one hold, + 1 GiB (one view's worth, from
+  the measured bound, not from `channel_delta_bytes`).
+- C vs A: p99 command latency at most 20% higher, committed writes per
+  second at most 10% lower.
 
 ### Other
 
 - Metrics test: the five gauge names appear in `/metrics` when
-  present; the `/proc` RSS ones are non-zero on Linux; allocator gauges
-  are absent in the library tests (stats not enabled there).
-- `cargo clippy -p channel_server --all-targets` clean.
+  present; the `/proc` RSS ones are non-zero on Linux; the allocator
+  gauges are absent unless the runtime enable flag is set.
+- `cargo clippy -p channel_server --all-targets` clean (with and
+  without `test-hooks`).
 
 ## Rollout
 
@@ -317,7 +346,8 @@ Pass thresholds, fixed now:
 
 - Exact crate versions (latest that build with rustc 1.97), pinned in
   `Cargo.lock`.
-- `Arc<Blobs>` vs `Arc<str>` values inside `Blobs`.
+- Whether `apply_put` keeps `get_mut` or uses `insert`, depending on
+  the pinned `imbl`'s `get_mut` semantics (pinned by test either way).
 - The load driver's internals and how it seeds the store (import vs
   commands), within the workload above.
 - The re-measured `ENTRY_OVERHEAD` value.
