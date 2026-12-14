@@ -84,6 +84,15 @@ struct Args {
     /// Percent of imported rows that are parked as `low_subs`.
     #[arg(long, default_value_t = 10.0)]
     parked_percent: f64,
+    /// Percent of scheduled rows imported as due now; the rest are
+    /// spread over the next `--due-spread-hours`. Production keeps most
+    /// channels due hours or days ahead, so its near-term schedule (and
+    /// with it each checkpoint) is a small part of the store.
+    #[arg(long, default_value_t = 100.0)]
+    due_now_percent: f64,
+    /// Hours ahead over which the rows not due now are spread.
+    #[arg(long, default_value_t = 168)]
+    due_spread_hours: u64,
     /// Percent of SETMETA writes that carry a large listing_resume.
     #[arg(long, default_value_t = 3.0)]
     big_resume_percent: f64,
@@ -399,7 +408,12 @@ async fn import(client: &mut Client, args: &Args) -> std::io::Result<()> {
         if rng.chance(args.parked_percent) {
             batch.push(parked_row(&channel_id(index)));
         } else {
-            batch.push(row(&channel_id(index), tier, now.saturating_sub(60)));
+            let due: u64 = if rng.chance(args.due_now_percent) {
+                now.saturating_sub(60)
+            } else {
+                now + 3_600 + rng.below(args.due_spread_hours.max(1) * 3_600)
+            };
+            batch.push(row(&channel_id(index), tier, due));
         }
         if batch.len() == args.import_batch {
             send_batch(client, &mut batch).await?;
