@@ -2,6 +2,9 @@
 
 # ── Builder ──────────────────────────────────────────────────────
 FROM rust:1.97-slim-trixie AS builder
+# make builds jemalloc (tikv-jemalloc-sys) for channel-server.
+RUN apt-get update && apt-get install -y --no-install-recommends make \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY backlog-core/Cargo.toml ./backlog-core/Cargo.toml
