@@ -695,3 +695,23 @@ groups:
             channel_snapshots (a snapshot holds back merges),
             channel_merge_skipped_total by reason, and
             channel_merge_failures_total.
+      - alert: ChannelServerHeapOverBudget
+        expr: >-
+          channel_process_resident_anon_bytes
+            > 4 * channel_delta_cap_bytes
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            channel-server anonymous memory is
+            {{ $value | humanize1024 }}B, over 4x the delta cap
+          description: >-
+            A process-memory budget, not proof of allocator retention.
+            Compare channel_allocator_allocated_bytes (data the process
+            holds: deltas, older versions kept by a running scan or
+            checkpoint, checkpoint scratch) with
+            channel_allocator_resident_bytes minus
+            channel_allocator_active_bytes (freed pages jemalloc keeps).
+            A long scan or checkpoint explains the first; the second
+            should fall within minutes.
