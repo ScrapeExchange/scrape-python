@@ -1048,7 +1048,9 @@ fn parse_metrics(body: &str) -> HashMap<String, f64> {
 
 /// Wait until any checkpoint held or running at the end of the load has
 /// finished and a later one ran (the checkpoint count rose by two), and
-/// the delta stopped changing (two equal readings 30 s apart). Gives up
+/// the delta stopped growing (no reading 30 s apart above the one
+/// before; merges may still be shrinking it, which the drain covers).
+/// Gives up
 /// after an hour. Returns the seconds waited and whether it went quiet.
 async fn quiesce(url: &str) -> (f64, bool) {
     let started: std::time::Instant = std::time::Instant::now();
@@ -1065,7 +1067,7 @@ async fn quiesce(url: &str) -> (f64, bool) {
             scrape_metrics(url).await.unwrap_or_default();
         let delta: f64 = read(&now, "channel_delta_bytes");
         let done: f64 = read(&now, "channel_checkpoint_run_seconds_count");
-        if done >= checkpoints + 2.0 && delta == last_delta {
+        if done >= checkpoints + 2.0 && delta >= 0.0 && delta <= last_delta {
             return (started.elapsed().as_secs_f64(), true);
         }
         last_delta = delta;
