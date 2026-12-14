@@ -8,6 +8,21 @@
 //! Completed channels are re-scheduled with interval 0, so they are due
 //! again at once and the pop stream never runs dry. No other crate is
 //! used: the generator speaks RESP itself.
+//!
+//! For memory acceptance runs it also:
+//!
+//! - imports `--parked-percent` of the rows as `low_subs`, so a walk of
+//!   the terminal states has work, and gives every row a few short blob
+//!   fields;
+//! - sends a large `listing_resume` (`--big-resume-*`) on a share of the
+//!   SETMETA writes, so large payloads sit in the delta;
+//! - with `--rss-seed-walk`, runs one more connection that pages through
+//!   the store exactly as `reconcile --repair rss-seed` does, paced at
+//!   `--scan-pages-per-sec`;
+//! - runs a warm-up phase before the measured drive phase, then waits
+//!   for the server to go quiet (`--metrics-url`) and drains;
+//! - samples the server's `RssAnon` every second (`--server-pid`) and
+//!   prints a final block of `key=value` lines.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -66,6 +81,43 @@ struct Args {
     /// The p99 the run must stay under, in milliseconds.
     #[arg(long, default_value_t = 5.0)]
     p99_ms: f64,
+    /// Percent of imported rows that are parked as `low_subs`.
+    #[arg(long, default_value_t = 10.0)]
+    parked_percent: f64,
+    /// Percent of SETMETA writes that carry a large listing_resume.
+    #[arg(long, default_value_t = 3.0)]
+    big_resume_percent: f64,
+    /// Smallest large listing_resume, in bytes.
+    #[arg(long, default_value_t = 102_400)]
+    big_resume_min: usize,
+    /// Largest large listing_resume, in bytes (the server caps a blob
+    /// at 1 MiB).
+    #[arg(long, default_value_t = 1_040_000)]
+    big_resume_max: usize,
+    /// Walk the store as `reconcile --repair rss-seed` does.
+    #[arg(long)]
+    rss_seed_walk: bool,
+    /// Records per ITERSTATE page.
+    #[arg(long, default_value_t = 1_000)]
+    scan_page: usize,
+    /// ITERSTATE pages per second for the walker.
+    #[arg(long, default_value_t = 5.0)]
+    scan_pages_per_sec: f64,
+    /// Seconds of load before the measured drive phase (no walker).
+    #[arg(long, default_value_t = 300)]
+    warmup_seconds: u64,
+    /// Seconds without load after the server went quiet, before the
+    /// final memory reading.
+    #[arg(long, default_value_t = 900)]
+    drain_seconds: u64,
+    /// PID of the server, to sample its RssAnon every second.
+    #[arg(long)]
+    server_pid: Option<u32>,
+    /// The server's /metrics URL (`http://127.0.0.1:9397/metrics`), to
+    /// wait for quiet after the load and to read the delta and
+    /// allocator gauges.
+    #[arg(long)]
+    metrics_url: Option<String>,
 }
 
 // ── RESP client ─────────────────────────────────────────────────────
@@ -272,8 +324,61 @@ fn row(channel: &str, tier: u8, due: u64) -> String {
     format!(
         "{{\"id\":\"{channel}\",\"state\":\"scheduled\",\"tier\":{tier},\
          \"due\":{due},\"fields\":{{\"subscriber_count\":\"1000\"}},\
-         \"blobs\":{{}}}}"
+         \"blobs\":{}}}",
+        short_blobs(channel)
     )
+}
+
+/// A parked (`low_subs`) row: no tier queue, no due time.
+fn parked_row(channel: &str) -> String {
+    format!(
+        "{{\"id\":\"{channel}\",\"state\":\"low_subs\",\"tier\":0,\
+         \"due\":null,\"fields\":{{\"subscriber_count\":\"10\"}},\
+         \"blobs\":{}}}",
+        short_blobs(channel)
+    )
+}
+
+/// Two to four short blob fields of 20-200 bytes, derived from the ID
+/// so the same index always gets the same blobs.
+fn short_blobs(channel: &str) -> String {
+    let mut rng: XorShift = XorShift::new(channel.bytes().map(u64::from).sum());
+    let fields: [&str; 4] = ["channel_title", "name", "handle", "source"];
+    let count: usize = 2 + rng.below(3) as usize;
+    let parts: Vec<String> = fields[..count]
+        .iter()
+        .map(|field| {
+            let len: usize = 20 + rng.below(181) as usize;
+            format!("\"{field}\":\"{}\"", "x".repeat(len))
+        })
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+/// A small deterministic generator; the load tool takes no RNG crate.
+struct XorShift(u64);
+
+impl XorShift {
+    fn new(seed: u64) -> XorShift {
+        XorShift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Uniform in `0..n` (n > 0).
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    /// True with probability *percent* / 100.
+    fn chance(&mut self, percent: f64) -> bool {
+        (self.below(1_000_000) as f64) < percent * 10_000.0
+    }
 }
 
 async fn import(client: &mut Client, args: &Args) -> std::io::Result<()> {
@@ -287,10 +392,15 @@ async fn import(client: &mut Client, args: &Args) -> std::io::Result<()> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut batch: Vec<String> = Vec::with_capacity(args.import_batch);
+    let mut rng: XorShift = XorShift::new(17);
     for index in 0..args.channels {
         let tier: u8 = (u16::from(partition(id_value(index)))
             % u16::from(args.tiers)) as u8;
-        batch.push(row(&channel_id(index), tier, now.saturating_sub(60)));
+        if rng.chance(args.parked_percent) {
+            batch.push(parked_row(&channel_id(index)));
+        } else {
+            batch.push(row(&channel_id(index), tier, now.saturating_sub(60)));
+        }
         if batch.len() == args.import_batch {
             send_batch(client, &mut batch).await?;
         }
@@ -338,6 +448,110 @@ struct Ops {
     /// Errors per command, in the order pop, getmeta, setmeta,
     /// updatetier.
     errors: [u64; 4],
+    /// UPDATETIER and SETMETA sent.
+    writes_attempted: u64,
+    /// UPDATETIER and SETMETA that did not answer an error.
+    writes_ok: u64,
+    /// POPs that handed out at least one channel.
+    pops_with_items: u64,
+    /// POPs that answered `[retry_after > 0, []]`.
+    pop_retries: u64,
+    /// GETMETAs that did not answer an error.
+    getmeta_ok: u64,
+    /// `-BUSY` replies to any command.
+    busy_replies: u64,
+}
+
+/// What one POP reply meant.
+#[derive(Debug, PartialEq, Eq)]
+enum PopOutcome {
+    /// Channels handed out.
+    Items(usize),
+    /// Nothing due now; retry after that many seconds.
+    Retry,
+    /// Nothing handed out and no retry hint.
+    Empty,
+    Busy,
+    Error,
+}
+
+fn classify_pop(reply: &Reply) -> PopOutcome {
+    if let Some(error) = reply.error() {
+        return if error.starts_with("BUSY") {
+            PopOutcome::Busy
+        } else {
+            PopOutcome::Error
+        };
+    }
+    let items: usize = reply.items().get(1).map_or(0, |r| r.items().len());
+    let retry_after: i64 = reply.items().first().map_or(0, Reply::int);
+    if items > 0 {
+        PopOutcome::Items(items)
+    } else if retry_after > 0 {
+        PopOutcome::Retry
+    } else {
+        PopOutcome::Empty
+    }
+}
+
+/// What one write reply meant.
+#[derive(Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    Ok,
+    Busy,
+    Error,
+}
+
+fn classify_write(reply: &Reply) -> WriteOutcome {
+    match reply.error() {
+        None => WriteOutcome::Ok,
+        Some(error) if error.starts_with("BUSY") => WriteOutcome::Busy,
+        Some(_) => WriteOutcome::Error,
+    }
+}
+
+impl Ops {
+    fn add(&mut self, other: &Ops) {
+        self.pop += other.pop;
+        self.updatetier += other.updatetier;
+        self.getmeta += other.getmeta;
+        self.setmeta += other.setmeta;
+        for (slot, count) in self.errors.iter_mut().zip(other.errors) {
+            *slot += count;
+        }
+        self.writes_attempted += other.writes_attempted;
+        self.writes_ok += other.writes_ok;
+        self.pops_with_items += other.pops_with_items;
+        self.pop_retries += other.pop_retries;
+        self.getmeta_ok += other.getmeta_ok;
+        self.busy_replies += other.busy_replies;
+    }
+
+    fn write(&mut self, reply: &Reply) {
+        self.writes_attempted += 1;
+        match classify_write(reply) {
+            WriteOutcome::Ok => self.writes_ok += 1,
+            WriteOutcome::Busy => self.busy_replies += 1,
+            WriteOutcome::Error => {}
+        }
+    }
+
+    fn popped(&mut self, reply: &Reply) {
+        match classify_pop(reply) {
+            PopOutcome::Items(_) => self.pops_with_items += 1,
+            PopOutcome::Retry => self.pop_retries += 1,
+            PopOutcome::Busy => self.busy_replies += 1,
+            PopOutcome::Empty | PopOutcome::Error => {}
+        }
+    }
+
+    fn got(&mut self, reply: &Reply) {
+        match classify_write(reply) {
+            WriteOutcome::Ok => self.getmeta_ok += 1,
+            WriteOutcome::Busy => self.busy_replies += 1,
+            WriteOutcome::Error => {}
+        }
+    }
 }
 
 /// The index of *command* in [`Ops::errors`].
@@ -405,9 +619,13 @@ impl Sample {
     }
 }
 
+/// Drive the mixed workload until *deadline*. Only operations sent at
+/// or after *count_from* are counted and timed, so a warm-up phase
+/// loads the server without entering the results.
 async fn run_worker(
     args: Args,
     worker: usize,
+    count_from: std::time::Instant,
     deadline: std::time::Instant,
 ) -> std::io::Result<(Ops, Sample)> {
     let mut client: Client =
@@ -423,8 +641,18 @@ async fn run_worker(
     let mut leased: bool = false;
     let mut next: tokio::time::Instant = tokio::time::Instant::now();
     let mut counter: u64 = worker as u64;
+    let mut rng: XorShift = XorShift::new(worker as u64 + 1);
+    // Results of the warm-up go to throw-away counters.
+    let mut warm_ops: Ops = Ops::default();
+    let mut warm_sample: Sample = Sample::new();
     let stop: tokio::time::Instant = tokio::time::Instant::from_std(deadline);
     while tokio::time::Instant::now() < stop {
+        let (ops, sample): (&mut Ops, &mut Sample) =
+            if std::time::Instant::now() >= count_from {
+                (&mut ops, &mut sample)
+            } else {
+                (&mut warm_ops, &mut warm_sample)
+            };
         // Latency is the service time plus any real lateness: the time
         // between the instant the operation was due and the instant the
         // send started, beyond the timer's own slop. A worker that falls
@@ -449,7 +677,8 @@ async fn run_worker(
                     let (id, _) = current.clone().unwrap();
                     let reply: Reply =
                         client.call(&["CHANNEL.GETMETA", &id]).await?;
-                    sample.failed(&mut ops, "getmeta", &reply);
+                    sample.failed(ops, "getmeta", &reply);
+                    ops.got(&reply);
                     sample
                         .getmeta
                         .push((sent.elapsed() + lateness).as_micros() as u32);
@@ -466,7 +695,8 @@ async fn run_worker(
                             &tiers,
                         ])
                         .await?;
-                    sample.failed(&mut ops, "pop", &reply);
+                    sample.failed(ops, "pop", &reply);
+                    ops.popped(&reply);
                     for item in
                         reply.items().get(1).map(|r| r.items()).unwrap_or(&[])
                     {
@@ -488,7 +718,8 @@ async fn run_worker(
                 if let Some((id, _)) = current.clone() {
                     let reply: Reply =
                         client.call(&["CHANNEL.GETMETA", &id]).await?;
-                    sample.failed(&mut ops, "getmeta", &reply);
+                    sample.failed(ops, "getmeta", &reply);
+                    ops.got(&reply);
                     sample
                         .getmeta
                         .push((sent.elapsed() + lateness).as_micros() as u32);
@@ -497,8 +728,18 @@ async fn run_worker(
             }
             2 => {
                 if let Some((id, _)) = current.clone() {
-                    let resume: String =
-                        format!("{{\"videos\":\"token-{counter}\"}}");
+                    let resume: String = if rng.chance(args.big_resume_percent)
+                    {
+                        let span: u64 = (args
+                            .big_resume_max
+                            .saturating_sub(args.big_resume_min)
+                            + 1) as u64;
+                        let len: usize =
+                            args.big_resume_min + rng.below(span) as usize;
+                        big_resume(len)
+                    } else {
+                        format!("{{\"videos\":\"token-{counter}\"}}")
+                    };
                     let reply: Reply = client
                         .call(&[
                             "CHANNEL.SETMETA",
@@ -507,7 +748,8 @@ async fn run_worker(
                             &resume,
                         ])
                         .await?;
-                    sample.failed(&mut ops, "setmeta", &reply);
+                    sample.failed(ops, "setmeta", &reply);
+                    ops.write(&reply);
                     sample
                         .setmeta
                         .push((sent.elapsed() + lateness).as_micros() as u32);
@@ -534,7 +776,8 @@ async fn run_worker(
                             "0",
                         ])
                         .await?;
-                    sample.failed(&mut ops, "updatetier", &reply);
+                    sample.failed(ops, "updatetier", &reply);
+                    ops.write(&reply);
                     sample
                         .updatetier
                         .push((sent.elapsed() + lateness).as_micros() as u32);
@@ -571,8 +814,15 @@ async fn run_worker(
             ])
             .await?;
         sample.failed(&mut ops, "updatetier", &reply);
+        ops.write(&reply);
     }
     Ok((ops, sample))
+}
+
+/// A `listing_resume` value of exactly *len* bytes (len >= 16).
+fn big_resume(len: usize) -> String {
+    let wrapper: usize = "{\"videos\":\"\"}".len();
+    format!("{{\"videos\":\"{}\"}}", "v".repeat(len.max(wrapper) - wrapper))
 }
 
 fn percentile(values: &mut [u32], percent: f64) -> f64 {
@@ -586,6 +836,237 @@ fn percentile(values: &mut [u32], percent: f64) -> f64 {
 
 fn number(fields: &HashMap<String, String>, key: &str) -> Option<u64> {
     fields.get(key).and_then(|value| value.parse().ok())
+}
+
+// ── Reconcile-shaped walker ─────────────────────────────────────────
+
+/// The ITERSTATE request `iter_scheduled` sends for one tier's page.
+fn scheduled_page_args(cursor: &str, page: usize, tier: u8) -> Vec<String> {
+    [
+        "CHANNEL.ITERSTATE",
+        "scheduled",
+        cursor,
+        &page.to_string(),
+        "TIER",
+        &tier.to_string(),
+        "FIELDS",
+        "next_due",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// The ITERSTATE request `iter_parked` sends for one state's page.
+fn state_page_args(state: &str, cursor: &str, page: usize) -> Vec<String> {
+    ["CHANNEL.ITERSTATE", state, cursor, &page.to_string()]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The terminal states `reconcile --repair rss-seed` walks after the
+/// scheduled tiers: every state but `pending_resolution` and
+/// `scheduled`, as `ChannelState.terminal_states()` in Python.
+fn terminal_states() -> Vec<&'static str> {
+    use channel_server::record::State;
+    State::STATES
+        .iter()
+        .filter(|s| !matches!(s, State::PendingResolution | State::Scheduled))
+        .map(|s| s.name())
+        .collect()
+}
+
+/// Pages a walker paced at *rate* per second should have sent after
+/// *elapsed* seconds.
+fn pages_due(rate: f64, elapsed: f64) -> u64 {
+    (rate * elapsed).floor().max(0.0) as u64
+}
+
+#[derive(Default)]
+struct WalkStats {
+    pages_ok: u64,
+    errors: u64,
+    latencies: Vec<u32>,
+    first_error: Option<String>,
+}
+
+/// One walk position: a scheduled tier or a terminal state, and the
+/// cursor within it.
+enum WalkStep {
+    Tier(u8),
+    State(usize),
+}
+
+/// Page through the store from *start* to *deadline* at the configured
+/// rate, restarting the walk when it ends.
+async fn run_walker(
+    args: Args,
+    start: std::time::Instant,
+    deadline: std::time::Instant,
+) -> std::io::Result<WalkStats> {
+    let mut client: Client =
+        Client::connect(&args.target, args.password.as_deref()).await?;
+    let states: Vec<&'static str> = terminal_states();
+    let mut stats: WalkStats = WalkStats::default();
+    let mut step: WalkStep = WalkStep::Tier(0);
+    let mut cursor: String = "0".to_string();
+    let mut sent: u64 = 0;
+    while std::time::Instant::now() < deadline {
+        let due: u64 = pages_due(
+            args.scan_pages_per_sec,
+            start.elapsed().as_secs_f64(),
+        );
+        if sent >= due {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            continue;
+        }
+        sent += 1;
+        let request: Vec<String> = match step {
+            WalkStep::Tier(tier) => {
+                scheduled_page_args(&cursor, args.scan_page, tier)
+            }
+            WalkStep::State(index) => {
+                state_page_args(states[index], &cursor, args.scan_page)
+            }
+        };
+        let call: Vec<&str> = request.iter().map(String::as_str).collect();
+        let started: std::time::Instant = std::time::Instant::now();
+        let reply: Reply = client.call(&call).await?;
+        let micros: u128 = started.elapsed().as_micros();
+        stats.latencies.push(micros.min(u128::from(u32::MAX)) as u32);
+        let parts: &[Reply] = reply.items();
+        if reply.error().is_some() || parts.len() < 2 {
+            stats.errors += 1;
+            if stats.first_error.is_none() {
+                stats.first_error = Some(format!("{reply:?}"));
+            }
+            continue;
+        }
+        stats.pages_ok += 1;
+        let next: String = parts[0].text();
+        if next.is_empty() || next == "0" || next == cursor {
+            // This tier or state is done: move on, then start over.
+            cursor = "0".to_string();
+            step = match step {
+                WalkStep::Tier(tier) if tier + 1 < args.tiers => {
+                    WalkStep::Tier(tier + 1)
+                }
+                WalkStep::Tier(_) => WalkStep::State(0),
+                WalkStep::State(index) if index + 1 < states.len() => {
+                    WalkStep::State(index + 1)
+                }
+                WalkStep::State(_) => WalkStep::Tier(0),
+            };
+        } else {
+            cursor = next;
+        }
+    }
+    Ok(stats)
+}
+
+// ── Memory sampling and server metrics ──────────────────────────────
+
+/// `RssAnon` of *pid* every second: `(seconds since start, bytes)`.
+type RssLog = std::sync::Arc<std::sync::Mutex<Vec<(f64, u64)>>>;
+
+fn spawn_rss_sampler(pid: u32, start: std::time::Instant) -> RssLog {
+    let log: RssLog = RssLog::default();
+    let writer: RssLog = std::sync::Arc::clone(&log);
+    tokio::spawn(async move {
+        let mut tick: tokio::time::Interval =
+            tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let anon: Option<u64> =
+                channel_server::memstats::proc_memory(Some(pid)).anon;
+            if let (Some(anon), Ok(mut log)) = (anon, writer.lock()) {
+                log.push((start.elapsed().as_secs_f64(), anon));
+            }
+        }
+    });
+    log
+}
+
+/// The latest sample at or before *at* seconds, and the peak between
+/// *from* and *to* seconds.
+fn rss_at(log: &RssLog, at: f64) -> u64 {
+    let log = log.lock().expect("rss log");
+    log.iter()
+        .take_while(|(t, _)| *t <= at)
+        .last()
+        .map_or(0, |(_, anon)| *anon)
+}
+
+fn rss_peak(log: &RssLog, from: f64, to: f64) -> u64 {
+    let log = log.lock().expect("rss log");
+    log.iter()
+        .filter(|(t, _)| *t >= from && *t <= to)
+        .map(|(_, anon)| *anon)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Unlabelled metric values from a `/metrics` URL
+/// (`http://host:port/path`).
+async fn scrape_metrics(url: &str) -> std::io::Result<HashMap<String, f64>> {
+    let rest: &str = url.strip_prefix("http://").unwrap_or(url);
+    let (host, path) = match rest.find('/') {
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        None => (rest, "/metrics"),
+    };
+    let mut stream: TcpStream = TcpStream::connect(host).await?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").as_bytes(),
+        )
+        .await?;
+    let mut body: String = String::new();
+    stream.read_to_string(&mut body).await?;
+    Ok(parse_metrics(&body))
+}
+
+fn parse_metrics(body: &str) -> HashMap<String, f64> {
+    let mut values: HashMap<String, f64> = HashMap::new();
+    for line in body.lines() {
+        if line.starts_with('#') || line.contains('{') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some(name), Some(value)) = (parts.next(), parts.next())
+            && let Ok(value) = value.parse::<f64>()
+        {
+            values.insert(name.to_string(), value);
+        }
+    }
+    values
+}
+
+/// Wait until any checkpoint held or running at the end of the load has
+/// finished and a later one ran (the checkpoint count rose by two), and
+/// the delta stopped changing (two equal readings 30 s apart). Gives up
+/// after an hour. Returns the seconds waited and whether it went quiet.
+async fn quiesce(url: &str) -> (f64, bool) {
+    let started: std::time::Instant = std::time::Instant::now();
+    let read = |m: &HashMap<String, f64>, key: &str| -> f64 {
+        m.get(key).copied().unwrap_or(-1.0)
+    };
+    let first: HashMap<String, f64> =
+        scrape_metrics(url).await.unwrap_or_default();
+    let checkpoints: f64 = read(&first, "channel_checkpoint_run_seconds_count");
+    let mut last_delta: f64 = read(&first, "channel_delta_bytes");
+    while started.elapsed() < Duration::from_secs(3_600) {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let now: HashMap<String, f64> =
+            scrape_metrics(url).await.unwrap_or_default();
+        let delta: f64 = read(&now, "channel_delta_bytes");
+        let done: f64 = read(&now, "channel_checkpoint_run_seconds_count");
+        if done >= checkpoints + 2.0 && delta == last_delta {
+            return (started.elapsed().as_secs_f64(), true);
+        }
+        last_delta = delta;
+    }
+    (started.elapsed().as_secs_f64(), false)
 }
 
 // ── Report ──────────────────────────────────────────────────────────
@@ -603,27 +1084,54 @@ async fn main() -> std::io::Result<()> {
         import(&mut probe, &args).await?;
     }
     let before: HashMap<String, String> = info(&mut probe).await?;
-    let started: std::time::Instant = std::time::Instant::now();
+    let t0: std::time::Instant = std::time::Instant::now();
+    let rss: Option<RssLog> =
+        args.server_pid.map(|pid| spawn_rss_sampler(pid, t0));
+    let warm: Duration = Duration::from_secs(args.warmup_seconds);
+    let started: std::time::Instant = t0 + warm;
     let deadline: std::time::Instant =
         started + Duration::from_secs(args.duration);
     let mut tasks: JoinSet<std::io::Result<(Ops, Sample)>> = JoinSet::new();
     for worker in 0..args.connections {
-        tasks.spawn(run_worker(args.clone(), worker, deadline));
+        tasks.spawn(run_worker(args.clone(), worker, started, deadline));
+    }
+    let walker: Option<tokio::task::JoinHandle<std::io::Result<WalkStats>>> =
+        args.rss_seed_walk.then(|| {
+            let args: Args = args.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(started.into()).await;
+                run_walker(args, started, deadline).await
+            })
+        });
+    if warm > Duration::ZERO {
+        println!("warm-up: {}s", args.warmup_seconds);
+    }
+    let mut metrics_pre: HashMap<String, f64> = HashMap::new();
+    let mut delta_peak: f64 = 0.0;
+    if let Some(url) = &args.metrics_url {
+        tokio::time::sleep_until(started.into()).await;
+        metrics_pre = scrape_metrics(url).await.unwrap_or_default();
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if let Ok(m) = scrape_metrics(url).await {
+                delta_peak = delta_peak.max(
+                    m.get("channel_delta_bytes").copied().unwrap_or(0.0),
+                );
+            }
+        }
     }
     let mut total: Ops = Ops::default();
     let mut sample: Sample = Sample::new();
     while let Some(result) = tasks.join_next().await {
         let (ops, part): (Ops, Sample) =
             result.map_err(std::io::Error::other)??;
-        total.pop += ops.pop;
-        total.updatetier += ops.updatetier;
-        total.getmeta += ops.getmeta;
-        total.setmeta += ops.setmeta;
-        for (slot, count) in total.errors.iter_mut().zip(ops.errors) {
-            *slot += count;
-        }
+        total.add(&ops);
         sample.merge(part);
     }
+    let mut walk: WalkStats = match walker {
+        Some(handle) => handle.await.map_err(std::io::Error::other)??,
+        None => WalkStats::default(),
+    };
     let elapsed: f64 = started.elapsed().as_secs_f64();
     let after: HashMap<String, String> = info(&mut probe).await?;
     let ops_total: u64 =
@@ -678,6 +1186,99 @@ async fn main() -> std::io::Result<()> {
         after.get("wal_bytes").cloned().unwrap_or_default(),
         after.get("wal_cap").cloned().unwrap_or_default(),
     );
+    let drive_end: f64 = (args.warmup_seconds + args.duration) as f64;
+    let (quiesce_seconds, quiesced): (f64, bool) = match &args.metrics_url {
+        Some(url) => quiesce(url).await,
+        None => (0.0, true),
+    };
+    if args.drain_seconds > 0 && (rss.is_some() || args.metrics_url.is_some())
+    {
+        println!("drain: {}s", args.drain_seconds);
+        tokio::time::sleep(Duration::from_secs(args.drain_seconds)).await;
+    }
+    let metrics_drained: HashMap<String, f64> = match &args.metrics_url {
+        Some(url) => scrape_metrics(url).await.unwrap_or_default(),
+        None => HashMap::new(),
+    };
+    let gauge = |m: &HashMap<String, f64>, key: &str| -> u64 {
+        m.get(key).copied().unwrap_or(0.0).max(0.0) as u64
+    };
+    let warm_end: f64 = args.warmup_seconds as f64;
+    let (anon_pre, anon_peak, anon_end, anon_drained): (u64, u64, u64, u64) =
+        match &rss {
+            Some(log) => (
+                rss_at(log, warm_end),
+                rss_peak(log, warm_end, drive_end),
+                rss_at(log, drive_end),
+                rss_at(log, t0.elapsed().as_secs_f64()),
+            ),
+            None => (0, 0, 0, 0),
+        };
+    let drive_seconds: f64 = args.duration as f64;
+    let scan_pages_target: u64 = if args.rss_seed_walk {
+        pages_due(args.scan_pages_per_sec, drive_seconds)
+    } else {
+        0
+    };
+    let report: Vec<(&str, String)> = vec![
+        ("anon_pre", anon_pre.to_string()),
+        ("anon_peak", anon_peak.to_string()),
+        ("anon_end", anon_end.to_string()),
+        ("anon_drained", anon_drained.to_string()),
+        ("growth", anon_peak.saturating_sub(anon_pre).to_string()),
+        ("residual", anon_drained.saturating_sub(anon_pre).to_string()),
+        (
+            "delta_pre",
+            gauge(&metrics_pre, "channel_delta_bytes").to_string(),
+        ),
+        ("delta_peak", (delta_peak.max(0.0) as u64).to_string()),
+        (
+            "delta_drained",
+            gauge(&metrics_drained, "channel_delta_bytes").to_string(),
+        ),
+        (
+            "alloc_allocated",
+            gauge(&metrics_drained, "channel_allocator_allocated_bytes")
+                .to_string(),
+        ),
+        (
+            "alloc_active",
+            gauge(&metrics_drained, "channel_allocator_active_bytes")
+                .to_string(),
+        ),
+        (
+            "alloc_resident",
+            gauge(&metrics_drained, "channel_allocator_resident_bytes")
+                .to_string(),
+        ),
+        ("quiesce_seconds", format!("{quiesce_seconds:.0}")),
+        ("quiesced", quiesced.to_string()),
+        ("scan_pages_ok", walk.pages_ok.to_string()),
+        ("scan_pages_target", scan_pages_target.to_string()),
+        ("scan_errors", walk.errors.to_string()),
+        ("writes_attempted", total.writes_attempted.to_string()),
+        ("writes_ok", total.writes_ok.to_string()),
+        ("pops_with_items", total.pops_with_items.to_string()),
+        ("pop_retries", total.pop_retries.to_string()),
+        ("getmeta_ok", total.getmeta_ok.to_string()),
+        ("busy_replies", total.busy_replies.to_string()),
+        ("errors", total.errors.iter().sum::<u64>().to_string()),
+        (
+            "writes_ok_per_s",
+            format!("{:.1}", total.writes_ok as f64 / drive_seconds.max(1.0)),
+        ),
+        ("p99_all_ms", format!("{p99_all:.3}")),
+        (
+            "p99_scan_ms",
+            format!("{:.3}", percentile(&mut walk.latencies, 0.99)),
+        ),
+    ];
+    for (key, value) in &report {
+        println!("{key}={value}");
+    }
+    if let Some(message) = &walk.first_error {
+        println!("first scan error: {message}");
+    }
     let delta_ok: bool =
         match (number(&after, "delta_bytes"), number(&after, "delta_cap")) {
             (Some(bytes), Some(cap)) => bytes < cap,
@@ -763,6 +1364,75 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn walker_pages_match_reconcile() {
+        assert_eq!(
+            scheduled_page_args("0", 1000, 3),
+            [
+                "CHANNEL.ITERSTATE",
+                "scheduled",
+                "0",
+                "1000",
+                "TIER",
+                "3",
+                "FIELDS",
+                "next_due"
+            ]
+        );
+        assert_eq!(
+            state_page_args("low_subs", "abc", 500),
+            ["CHANNEL.ITERSTATE", "low_subs", "abc", "500"]
+        );
+        let states: Vec<&str> = terminal_states();
+        assert!(!states.contains(&"scheduled"));
+        assert!(!states.contains(&"pending_resolution"));
+        assert!(states.contains(&"low_subs"));
+    }
+
+    #[test]
+    fn pages_due_follows_the_rate() {
+        assert_eq!(pages_due(5.0, 0.0), 0);
+        assert_eq!(pages_due(5.0, 0.19), 0);
+        assert_eq!(pages_due(5.0, 0.2), 1);
+        assert_eq!(pages_due(5.0, 1800.0), 9000);
+        assert_eq!(pages_due(0.0, 100.0), 0);
+    }
+
+    #[test]
+    fn pop_and_write_replies_are_classified() {
+        let bulk = |s: &str| Reply::Bulk(s.to_string());
+        let handed: Reply = Reply::Array(vec![
+            Reply::Int(0),
+            Reply::Array(vec![bulk("a"), bulk("b")]),
+        ]);
+        assert!(matches!(classify_pop(&handed), PopOutcome::Items(2)));
+        let retry: Reply =
+            Reply::Array(vec![Reply::Int(30), Reply::Array(vec![])]);
+        assert!(matches!(classify_pop(&retry), PopOutcome::Retry));
+        let empty: Reply =
+            Reply::Array(vec![Reply::Int(0), Reply::Array(vec![])]);
+        assert!(matches!(classify_pop(&empty), PopOutcome::Empty));
+        let busy: Reply = Reply::Error("BUSY checkpoint".to_string());
+        assert!(matches!(classify_pop(&busy), PopOutcome::Busy));
+        let error: Reply = Reply::Error("ERR bad".to_string());
+        assert!(matches!(classify_pop(&error), PopOutcome::Error));
+        assert!(matches!(classify_write(&bulk("OK")), WriteOutcome::Ok));
+        assert!(matches!(classify_write(&busy), WriteOutcome::Busy));
+        assert!(matches!(classify_write(&error), WriteOutcome::Error));
+    }
+
+    #[test]
+    fn metrics_parse_skips_comments_and_labels() {
+        let body: &str = "HTTP/1.0 200 OK\r\n\r\n# HELP x\n\
+            channel_delta_bytes 1234\n\
+            channel_checkpoint_run_seconds_count 7\n\
+            channel_checkpoint_run_seconds_bucket{le=\"1\"} 3\n";
+        let m: HashMap<String, f64> = parse_metrics(body);
+        assert_eq!(m.get("channel_delta_bytes"), Some(&1234.0));
+        assert_eq!(m.get("channel_checkpoint_run_seconds_count"), Some(&7.0));
+        assert!(!m.keys().any(|k| k.contains("bucket")));
+    }
 
     #[test]
     fn generated_ids_are_valid() {

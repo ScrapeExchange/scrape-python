@@ -253,6 +253,11 @@ impl Blobs {
         self.0.as_ref().is_none_or(|map| map.is_empty())
     }
 
+    /// The number of fields set.
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |map| map.len())
+    }
+
     /// The length [`Blobs::encode`] would return, without allocating.
     pub fn encoded_len(&self) -> usize {
         let mut len: usize = 1;

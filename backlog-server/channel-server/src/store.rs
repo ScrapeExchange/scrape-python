@@ -6,8 +6,8 @@
 //! For each of the [`PARTITIONS`] partitions the store keeps:
 //!
 //! - a [`PartitionBase`], the mmap'd published generation;
-//! - a live delta, `Arc<BTreeMap<ChannelId, Channel>>`, holding the
-//!   channels changed since that generation;
+//! - a live delta, a [`DeltaMap`] (`imbl::OrdMap<ChannelId, Channel>`),
+//!   holding the channels changed since that generation;
 //! - optionally a frozen delta, the live delta of a merge in flight.
 //!
 //! A lookup checks the live delta, then the frozen delta, then the
@@ -16,10 +16,13 @@
 //! have returned (live, frozen or base), so a `Blob` entry changes one
 //! field and a `Put` replaces the record but keeps the blobs.
 //!
-//! The delta is per partition and held through an `Arc` so a background
-//! scan (Task 16) can clone one partition's map cheaply; writes go
-//! through [`Arc::make_mut`], which clones the map only while a scan
-//! still holds it, and only that one partition.
+//! The delta is a persistent ordered map with structural sharing, so a
+//! background scan or checkpoint clones every partition's map in O(1).
+//! A write while such a view is held copies only the tree nodes on the
+//! path to the changed entry (at most [`depth_bound`] nodes of
+//! [`NODE_ENTRIES`] entries), never the whole partition, and never a
+//! blob payload: [`Blobs`] values are shared. The view keeps the old
+//! nodes alive until it is dropped.
 //!
 //! ## WAL and merge
 //!
@@ -47,7 +50,6 @@
 //! its entries through [`Store::take_replayed_schedule`], the lease
 //! table through [`Store::take_leases`].
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -64,11 +66,32 @@ use crate::manifest::{self, Manifest, PartitionRef, TierCursor};
 use crate::record::{Flags, RECORD_LEN, Record, State};
 use crate::wal::{self, Entry, Wal, WalError};
 
+/// One partition's delta: the channels changed since its base
+/// generation, as a persistent ordered map whose clones share nodes.
+#[doc(hidden)]
+pub type DeltaMap = imbl::OrdMap<ChannelId, Channel>;
+
+/// An in-order iterator over a [`DeltaMap`].
+pub(crate) type DeltaIter<'a> = imbl::ordmap::Iter<
+    'a,
+    ChannelId,
+    Channel,
+    imbl::shared_ptr::DefaultSharedPtr,
+>;
+
 /// Bytes of a channel ID key in a delta map.
 const KEY_LEN: u64 = 16;
-/// Rough per-entry cost of the map node and the `Channel` header, on
-/// top of the record, key and blob bytes.
-const ENTRY_OVERHEAD: u64 = 32;
+/// Per-entry cost of the map node share and the `Channel` header, on
+/// top of the record, key and encoded blob bytes. Measured with
+/// `tests/delta_cost.rs` (`entry_overhead`) on imbl 7.0.2: an entry
+/// without blobs holds 267 bytes against 161 estimated with the old
+/// value of 32.
+const ENTRY_OVERHEAD: u64 = 140;
+/// Per-field cost of a channel's blob field map and its `Arc<str>`
+/// values (map node share, `Arc` headers, allocator rounding). Measured
+/// by the same test: 2-4 short fields cost ~94 bytes each beyond their
+/// encoded length.
+const BLOB_FIELD_OVERHEAD: u64 = 100;
 /// The three generation files of a partition.
 pub const GENERATION_FILES: [&str; 3] = ["ids", "recs", "blobs"];
 
@@ -107,10 +130,56 @@ impl Default for StoreConfig {
 }
 
 /// One channel as the store sees it: its fixed record and blobs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), derive(Clone))]
 pub struct Channel {
     pub rec: Record,
     pub blobs: Blobs,
+}
+
+/// Entries per `imbl::OrdMap` node in the pinned `imbl` 7.0.2:
+/// `ORD_CHUNK_SIZE` in `imbl-7.0.2/src/config.rs:22` (the
+/// `small-chunks` feature, which would make it 6, stays off).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const NODE_ENTRIES: usize = 16;
+
+/// An upper bound on the depth of an `OrdMap` of *n* entries: nodes are
+/// at least half full, so each level multiplies the reach by
+/// `NODE_ENTRIES / 2`; one more level for the leaves.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn depth_bound(n: usize) -> usize {
+    let fanout: f64 = (NODE_ENTRIES / 2) as f64;
+    (n.max(2) as f64).log(fanout).ceil() as usize + 1
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHANNEL_CLONES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: `Channel` clones made on this thread since the last
+/// [`reset_channel_clones`].
+#[cfg(test)]
+pub(crate) fn channel_clones() -> u64 {
+    CHANNEL_CLONES.with(|count| count.get())
+}
+
+/// Test-only: zero this thread's `Channel` clone count.
+#[cfg(test)]
+pub(crate) fn reset_channel_clones() {
+    CHANNEL_CLONES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+impl Clone for Channel {
+    fn clone(&self) -> Channel {
+        CHANNEL_CLONES.with(|count| count.set(count.get() + 1));
+        Channel {
+            rec: self.rec,
+            blobs: self.blobs.clone(),
+        }
+    }
 }
 
 /// Why a store operation failed.
@@ -147,7 +216,7 @@ pub struct MergeJob {
     pub(crate) partition: u8,
     pub(crate) generation: u64,
     pub(crate) wal_cut: u64,
-    pub(crate) delta: Arc<BTreeMap<ChannelId, Channel>>,
+    pub(crate) delta: DeltaMap,
 }
 
 /// What [`merge::run`] hands back to [`Store::publish`].
@@ -160,20 +229,20 @@ pub struct MergeDone {
 
 /// The frozen delta of one partition while its merge is in flight.
 struct FrozenDelta {
-    delta: Arc<BTreeMap<ChannelId, Channel>>,
+    delta: DeltaMap,
 }
 
 /// A point-in-time, read-only view of the store for a background scan.
 ///
-/// Every partition is captured as `Arc` clones of its base generation,
-/// its frozen delta (a merge in flight) and its live delta. The owner
-/// keeps writing through [`Arc::make_mut`], which copies only a
-/// partition a scan still holds, so a commit is never blocked by a
-/// scan; the scan keeps reading the generation it captured.
+/// Every partition is captured as an `Arc` clone of its base generation
+/// and O(1) clones of its frozen delta (a merge in flight) and its live
+/// delta. The owner keeps writing; a write copies only the tree path it
+/// changes in a map the view still shares, so a commit is never blocked
+/// by a scan and the scan keeps reading the state it captured.
 pub struct ScanView {
     bases: Vec<Arc<PartitionBase>>,
-    frozen: Vec<Option<Arc<BTreeMap<ChannelId, Channel>>>>,
-    live: Vec<Arc<BTreeMap<ChannelId, Channel>>>,
+    frozen: Vec<Option<DeltaMap>>,
+    live: Vec<DeltaMap>,
 }
 
 impl ScanView {
@@ -238,9 +307,8 @@ impl ScanView {
         let Some(base) = self.bases.get(partition) else {
             return;
         };
-        let live: &Arc<BTreeMap<ChannelId, Channel>> = &self.live[partition];
-        let frozen: Option<&BTreeMap<ChannelId, Channel>> =
-            self.frozen[partition].as_deref();
+        let live: &DeltaMap = &self.live[partition];
+        let frozen: Option<&DeltaMap> = self.frozen[partition].as_ref();
         let mut base_iter = base.iter().peekable();
         let mut live_iter = live.iter().peekable();
         let mut frozen_iter = frozen.map(|delta| delta.iter().peekable());
@@ -319,7 +387,7 @@ pub struct Store {
     wal: Wal,
     manifest: Manifest,
     bases: Vec<Arc<PartitionBase>>,
-    live: Vec<Arc<BTreeMap<ChannelId, Channel>>>,
+    live: Vec<DeltaMap>,
     frozen: Vec<Option<FrozenDelta>>,
     /// Estimated bytes of each partition's live delta, kept up to date
     /// on every change so [`Store::delta_bytes`] (read before every
@@ -376,7 +444,7 @@ impl Store {
             wal,
             manifest,
             bases,
-            live: (0..PARTITIONS).map(|_| Arc::new(BTreeMap::new())).collect(),
+            live: (0..PARTITIONS).map(|_| DeltaMap::new()).collect(),
             frozen: (0..PARTITIONS).map(|_| None).collect(),
             live_bytes: vec![0; PARTITIONS],
             frozen_bytes: vec![0; PARTITIONS],
@@ -551,8 +619,7 @@ impl Store {
             rec.flags.insert(Flags::HAS_BLOBS);
         }
         self.counts.add(&rec);
-        let delta: &mut BTreeMap<ChannelId, Channel> =
-            Arc::make_mut(&mut self.live[p]);
+        let delta: &mut DeltaMap = &mut self.live[p];
         match delta.get_mut(&id) {
             // Same blobs, same-size record: the estimate is unchanged.
             Some(channel) => channel.rec = rec,
@@ -598,15 +665,14 @@ impl Store {
             channel.rec.flags.insert(Flags::HAS_BLOBS);
         }
         let added: u64 = channel_bytes(&channel);
-        let replaced: Option<Channel> =
-            Arc::make_mut(&mut self.live[p]).insert(id, channel);
+        let replaced: Option<Channel> = self.live[p].insert(id, channel);
         let removed: u64 = replaced.as_ref().map_or(0, channel_bytes);
         self.live_bytes[p] = self.live_bytes[p] + added - removed;
     }
 
-    /// A point-in-time view for a background scan: `Arc` clones only,
-    /// so it is cheap and the owner keeps accepting commits while the
-    /// scan runs.
+    /// A point-in-time view for a background scan: `Arc` and O(1) map
+    /// clones only, so it is cheap and the owner keeps accepting commits
+    /// while the scan runs.
     ///
     /// A partition being merged is read as base plus frozen delta plus
     /// live delta; a later [`Store::publish`] swaps the store's base
@@ -673,8 +739,7 @@ impl Store {
             return Err(StoreError::AlreadyFrozen(p));
         }
         let wal_cut: u64 = self.wal.next_lsn().saturating_sub(1);
-        let delta: Arc<BTreeMap<ChannelId, Channel>> =
-            std::mem::replace(&mut self.live[slot], Arc::new(BTreeMap::new()));
+        let delta: DeltaMap = std::mem::take(&mut self.live[slot]);
         self.frozen[slot] = Some(FrozenDelta {
             delta: delta.clone(),
         });
@@ -698,12 +763,13 @@ impl Store {
         let Some(frozen) = self.frozen[slot].take() else {
             return Err(StoreError::NotFrozen(p));
         };
-        let live: &mut BTreeMap<ChannelId, Channel> =
-            Arc::make_mut(&mut self.live[slot]);
+        let live: &mut DeltaMap = &mut self.live[slot];
         for (id, channel) in frozen.delta.iter() {
             // A channel committed after the freeze is newer than the
             // frozen one and must not be replaced.
-            live.entry(*id).or_insert_with(|| channel.clone());
+            if !live.contains_key(id) {
+                live.insert(*id, channel.clone());
+            }
         }
         self.live_bytes[slot] = delta_map_bytes(live);
         self.frozen_bytes[slot] = 0;
@@ -863,15 +929,17 @@ impl Store {
     }
 }
 
-/// The estimated bytes of one delta entry: key, record, encoded blobs
-/// and a fixed overhead.
-fn channel_bytes(channel: &Channel) -> u64 {
-    let blobs: u64 = channel.blobs.encoded_len() as u64;
+/// The estimated bytes of one delta entry: key, record, encoded blobs,
+/// a fixed overhead and a per-blob-field overhead.
+#[doc(hidden)]
+pub fn channel_bytes(channel: &Channel) -> u64 {
+    let blobs: u64 = channel.blobs.encoded_len() as u64
+        + channel.blobs.len() as u64 * BLOB_FIELD_OVERHEAD;
     KEY_LEN + RECORD_LEN as u64 + blobs + ENTRY_OVERHEAD
 }
 
 /// The estimated bytes of one delta map.
-fn delta_map_bytes(delta: &BTreeMap<ChannelId, Channel>) -> u64 {
+fn delta_map_bytes(delta: &DeltaMap) -> u64 {
     delta.values().map(channel_bytes).sum()
 }
 
@@ -1516,6 +1584,15 @@ mod tests {
                 if step == 1_000 {
                     frozen_job = Some(store.freeze(id.partition()).unwrap());
                 }
+                // A failed merge: freeze, change the partition, unfreeze.
+                if step % 300 == 150 {
+                    let q: u8 = id.partition();
+                    if let Ok(job) = store.freeze(q) {
+                        store.commit(vec![put(id, 3, step)]).unwrap();
+                        store.unfreeze(q).unwrap();
+                        drop(job);
+                    }
+                }
                 assert_eq!(
                     store.delta_bytes(),
                     store.delta_bytes_recount(),
@@ -1591,44 +1668,226 @@ mod tests {
         drop(job);
     }
 
+    /// `n` distinct IDs in partition `p`, ascending.
+    fn ids_in_partition(p: u8, n: usize) -> Vec<ChannelId> {
+        (1u128..)
+            .map(ChannelId)
+            .filter(|id| id.partition() == p)
+            .take(n)
+            .collect()
+    }
+
+    fn resume(id: ChannelId, len: usize) -> Entry {
+        Entry::Blob {
+            id,
+            field: BlobField::ListingResume,
+            value: Some("r".repeat(len)),
+        }
+    }
+
+    /// A deferred-sync store with `ids` committed (tier 1), every
+    /// `blob_every`-th one with a 100 KiB listing_resume.
+    fn store_with(
+        dir: &Path,
+        ids: &[ChannelId],
+        blob_every: usize,
+    ) -> Store {
+        let mut store: Store = Store::open(dir, &cfg()).unwrap();
+        store.set_sync_mode(SyncMode::Deferred);
+        for chunk in ids.chunks(1_000) {
+            let entries: Vec<Entry> =
+                chunk.iter().map(|id| put(*id, 1, 10)).collect();
+            store.commit(entries).unwrap();
+        }
+        for id in ids.iter().step_by(blob_every) {
+            store.commit(vec![resume(*id, 100 * 1024)]).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn taking_a_view_clones_nothing() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let ids: Vec<ChannelId> = (1u128..=10_000).map(ChannelId).collect();
+        let store: Store = store_with(d.path(), &ids, 500);
+        reset_channel_clones();
+        let view: ScanView = store.scan_view();
+        assert_eq!(channel_clones(), 0);
+        drop(view);
+    }
+
+    #[test]
+    fn put_without_a_view_clones_once() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let ids: Vec<ChannelId> = ids_in_partition(3, 5_000);
+        let mut store: Store = store_with(d.path(), &ids, 500);
+        reset_channel_clones();
+        store.commit(vec![put(ids[2_500], 2, 20)]).unwrap();
+        assert!(channel_clones() <= 1, "{}", channel_clones());
+    }
+
+    /// Average `Channel` clones per `Put` while a view is held across
+    /// each write, over `rounds` writes to random existing IDs.
+    fn clones_per_held_write(n: usize, rounds: usize) -> f64 {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let ids: Vec<ChannelId> = ids_in_partition(7, n);
+        let mut store: Store = store_with(d.path(), &ids, 500);
+        let mut rng: fastrand::Rng = fastrand::Rng::with_seed(11);
+        let mut views: Vec<ScanView> = Vec::new();
+        let blob_id: ChannelId = ids[0];
+        let first: ScanView = store.scan_view();
+        reset_channel_clones();
+        for round in 0..rounds {
+            views.push(store.scan_view());
+            let id: ChannelId = if round == 0 {
+                blob_id
+            } else {
+                ids[rng.usize(0..ids.len())]
+            };
+            store.commit(vec![put(id, 2, 20 + round as u32)]).unwrap();
+        }
+        let per_write: f64 = channel_clones() as f64 / rounds as f64;
+        // The rewritten channel still shares its 100 KiB payload.
+        let held: Channel = first.get(blob_id).unwrap();
+        let now: Channel = store.get(blob_id).unwrap();
+        assert_eq!(now.rec.tier, 2);
+        assert_eq!(held.rec.tier, 1);
+        assert_eq!(
+            held.blobs.get(BlobField::ListingResume).unwrap().as_ptr(),
+            now.blobs.get(BlobField::ListingResume).unwrap().as_ptr(),
+        );
+        per_write
+    }
+
+    #[test]
+    fn retention_per_entry_is_bounded_and_independent_of_size() {
+        let small: f64 = clones_per_held_write(50_000, 200);
+        let large: f64 = clones_per_held_write(200_000, 200);
+        for (n, per_write) in [(50_000, small), (200_000, large)] {
+            let bound: f64 = (1 + depth_bound(n) * NODE_ENTRIES) as f64;
+            assert!(per_write <= bound, "n={n}: {per_write} > {bound}");
+        }
+        assert!(large <= 2.0 * small.max(1.0), "{small} -> {large}");
+    }
+
     #[test]
     fn scan_does_not_block_commit() {
         let d: tempfile::TempDir = tempfile::tempdir().unwrap();
-        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
         let first: ChannelId = ChannelId(1);
-        let second: ChannelId = (2u128..)
-            .map(ChannelId)
-            .find(|id| id.partition() != first.partition())
-            .unwrap();
-        store.commit(vec![put(first, 1, 10)]).unwrap();
-        store.commit(vec![put(second, 1, 10)]).unwrap();
-
+        let p: u8 = first.partition();
+        // A large other partition: a write elsewhere must not touch it.
+        let mut ids: Vec<ChannelId> =
+            ids_in_partition(p.wrapping_add(1), 20_000);
+        ids.push(first);
+        let mut store: Store = store_with(d.path(), &ids, 1_000);
         let view: ScanView = store.scan_view();
-        let touched: usize = usize::from(first.partition());
-        let other: usize = usize::from(second.partition());
-        let other_before = Arc::as_ptr(&store.live[other]);
-        let touched_before = Arc::as_ptr(&store.live[touched]);
-        let view_before = Arc::as_ptr(&view.live[touched]);
-
+        reset_channel_clones();
         store.commit(vec![put(first, 2, 20)]).unwrap();
-
-        assert_eq!(
-            Arc::as_ptr(&store.live[other]),
-            other_before,
-            "a commit copied an untouched partition"
-        );
-        assert_ne!(
-            Arc::as_ptr(&store.live[touched]),
-            touched_before,
-            "the scan's partition was not copied on write"
-        );
-        assert_eq!(
-            Arc::as_ptr(&view.live[touched]),
-            view_before,
-            "the view's captured map changed"
-        );
+        let bound: u64 = (1 + depth_bound(1) * NODE_ENTRIES) as u64;
+        assert!(channel_clones() <= bound, "{}", channel_clones());
         assert_eq!(view.get(first).unwrap().rec.tier, 1);
         assert_eq!(store.get(first).unwrap().rec.tier, 2);
+    }
+
+    #[test]
+    fn views_keep_their_point_in_time_across_writes_to_every_partition() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let ids: Vec<ChannelId> = (0..=255u8)
+            .map(|p| ids_in_partition(p, 1)[0])
+            .collect();
+        let all = |tier: u8| -> Vec<Entry> {
+            ids.iter().map(|id| put(*id, tier, 10)).collect()
+        };
+        store.commit(all(1)).unwrap();
+        let v1: ScanView = store.scan_view();
+        store.commit(all(2)).unwrap();
+        let v2: ScanView = store.scan_view();
+        store.commit(all(3)).unwrap();
+        for id in &ids {
+            assert_eq!(v1.get(*id).unwrap().rec.tier, 1);
+            assert_eq!(v2.get(*id).unwrap().rec.tier, 2);
+            assert_eq!(store.get(*id).unwrap().rec.tier, 3);
+        }
+    }
+
+    #[test]
+    fn view_does_not_see_an_in_place_record_update() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let ids: Vec<ChannelId> = ids_in_partition(5, 100);
+        let entries: Vec<Entry> =
+            ids.iter().map(|id| put(*id, 1, 10)).collect();
+        store.commit(entries).unwrap();
+        let view: ScanView = store.scan_view();
+        // The channel is already in the live delta: the record-only
+        // update path changes it in place.
+        store.commit(vec![put(ids[50], 4, 40)]).unwrap();
+        assert_eq!(view.get(ids[50]).unwrap().rec.tier, 1);
+        assert_eq!(store.get(ids[50]).unwrap().rec.tier, 4);
+    }
+
+    #[test]
+    fn unfreeze_under_a_held_view_keeps_live_wins_and_the_view() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let (a, b, p) = same_partition_pair();
+        store.commit(vec![put(a, 1, 10), put(b, 1, 10)]).unwrap();
+        let job: MergeJob = store.freeze(p).unwrap();
+        store.commit(vec![put(a, 2, 20)]).unwrap();
+        let view: ScanView = store.scan_view();
+        store.unfreeze(p).unwrap();
+        store.commit(vec![put(b, 3, 30)]).unwrap();
+        assert_eq!(store.get(a).unwrap().rec.tier, 2);
+        assert_eq!(store.get(b).unwrap().rec.tier, 3);
+        assert_eq!(view.get(a).unwrap().rec.tier, 2);
+        assert_eq!(view.get(b).unwrap().rec.tier, 1);
+        assert_eq!(store.delta_bytes(), store.delta_bytes_recount());
+        drop(job);
+    }
+
+    #[test]
+    fn views_survive_freeze_and_publish() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+        let (a, b, p) = same_partition_pair();
+        store.commit(vec![put(a, 1, 10), put(b, 1, 10)]).unwrap();
+        let view: ScanView = store.scan_view();
+        let job: MergeJob = store.freeze(p).unwrap();
+        store.commit(vec![put(a, 5, 50)]).unwrap();
+        let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+        store.publish(done).unwrap();
+        assert_eq!(view.get(a).unwrap().rec.tier, 1);
+        assert_eq!(view.get(b).unwrap().rec.tier, 1);
+        assert_eq!(store.get(a).unwrap().rec.tier, 5);
+    }
+
+    #[test]
+    fn merge_writes_exactly_the_frozen_delta_while_live_changes() {
+        let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+        let (a, b, p) = same_partition_pair();
+        let c: ChannelId = ids_in_partition(p, 3)
+            .into_iter()
+            .find(|id| *id != a && *id != b)
+            .unwrap();
+        {
+            let mut store: Store = Store::open(d.path(), &cfg()).unwrap();
+            store.commit(vec![put(a, 1, 10), put(b, 1, 10)]).unwrap();
+            let job: MergeJob = store.freeze(p).unwrap();
+            store.commit(vec![put(a, 9, 90), put(c, 2, 20)]).unwrap();
+            let done: MergeDone = crate::merge::run(job, &pacer()).unwrap();
+            store.publish(done).unwrap();
+            // The new generation holds a's frozen value, not the live one.
+            let base: PartitionBase =
+                PartitionBase::open(d.path(), p, 1).unwrap();
+            assert_eq!(base.get(a).unwrap().0.tier, 1);
+            assert!(base.get(c).is_none());
+            store.checkpoint(vec![], Default::default(), vec![], 0).unwrap();
+        }
+        let store: Store = Store::open(d.path(), &cfg()).unwrap();
+        assert_eq!(store.get(a).unwrap().rec.tier, 9);
+        assert_eq!(store.get(b).unwrap().rec.tier, 1);
+        assert_eq!(store.get(c).unwrap().rec.tier, 2);
     }
 
     #[test]

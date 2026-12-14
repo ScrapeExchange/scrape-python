@@ -13,8 +13,6 @@
 //! entry only when the blob set is non-empty; [`write_generation`]
 //! enforces `HAS_BLOBS` and computes the new header counts.
 
-use std::collections::BTreeMap;
-use std::collections::btree_map;
 use std::io;
 use std::iter::Peekable;
 use std::sync::Arc;
@@ -25,7 +23,7 @@ use crate::base::{Iter, PartitionBase, write_generation};
 use crate::blobs::Blobs;
 use crate::id::ChannelId;
 use crate::record::Record;
-use crate::store::{Channel, MergeDone, MergeJob};
+use crate::store::{Channel, DeltaIter, DeltaMap, MergeDone, MergeJob};
 
 /// Write generation `current + 1` of the job's partition from the base
 /// plus the frozen delta, and return the opened new base.
@@ -55,18 +53,18 @@ pub fn run(job: MergeJob, pacer: &Arc<Pacer>) -> io::Result<MergeDone> {
 /// The two sorted sources of a merge, interleaved by ID.
 ///
 /// The base yields `(id, record)`; its blob entry is looked up when the
-/// item is produced. The delta is a `BTreeMap`, so both sides are in
+/// item is produced. The delta is an ordered map, so both sides are in
 /// ascending ID order and on an equal ID the delta is taken.
 struct MergeIter<'a> {
     base: &'a PartitionBase,
     base_iter: Peekable<Iter<'a>>,
-    delta_iter: Peekable<btree_map::Iter<'a, ChannelId, Channel>>,
+    delta_iter: Peekable<DeltaIter<'a>>,
 }
 
 impl<'a> MergeIter<'a> {
     fn new(
         base: &'a PartitionBase,
-        delta: &'a BTreeMap<ChannelId, Channel>,
+        delta: &'a DeltaMap,
     ) -> MergeIter<'a> {
         MergeIter {
             base,
@@ -166,7 +164,7 @@ mod tests {
             .unwrap();
 
         // The delta changes id 3 and adds ids 2 and 4.
-        let mut delta: BTreeMap<ChannelId, Channel> = BTreeMap::new();
+        let mut delta: DeltaMap = DeltaMap::new();
         for id in [2u128, 4] {
             delta.insert(
                 ChannelId(id),
@@ -216,7 +214,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut delta: BTreeMap<ChannelId, Channel> = BTreeMap::new();
+        let mut delta: DeltaMap = DeltaMap::new();
         delta.insert(
             ChannelId(1),
             Channel {
