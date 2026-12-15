@@ -850,12 +850,22 @@ def _build_channel_queue(
     )
 
 
+def _channel_rescrape_floor(settings: ChannelSettings) -> int:
+    '''The configured subscriber floor, or 0 when disabled.'''
+    value: object = getattr(
+        settings, 'youtube_rescrape_min_subscribers', 0,
+    )
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if value > 0 else 0
+
+
 async def _validate_rescrape_server_capability(
     queue: ChannelScrapeQueue, settings: ChannelSettings,
 ) -> None:
     '''Refuse to start claiming when the gate needs a capability the
     configured queue backend cannot verify.'''
-    if settings.youtube_rescrape_min_subscribers <= 0:
+    if _channel_rescrape_floor(settings) <= 0:
         return
     try:
         await queue.require_delayed_release()
@@ -872,7 +882,7 @@ def _validate_rescrape_startup(
 ) -> None:
     '''Refuse to start with the gate enabled and no authenticated
     Exchange account.'''
-    if settings.youtube_rescrape_min_subscribers <= 0:
+    if _channel_rescrape_floor(settings) <= 0:
         return
     username: str | None = (
         client.authenticated_username if client is not None else None
@@ -2069,7 +2079,7 @@ async def _scrape_scheduled_worker(
     '''Continuously claim and scrape scheduled channel IDs.'''
     while not shutdown_event.is_set():
         Watchdog.get().touch_work()
-        if settings.youtube_rescrape_min_subscribers > 0:
+        if _channel_rescrape_floor(settings) > 0:
             try:
                 await queue.require_delayed_release()
             except DelayedReleaseUnsupported as exc:
@@ -2769,7 +2779,7 @@ async def _scrape_one_queued(
         force_mode = None
     migrated_existence: bool | None = None
     if needs_migration_check(
-        meta, floor=settings.youtube_rescrape_min_subscribers,
+        meta, floor=_channel_rescrape_floor(settings),
     ):
         result: MigrationResult = await check_channel_migration(
             exchange_client,
@@ -4604,7 +4614,7 @@ async def _local_rescrape_defers(
 ) -> bool:
     '''True when the local list worker must skip *channel_id* for this
     run because its saved record is small and not yet migrated.'''
-    floor: int = settings.youtube_rescrape_min_subscribers
+    floor: int = _channel_rescrape_floor(settings)
     if floor <= 0:
         return False
     count: int | None = await _local_subscribers(fm, channel_id)
