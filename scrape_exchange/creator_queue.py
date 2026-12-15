@@ -307,6 +307,7 @@ class CreatorQueue(ABC):
         creator_id: str,
         *,
         retry_interval_seconds: float | None = None,
+        delay_seconds: float | None = None,
     ) -> None:
         '''
         Release a claim and re-enqueue the creator.
@@ -331,6 +332,12 @@ class CreatorQueue(ABC):
             choice for successful releases. Only a
             successful release is shortened by the
             queue's ``reschedule_jitter``.
+        :param delay_seconds: An explicit absolute delay
+            used only when migration status is unknown.
+            It is not floored by the tier interval and
+            not multiplied by ``eligibility_fraction``.
+            Mutually exclusive with
+            ``retry_interval_seconds``.
         '''
 
     @abstractmethod
@@ -1073,28 +1080,41 @@ class FileCreatorQueue(CreatorQueue):
         creator_id: str,
         *,
         retry_interval_seconds: float | None = None,
+        delay_seconds: float | None = None,
     ) -> None:
+        if delay_seconds is not None and retry_interval_seconds is not None:
+            raise ValueError(
+                'release accepts either retry_interval_seconds or '
+                'delay_seconds, not both',
+            )
         self._claimed.discard(creator_id)
         tier: int = self._creator_tiers.get(
             creator_id,
             self._tiers[-1].tier if self._tiers else 1,
         )
         tc: TierConfig = self._tier_config(tier)
-        interval_seconds: float = tc.interval_hours * 3600
-        if retry_interval_seconds is not None:
-            interval_seconds = max(
-                interval_seconds,
-                retry_interval_seconds,
-            )
         now: float = datetime.now(UTC).timestamp()
-        delay_seconds: float = (
-            interval_seconds * self._eligibility_fraction
-        )
-        if retry_interval_seconds is None:
-            delay_seconds = jittered_delay(
-                delay_seconds, self._reschedule_jitter, self._rng,
-            )
-        next_check: float = now + delay_seconds
+        delay: float
+        if delay_seconds is not None:
+            if delay_seconds < 0:
+                raise ValueError(
+                    f'delay_seconds must be non-negative: '
+                    f'{delay_seconds!r}',
+                )
+            delay = float(delay_seconds)
+        else:
+            interval_seconds: float = tc.interval_hours * 3600
+            if retry_interval_seconds is not None:
+                interval_seconds = max(
+                    interval_seconds,
+                    retry_interval_seconds,
+                )
+            delay = interval_seconds * self._eligibility_fraction
+            if retry_interval_seconds is None:
+                delay = jittered_delay(
+                    delay, self._reschedule_jitter, self._rng,
+                )
+        next_check: float = now + delay
         name: str = self._names.get(
             creator_id, creator_id,
         )
@@ -1966,7 +1986,13 @@ class RedisCreatorQueue(CreatorQueue):
         creator_id: str,
         *,
         retry_interval_seconds: float | None = None,
+        delay_seconds: float | None = None,
     ) -> None:
+        if delay_seconds is not None and retry_interval_seconds is not None:
+            raise ValueError(
+                'release accepts either retry_interval_seconds or '
+                'delay_seconds, not both',
+            )
         tier_str: str | None = (
             await self._redis.hget(
                 self._key_tiers, creator_id,
@@ -1978,23 +2004,30 @@ class RedisCreatorQueue(CreatorQueue):
         tier: int = (
             int(tier_str) if tier_str else fallback_tier
         )
-        interval_seconds: float = (
-            self.get_tier_interval(tier) * 3600
-        )
-        if retry_interval_seconds is not None:
-            interval_seconds = max(
-                interval_seconds,
-                retry_interval_seconds,
-            )
         now: float = datetime.now(UTC).timestamp()
-        delay_seconds: float = (
-            interval_seconds * self._eligibility_fraction
-        )
-        if retry_interval_seconds is None:
-            delay_seconds = jittered_delay(
-                delay_seconds, self._reschedule_jitter, self._rng,
+        delay: float
+        if delay_seconds is not None:
+            if delay_seconds < 0:
+                raise ValueError(
+                    f'delay_seconds must be non-negative: '
+                    f'{delay_seconds!r}',
+                )
+            delay = float(delay_seconds)
+        else:
+            interval_seconds: float = (
+                self.get_tier_interval(tier) * 3600
             )
-        next_check: float = now + delay_seconds
+            if retry_interval_seconds is not None:
+                interval_seconds = max(
+                    interval_seconds,
+                    retry_interval_seconds,
+                )
+            delay = interval_seconds * self._eligibility_fraction
+            if retry_interval_seconds is None:
+                delay = jittered_delay(
+                    delay, self._reschedule_jitter, self._rng,
+                )
+        next_check: float = now + delay
         pipe = self._redis.pipeline()
         pipe.hdel(self._key_claims, creator_id)
         pipe.zadd(

@@ -525,6 +525,23 @@ class TestFileCreatorQueueRelease(
             self.assertGreaterEqual(ts, expected_min)
             self.assertLessEqual(ts, expected_max)
 
+    async def test_release_explicit_delay_shorter_than_tier(self) -> None:
+        '''An explicit delay is not floored by the tier interval.'''
+        with tempfile.TemporaryDirectory() as tmp:
+            q: FileCreatorQueue = _make_queue(tmp)
+            fm: AssetFileManagement = _make_fm(tmp)
+            await q.populate(
+                {'UCaaa': 'alpha'}, fm, DEFAULT_TIERS,
+                {'UCaaa': 5_000_000},
+            )
+            await q.claim_batch(10, 'worker-1')
+            before: float = _now()
+            await q.release('UCaaa', delay_seconds=900)
+            self.assertEqual(len(q._heaps.get(1, [])), 1)
+            ts: float = q._heaps[1][0][0]
+            self.assertGreaterEqual(ts, before + 900 - 5)
+            self.assertLessEqual(ts, before + 900 + 5)
+
     async def test_release_persists_queue_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             q: FileCreatorQueue = _make_queue(tmp)

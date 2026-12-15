@@ -133,6 +133,9 @@ class TestTouchAndRelease(_QueueInterfaceTestBase):
         )
         self.assertEqual(before, after)
 
+    async def test_require_delayed_release_is_noop(self) -> None:
+        self.assertIsNone(await self.queue.require_delayed_release())
+
     async def test_mark_low_subs_released_adds_to_set(self) -> None:
         await self.queue.mark_low_subs_released('UCabcdefghijklmnopqrstuv')
         self.assertTrue(await self.redis.sismember(

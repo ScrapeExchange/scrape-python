@@ -113,6 +113,30 @@ class TestReleaseIdempotency(
         )
         self.assertGreater(score, 0)
 
+    async def test_release_explicit_delay_shorter_than_tier(self) -> None:
+        q: RedisCreatorQueue = await self._queue()
+        cid: str = 'UCtest1234567890abcdef'
+        tier: int = 3
+        await q._redis.hset(q._key_tiers, cid, str(tier))
+        await q._redis.hset(q._key_claims, cid, 'w1')
+        now: float = datetime.now(UTC).timestamp()
+        await q.release(cid, delay_seconds=900)
+        self.assertFalse(
+            await q._redis.hexists(q._key_claims, cid),
+        )
+        score: float | None = await q._redis.zscore(
+            q._queue_key(tier), cid,
+        )
+        self.assertIsNotNone(score)
+        assert score is not None
+        delay: float = float(score) - now
+        self.assertGreater(delay, 850.0)
+        self.assertLess(delay, 950.0)
+        # The tier hash entry is preserved.
+        self.assertEqual(
+            await q._redis.hget(q._key_tiers, cid), str(tier),
+        )
+
     async def test_release_preserves_existing_tier_hash_entry(
         self,
     ) -> None:

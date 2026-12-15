@@ -1059,6 +1059,12 @@ class ChannelScrapeQueueSettings(BaseSettings):
     )
 
 
+class DelayedReleaseUnsupported(Exception):
+    '''The channel-server does not support delayed release, or its
+    capability could not be verified. The caller must not defer work
+    and must stop claiming until the server supports it.'''
+
+
 class ChannelScrapeQueue(ABC):
     '''Abstract work queue for the channel scraper.
 
@@ -1195,6 +1201,19 @@ class ChannelScrapeQueue(ABC):
     async def requeue_interrupted(
         self, channel_id: str, *, now: float,
     ) -> bool: ...
+
+    @abstractmethod
+    async def defer_scheduled(
+        self, channel_id: str, *, delay_seconds: int,
+    ) -> bool:
+        '''Return a popped scheduled channel to its stored tier due
+        after *delay_seconds* from now. Returns whether the claim was
+        rescheduled; stale claims and changed states are left alone.'''
+
+    async def require_delayed_release(self) -> None:
+        '''Raise :class:`DelayedReleaseUnsupported` when this queue
+        cannot honour :meth:`defer_scheduled`. Backends without a
+        capability check are a no-op.'''
 
     @abstractmethod
     async def mark_not_found_confirmed(
@@ -2523,6 +2542,24 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         await self.recount_listing(member)
         return True
 
+    async def _put_back_scheduled(
+        self, channel_id: str, *, score: float,
+    ) -> bool:
+        '''Return a popped channel to its stored tier due at *score*.
+
+        The Lua script leaves a changed state or an already-scheduled
+        member untouched.
+        '''
+        keys: list[str] = [
+            self._k_meta(f'i:{channel_id}'), self._k_tiers(),
+            *[self._k_scheduled(tier.tier) for tier in self._tiers],
+        ]
+        result: int = int(await self._redis.execute_command(
+            'EVAL', _REQUEUE_INTERRUPTED_LUA, len(keys), *keys,
+            channel_id, str(score),
+        ))
+        return result == 1
+
     async def requeue_interrupted(
         self, channel_id: str, *, now: float,
     ) -> bool:
@@ -2536,15 +2573,19 @@ class RedisChannelScrapeQueue(ChannelScrapeQueue):
         :returns: False, changing nothing, when the channel's state
             changed meanwhile or it is already in a scheduled tier.
         '''
-        keys: list[str] = [
-            self._k_meta(f'i:{channel_id}'), self._k_tiers(),
-            *[self._k_scheduled(tier.tier) for tier in self._tiers],
-        ]
-        result: int = int(await self._redis.execute_command(
-            'EVAL', _REQUEUE_INTERRUPTED_LUA, len(keys), *keys,
-            channel_id, str(now),
-        ))
-        return result == 1
+        return await self._put_back_scheduled(channel_id, score=now)
+
+    async def require_delayed_release(self) -> None:
+        '''The Redis backend supports delayed release natively.'''
+
+    async def defer_scheduled(
+        self, channel_id: str, *, delay_seconds: int,
+    ) -> bool:
+        '''Return a popped channel to its stored tier due after
+        *delay_seconds*, using the guarded interrupted-requeue script.'''
+        return await self._put_back_scheduled(
+            channel_id, score=time.time() + delay_seconds,
+        )
 
     async def mark_not_found_confirmed(
         self,
