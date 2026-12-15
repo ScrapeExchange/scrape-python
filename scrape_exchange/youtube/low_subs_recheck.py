@@ -172,6 +172,7 @@ class BrowseResult:
 
 
 BrowseFn = Callable[[str], Awaitable[BrowseResult]]
+MigrationFilterFn = Callable[[LowSubsEntry], Awaitable[bool]]
 
 
 @dataclass
@@ -185,13 +186,16 @@ class RecheckSummary:
     still_tiny: int = 0
     failed: int = 0
     not_due: int = 0
+    filtered: int = 0
+    lookups: int = 0
 
     def line(self, apply: bool) -> str:
         return (
             f'recheck-low-subs: checked={self.checked} '
             f'requeued={self.requeued} topic={self.topic} '
             f'still_tiny={self.still_tiny} failed={self.failed} '
-            f'not_due={self.not_due} '
+            f'not_due={self.not_due} filtered={self.filtered} '
+            f'lookups={self.lookups} '
             f'dry_run={str(not apply).lower()}'
         )
 
@@ -297,27 +301,61 @@ async def recheck_low_subs_channels(
     recheck_after_days: float,
     limit: int | None,
     concurrency: int,
+    migration_filter: MigrationFilterFn | None = None,
 ) -> RecheckSummary:
     '''Re-check the channels parked in ``low_subs`` that are due, and
     in *apply* mode move those that are no longer tiny back into their
-    tier. In dry-run nothing is written.'''
-    if limit is not None:
-        n: int = limit
-    else:
-        counts: dict[ChannelState, int] = await queue.count_by_state()
-        n = counts.get(ChannelState.LOW_SUBS, 0)
-    pairs: list[tuple[str, dict[str, Any]]] = await queue.top_parked(
-        ChannelState.LOW_SUBS,
-        n,
-        checked_before=(
-            now - recheck_after_days * SECONDS_PER_DAY
-        ),
-    )
-    entries: list[LowSubsEntry] = parse_low_subs_entries(pairs)
-    due: list[LowSubsEntry] = entries
+    tier. In dry-run nothing is written.
+
+    When *migration_filter* is supplied, entries are streamed in
+    priority order and the filter decides whether each may be checked;
+    excluded entries stay parked and are counted in ``filtered``.
+    '''
     summary: RecheckSummary = RecheckSummary()
-    if limit is None:
-        summary.not_due = max(n - len(entries), 0)
+    if migration_filter is None:
+        if limit is not None:
+            n: int = limit
+        else:
+            counts: dict[ChannelState, int] = await queue.count_by_state()
+            n = counts.get(ChannelState.LOW_SUBS, 0)
+        pairs: list[tuple[str, dict[str, Any]]] = await queue.top_parked(
+            ChannelState.LOW_SUBS,
+            n,
+            checked_before=(
+                now - recheck_after_days * SECONDS_PER_DAY
+            ),
+        )
+        entries: list[LowSubsEntry] = parse_low_subs_entries(pairs)
+        due: list[LowSubsEntry] = entries
+        if limit is None:
+            summary.not_due = max(n - len(entries), 0)
+    else:
+        all_pairs: list[tuple[str, dict[str, Any]]] = [
+            pair async for pair in queue.iter_parked(
+                ChannelState.LOW_SUBS,
+            )
+        ]
+        all_entries: list[LowSubsEntry] = parse_low_subs_entries(
+            all_pairs,
+        )
+        ordered, skipped = select_due(
+            all_entries,
+            now=now,
+            recheck_after_days=recheck_after_days,
+            limit=None,
+        )
+        if limit is None:
+            summary.not_due = skipped
+        due = []
+        entry: LowSubsEntry
+        for entry in ordered:
+            if limit is not None and len(due) >= limit:
+                break
+            summary.lookups += 1
+            if await migration_filter(entry):
+                due.append(entry)
+            else:
+                summary.filtered += 1
     semaphore: asyncio.Semaphore = asyncio.Semaphore(max(concurrency, 1))
 
     async def run(entry: LowSubsEntry) -> None:

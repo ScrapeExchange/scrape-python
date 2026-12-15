@@ -254,6 +254,78 @@ class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
                 snapshot[key] = (kind, await self.redis.dump(key))
         return snapshot
 
+    async def test_filter_before_limit(self) -> None:
+        '''Excluded entries are skipped and counted; an eligible entry
+        behind them is still checked.'''
+        await self._park('UCa', subs='80', checked_at=NOW - 40 * DAY)
+        await self._park('UCb', subs='70', checked_at=NOW - 41 * DAY)
+        await self._park('UCc', subs='10', checked_at=NOW - 42 * DAY)
+        self.fresh['subs'] = 60
+        seen: list[str] = []
+
+        async def migration_filter(entry: LowSubsEntry) -> bool:
+            seen.append(entry.channel_id)
+            return entry.subscriber_count is not None and (
+                entry.subscriber_count < 75
+            )
+
+        summary: RecheckSummary = await recheck_low_subs_channels(
+            self.queue, _settings(), self.browse,
+            apply=True, now=NOW, recheck_after_days=30,
+            limit=1, concurrency=1,
+            migration_filter=migration_filter,
+        )
+        self.assertEqual(summary.lookups, 2)
+        self.assertEqual(summary.filtered, 1)
+        self.assertEqual(summary.checked, 1)
+        self.assertIsNotNone(self.browse.await_args)
+        assert self.browse.await_args is not None
+        self.assertEqual(self.browse.await_args.args, ('UCb',))
+
+    async def test_all_filtered_batch_makes_no_mutations(self) -> None:
+        await self._park('UCa', subs='80', checked_at=NOW - 40 * DAY)
+        before: dict[str, object] = await self._snapshot()
+        seen: list[str] = []
+
+        async def migration_filter(entry: LowSubsEntry) -> bool:
+            seen.append(entry.channel_id)
+            return False
+
+        summary: RecheckSummary = await recheck_low_subs_channels(
+            self.queue, _settings(), self.browse,
+            apply=False, now=NOW, recheck_after_days=30,
+            limit=None, concurrency=1,
+            migration_filter=migration_filter,
+        )
+        self.assertEqual(summary.checked, 0)
+        self.assertEqual(summary.filtered, 1)
+        self.assertEqual(summary.lookups, 1)
+        self.browse.assert_not_awaited()
+        self.assertEqual(await self._snapshot(), before)
+        self.assertIn('filtered=1', summary.line(False))
+        self.assertIn('lookups=1', summary.line(False))
+
+    async def test_due_cutoff_applies_before_filter(self) -> None:
+        await self._park(
+            'UCrecent', subs='80', checked_at=NOW - 10.0,
+        )
+        await self._park('UCdue', subs='80', checked_at=NOW - 40 * DAY)
+        seen: list[str] = []
+
+        async def migration_filter(entry: LowSubsEntry) -> bool:
+            seen.append(entry.channel_id)
+            return True
+
+        summary: RecheckSummary = await recheck_low_subs_channels(
+            self.queue, _settings(), self.browse,
+            apply=False, now=NOW, recheck_after_days=30,
+            limit=None, concurrency=1,
+            migration_filter=migration_filter,
+        )
+        self.assertEqual(seen, ['UCdue'])
+        self.assertEqual(summary.not_due, 1)
+        self.assertEqual(summary.lookups, 1)
+
     async def test_grown_channel_requeued(self) -> None:
         member: str = await self._park('UCa')
         self.fresh['subs'] = 150
@@ -340,5 +412,6 @@ class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             summary.line(apply=False),
             'recheck-low-subs: checked=2 requeued=1 topic=0 '
-            'still_tiny=1 failed=0 not_due=0 dry_run=true',
+            'still_tiny=1 failed=0 not_due=0 filtered=0 lookups=0 '
+            'dry_run=true',
         )

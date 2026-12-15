@@ -38,6 +38,7 @@ from scrape_exchange.backlog_channel_queue import (
     ChannelServerUnavailable,
     ChannelStoreFull,
 )
+from scrape_exchange.brotli import brotli_read_async
 from scrape_exchange.channel_list_parsing import (
     dedupe_preserving_case,
     parse_channel_handle,
@@ -148,6 +149,7 @@ from scrape_exchange.youtube.privacy import (
 )
 from scrape_exchange.youtube.rescrape import (
     MigrationResult,
+    below_rescrape_floor,
     check_channel_migration,
     is_numbered_volume_url,
     needs_migration_check,
@@ -1186,6 +1188,51 @@ async def _run_low_subs_recheck(settings: ChannelSettings) -> int:
     )
     proxies: list[str] = list(settings.proxies or [])
     counter: itertools.count = itertools.count()
+    exchange_client: ExchangeClient | None = None
+    migration_filter: Callable[[Any], Awaitable[bool]] | None = None
+    if settings.youtube_rescrape_min_subscribers > 0:
+        setup_client: ExchangeClient
+        try:
+            setup_client = await ExchangeClient.setup(
+                api_key_id=settings.api_key_id or '',
+                api_key_secret=settings.api_key_secret or '',
+                exchange_url=settings.exchange_url,
+            )
+        except Exception as exc:  # noqa: BLE001 - startup failure
+            logging.error(
+                'Rescrape gate requires an authenticated Exchange '
+                'client: %s', exc,
+            )
+            return 1
+        exchange_client = setup_client
+        if not setup_client.authenticated_username:
+            logging.error(
+                'Rescrape gate requires an authenticated Exchange '
+                'account; configure the API credentials or disable '
+                'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS',
+            )
+            await setup_client.aclose()
+            exchange_client = None
+            return 1
+
+        async def gate_filter(entry: Any) -> bool:
+            floor: int = settings.youtube_rescrape_min_subscribers
+            count: int | None = parse_count(entry.subscriber_count)
+            if not below_rescrape_floor(count, floor):
+                return True
+            result: MigrationResult = await check_channel_migration(
+                setup_client,
+                redis_client,
+                entry.channel_id,
+                scraper='channel_scraper',
+                write_cache=bool(settings.recheck_apply),
+            )
+            if result.outcome == 'migrated':
+                return True
+            record_rescrape_outcome('channel_scraper', 'deferred')
+            return False
+
+        migration_filter = gate_filter
 
     async def browse(channel_id: str) -> BrowseResult:
         proxy: str | None = (
@@ -1195,14 +1242,19 @@ async def _run_low_subs_recheck(settings: ChannelSettings) -> int:
         data: dict = await tabs.browse_channel()
         return BrowseResult(data=data, is_topic=bool(tabs.is_topic))
 
-    summary: RecheckSummary = await recheck_low_subs_channels(
-        queue, settings, browse,
-        apply=settings.recheck_apply,
-        now=time.time(),
-        recheck_after_days=settings.recheck_after_days,
-        limit=settings.recheck_limit,
-        concurrency=max(settings.channel_concurrency, 1),
-    )
+    try:
+        summary: RecheckSummary = await recheck_low_subs_channels(
+            queue, settings, browse,
+            apply=settings.recheck_apply,
+            now=time.time(),
+            recheck_after_days=settings.recheck_after_days,
+            limit=settings.recheck_limit,
+            concurrency=max(settings.channel_concurrency, 1),
+            migration_filter=migration_filter,
+        )
+    finally:
+        if exchange_client is not None:
+            await exchange_client.aclose()
     sys.stdout.write(f'{summary.line(settings.recheck_apply)}\n')
     return 0
 
@@ -4505,6 +4557,79 @@ async def _do_scrape_channel_to_disk_typed(
     return channel
 
 
+async def _local_subscribers(
+    fm: AssetFileManagement, channel_id: str,
+) -> int | None:
+    '''The subscriber count in the newest readable saved record for
+    *channel_id*, including the ``.low_subs`` variant and uploaded
+    copies. A record whose ``channel_id`` does not match is ignored.'''
+    filename: str = get_channel_filename(channel_id)
+    names: tuple[str, ...] = (
+        filename, f'{filename}{LOW_SUBS_SUFFIX}',
+    )
+    candidates: list[tuple[float, Path]] = []
+    name: str
+    for candidate_name in names:
+        for directory in (fm.base_dir, fm.uploaded_dir):
+            name = candidate_name
+            path: Path = fm.resolve_path(directory, name)
+            try:
+                if not path.is_file():
+                    continue
+                mtime: float = path.stat().st_mtime
+            except OSError:
+                continue
+            candidates.append((mtime, path))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    mtime, path = 0.0, Path()
+    for mtime, path in candidates:
+        try:
+            data: object = await brotli_read_async(path)
+        except Exception:  # noqa: BLE001 - corrupt record is skipped
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get('channel_id') != channel_id:
+            continue
+        return parse_count(data.get('subscriber_count'))
+    return None
+
+
+async def _local_rescrape_defers(
+    settings: ChannelSettings,
+    fm: AssetFileManagement,
+    channel_id: str,
+    creator_map_backend: CreatorMap,
+    exchange_client: ExchangeClient | None,
+) -> bool:
+    '''True when the local list worker must skip *channel_id* for this
+    run because its saved record is small and not yet migrated.'''
+    floor: int = settings.youtube_rescrape_min_subscribers
+    if floor <= 0:
+        return False
+    count: int | None = await _local_subscribers(fm, channel_id)
+    if not below_rescrape_floor(count, floor):
+        return False
+    result: MigrationResult = await check_channel_migration(
+        exchange_client,
+        getattr(creator_map_backend, 'redis_client', None),
+        channel_id,
+        scraper='channel_scraper',
+    )
+    if result.outcome == 'migrated':
+        return False
+    record_rescrape_outcome('channel_scraper', 'deferred')
+    logging.info(
+        'Deferred local small channel until its record is migrated',
+        extra={
+            'channel_id': channel_id,
+            'subscriber_count': str(count),
+            'migration_outcome': result.outcome,
+        },
+    )
+    return True
+
+
 async def scrape_channel(
     settings: ChannelSettings,
     fm: AssetFileManagement,
@@ -4542,6 +4667,11 @@ async def scrape_channel(
 
     if await _skip_due_to_existing_state(
         fm, filename, base_path, extra,
+    ):
+        return False
+
+    if await _local_rescrape_defers(
+        settings, fm, channel_id, creator_map_backend, exchange_client,
     ):
         return False
 

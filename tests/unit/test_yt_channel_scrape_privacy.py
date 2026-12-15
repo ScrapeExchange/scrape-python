@@ -275,5 +275,158 @@ class TestScrapeOneTooSmall(ScrapePhaseTestCase):
         )
 
 
+class TestLocalSubscribers(unittest.IsolatedAsyncioTestCase):
+    '''Newest readable saved channel record wins for the local list
+    worker; the .low_subs and uploaded copies are included.'''
+
+    async def asyncSetUp(self) -> None:
+        self.tmp: tempfile.TemporaryDirectory = (
+            tempfile.TemporaryDirectory()
+        )
+        self.addCleanup(self.tmp.cleanup)
+        self.fm: AssetFileManagement = AssetFileManagement(self.tmp.name)
+
+    async def _write(
+        self,
+        filename: str,
+        count: str | int | None,
+        *,
+        mtime: float,
+        uploaded: bool = False,
+        channel_id: str = CHANNEL_ID,
+    ) -> Path:
+        import shutil
+        import os
+        record: dict[str, object] = {'channel_id': channel_id}
+        if count is not None:
+            record['subscriber_count'] = str(count)
+        await self.fm.write_file(filename, record)
+        source: Path = self.fm.resolve_path(self.fm.base_dir, filename)
+        if uploaded:
+            dest: Path = self.fm.uploaded_dir / filename
+            shutil.copyfile(source, dest)
+            source.unlink()
+            path: Path = dest
+        else:
+            path = source
+        os.utime(path, (mtime, mtime))
+        return path
+
+    async def test_missing_record_returns_none(self) -> None:
+        from tools.yt_channel_scrape import _local_subscribers
+
+        self.assertIsNone(
+            await _local_subscribers(self.fm, CHANNEL_ID),
+        )
+
+    async def test_newest_record_wins_across_variants(self) -> None:
+        from tools.yt_channel_scrape import (
+            _local_subscribers,
+            get_channel_filename,
+        )
+
+        filename: str = get_channel_filename(CHANNEL_ID)
+        await self._write(filename, '500', mtime=1000.0)
+        await self._write(filename, '300', mtime=2000.0, uploaded=True)
+        await self._write(
+            f'{filename}.low_subs', '900', mtime=1500.0,
+        )
+        self.assertEqual(
+            await _local_subscribers(self.fm, CHANNEL_ID), 300,
+        )
+
+    async def test_corrupt_and_mismatched_records_are_skipped(self) -> None:
+        from tools.yt_channel_scrape import (
+            _local_subscribers,
+            get_channel_filename,
+        )
+
+        filename: str = get_channel_filename(CHANNEL_ID)
+        await self._write(filename, '500', mtime=1000.0)
+        import os
+        from scrape_exchange.brotli import brotli_write_async
+        mismatch: Path = self.fm.uploaded_dir / filename
+        await brotli_write_async(
+            mismatch,
+            {'channel_id': 'UCother', 'subscriber_count': '700'},
+        )
+        os.utime(mismatch, (3000.0, 3000.0))
+        corrupt: Path = self.fm.resolve_path(
+            self.fm.base_dir, f'{filename}.low_subs',
+        )
+        corrupt.write_bytes(b'not brotli')
+        os.utime(corrupt, (4000.0, 4000.0))
+        self.assertEqual(
+            await _local_subscribers(self.fm, CHANNEL_ID), 500,
+        )
+
+    async def test_newest_record_with_unknown_count_returns_none(
+        self,
+    ) -> None:
+        from tools.yt_channel_scrape import (
+            _local_subscribers,
+            get_channel_filename,
+        )
+
+        filename: str = get_channel_filename(CHANNEL_ID)
+        await self._write(filename, '500', mtime=1000.0)
+        await self._write(filename, None, mtime=2000.0, uploaded=True)
+        self.assertIsNone(
+            await _local_subscribers(self.fm, CHANNEL_ID),
+        )
+
+    async def test_local_gate_disabled_does_no_reads(self) -> None:
+        from tools.yt_channel_scrape import _local_rescrape_defers
+
+        settings = _mock_settings()
+        settings.youtube_rescrape_min_subscribers = 0
+        with patch(
+            'tools.yt_channel_scrape._local_subscribers',
+            new_callable=AsyncMock,
+        ) as local:
+            self.assertFalse(
+                await _local_rescrape_defers(
+                    settings, self.fm, CHANNEL_ID, AsyncMock(), None,
+                ),
+            )
+        local.assert_not_awaited()
+
+    async def test_local_small_channel_defers_until_migrated(self) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import (
+            _local_rescrape_defers,
+            get_channel_filename,
+        )
+
+        await self._write(
+            get_channel_filename(CHANNEL_ID), '55', mtime=1000.0,
+        )
+        settings = _mock_settings()
+        settings.youtube_rescrape_min_subscribers = 100000
+        with patch(
+            'tools.yt_channel_scrape.check_channel_migration',
+            new_callable=AsyncMock,
+            return_value=MigrationResult(outcome='not_migrated'),
+        ) as migration:
+            self.assertTrue(
+                await _local_rescrape_defers(
+                    settings, self.fm, CHANNEL_ID, AsyncMock(),
+                    MagicMock(),
+                ),
+            )
+        migration.assert_awaited_once()
+        with patch(
+            'tools.yt_channel_scrape.check_channel_migration',
+            new_callable=AsyncMock,
+            return_value=MigrationResult(outcome='migrated'),
+        ):
+            self.assertFalse(
+                await _local_rescrape_defers(
+                    settings, self.fm, CHANNEL_ID, AsyncMock(),
+                    MagicMock(),
+                ),
+            )
+
+
 if __name__ == '__main__':
     unittest.main()
