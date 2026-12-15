@@ -415,6 +415,24 @@ class TestSpawnChildrenEnv(unittest.TestCase):
             )
             self.assertNotIn('CHANNEL_PROXY_FILES', child_env)
 
+    def test_rescrape_settings_inherited(self) -> None:
+        config: SupervisorConfig = self._make_config()
+        pool: list[str] = ['http://a', 'http://b']
+        with patch.dict(os.environ, {
+            'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS': '100000',
+            'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS': '120',
+        }):
+            envs: list[dict[str, str]] = self._capture_envs(
+                config, [pool, pool],
+            )
+        for child_env in envs:
+            self.assertEqual(
+                child_env['YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS'], '100000',
+            )
+            self.assertEqual(
+                child_env['YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS'], '120',
+            )
+
     def test_dev_stdout_log_file_is_not_suffixed(self) -> None:
         '''
         ``/dev/stdout`` is a stream target; suffixing it would

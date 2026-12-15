@@ -156,6 +156,35 @@ class YouTubeScraperSettings(YouTubeVideoAgeSettings, ScraperSettings):
             'this factor.'
         ),
     )
+    youtube_rescrape_min_subscribers: int = Field(
+        default=0,
+        ge=0,
+        validation_alias=AliasChoices(
+            'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS',
+            'youtube_rescrape_min_subscribers',
+        ),
+        description=(
+            'Temporarily skip YouTube calls for previously scraped '
+            'channels whose last measured subscriber count is below '
+            'this value until the scraper account\'s copy has moved to '
+            'a numbered storage volume. 0 disables the gate (for '
+            'example 100000).'
+        ),
+    )
+    youtube_rescrape_unknown_retry_seconds: int = Field(
+        default=900,
+        ge=1,
+        validation_alias=AliasChoices(
+            'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS',
+            'youtube_rescrape_unknown_retry_seconds',
+        ),
+        description=(
+            'Delay in seconds before retrying a channel whose '
+            'migration status could not be determined. A short retry '
+            'keeps a transient Exchange or Dragonfly outage from '
+            'hiding a channel for days.'
+        ),
+    )
     privacy_allowed_domains: str = Field(
         default='',
         validation_alias=AliasChoices(
