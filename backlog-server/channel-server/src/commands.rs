@@ -69,8 +69,12 @@ pub enum Request {
     },
     /// `CHANNEL.POP <n> <tier,tier,...>`
     Pop { n: usize, tiers: Vec<u8> },
-    /// `CHANNEL.RELEASE <id> <token>`
-    Release { id: ChannelId, token: u64 },
+    /// `CHANNEL.RELEASE <id> <token> [delay_seconds]`
+    Release {
+        id: ChannelId,
+        token: u64,
+        delay_seconds: u32,
+    },
     /// `CHANNEL.TOUCH <id> <token>`
     Touch { id: ChannelId, token: u64 },
     /// `CHANNEL.GETMETA <id>`
@@ -367,10 +371,21 @@ fn parse_pop(args: &[Vec<u8>]) -> Result<Request, String> {
 }
 
 fn parse_release(args: &[Vec<u8>]) -> Result<Request, String> {
-    arity(args, 2, "CHANNEL.RELEASE")?;
+    if args.len() != 2 && args.len() != 3 {
+        return Err(format!(
+            "CHANNEL.RELEASE expects 2 or 3 arguments, got {}",
+            args.len()
+        ));
+    }
+    let delay_seconds: u32 = if args.len() == 3 {
+        parse_u32(&args[2], "delay_seconds")?
+    } else {
+        0
+    };
     Ok(Request::Release {
         id: parse_id(&args[0])?,
         token: parse_u64(&args[1], "token")?,
+        delay_seconds,
     })
 }
 
@@ -1068,7 +1083,11 @@ impl Owner {
                 self.promote(id, tier, fields, now)
             }
             Request::Pop { n, tiers } => self.pop(n, &tiers, now),
-            Request::Release { id, token } => self.release(id, token, now),
+            Request::Release {
+                id,
+                token,
+                delay_seconds,
+            } => self.release(id, token, delay_seconds, now),
             Request::Touch { id, token } => self.touch(id, token, now),
             Request::GetMeta { id } => self.getmeta(id),
             Request::SetMeta { id, fields } => self.setmeta(id, &fields),
@@ -1468,7 +1487,13 @@ impl Owner {
         }
     }
 
-    fn release(&mut self, id: ChannelId, token: u64, now: u32) -> Value {
+    fn release(
+        &mut self,
+        id: ChannelId,
+        token: u64,
+        delay_seconds: u32,
+        now: u32,
+    ) -> Value {
         if self.leases.holder(id) != Some(token) {
             return Value::Int(0);
         }
@@ -1491,7 +1516,8 @@ impl Owner {
             };
         }
         let mut rec: Record = channel.rec;
-        rec.next_due = now;
+        let due: u32 = now.saturating_add(delay_seconds);
+        rec.next_due = due;
         rec.flags.insert(Flags::HAS_NEXT_DUE);
         rec.sched_seq = rec.sched_seq.wrapping_add(1);
         let seq: u32 = rec.sched_seq;
@@ -1502,7 +1528,7 @@ impl Owner {
             Entry::Sched {
                 tier,
                 id,
-                due: now,
+                due,
                 seq,
             },
             Entry::LeaseEnd { id },
@@ -1511,7 +1537,7 @@ impl Owner {
             Err(err) => commit_error(err),
             Ok(_) => {
                 self.leases.end(id);
-                if let Err(err) = self.schedule.add(tier, id, now, seq, now) {
+                if let Err(err) = self.schedule.add(tier, id, due, seq, now) {
                     return resp_error(err);
                 }
                 Value::Int(1)
@@ -1748,6 +1774,7 @@ impl Owner {
             (meta_key("wal_bytes"), int_value(self.store.wal_bytes())),
             (meta_key("wal_cap"), int_value(caps.wal_hard)),
             (meta_key("busy_replies"), int_value(self.busy_replies())),
+            (meta_key("delayed_release"), Value::Int(1)),
         ]
     }
 }

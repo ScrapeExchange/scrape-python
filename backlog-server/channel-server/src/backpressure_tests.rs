@@ -347,7 +347,7 @@ fn every_request_has_a_kind() {
             },
             CommandKind::Pop,
         ),
-        (Request::Release { id, token: 1 }, CommandKind::Finish),
+        (Request::Release { id, token: 1, delay_seconds: 0 }, CommandKind::Finish),
         (Request::Touch { id, token: 1 }, CommandKind::Finish),
         (Request::GetMeta { id }, CommandKind::Read),
         (

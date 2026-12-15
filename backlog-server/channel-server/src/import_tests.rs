@@ -341,6 +341,7 @@ mod tests {
                 Request::Release {
                     id: crate::id::ChannelId(raw),
                     token,
+                    delay_seconds: 0,
                 },
                 NOW,
             );
