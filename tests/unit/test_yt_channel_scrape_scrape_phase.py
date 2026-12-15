@@ -49,6 +49,8 @@ def _mock_settings() -> MagicMock:
     s.channel_privacy_subscribers = 4000
     s.channel_views_per_subscriber = 100
     s.extra_allowed_domains = frozenset()
+    s.youtube_rescrape_min_subscribers = 0
+    s.youtube_rescrape_unknown_retry_seconds = 900
     return s
 
 
@@ -766,6 +768,326 @@ class TestScrapeOne(
                 call.kwargs.get('state'),
                 ChannelState.UNRESOLVED,
             )
+
+
+class TestRescrapeGate(
+    ScrapePhaseTestCase,
+):
+
+    def _gate_settings(self, floor: int = 100000) -> MagicMock:
+        settings: MagicMock = _mock_settings()
+        settings.youtube_rescrape_min_subscribers = floor
+        return settings
+
+    def _small_meta(self) -> dict[str, str]:
+        return {
+            **_ENUMERATED,
+            'state': 'scheduled',
+            'successful_scrapes': '1',
+            'subscriber_count': '99999',
+        }
+
+    @patch(
+        'tools.yt_channel_scrape._channel_exists_on_exchange',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape._do_scrape_channel_to_disk_typed',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape.check_channel_migration',
+        new_callable=AsyncMock,
+    )
+    async def test_skip_before_exchange_and_progress(
+        self,
+        mock_migration: AsyncMock,
+        mock_scrape: AsyncMock,
+        mock_exists: AsyncMock,
+    ) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import _scrape_one_queued
+
+        mock_migration.return_value = MigrationResult(
+            outcome='not_migrated', exchange_exists=False,
+        )
+        queue: AsyncMock = _mock_queue()
+        queue.get_meta.return_value = self._small_meta()
+        queue.defer_scheduled.return_value = True
+        creator_map = AsyncMock()
+        creator_map.get.return_value = 'foo'
+        await _scrape_one_queued(
+            'UCabc00000000000000000000',
+            queue=queue,
+            settings=self._gate_settings(),
+            fm=MagicMock(),
+            creator_map_backend=creator_map,
+            http_client=MagicMock(),
+            exchange_client=MagicMock(
+                authenticated_username='account',
+                exchange_url='https://scrape.exchange',
+            ),
+        )
+        queue.defer_scheduled.assert_awaited_once()
+        delay: int = queue.defer_scheduled.await_args.kwargs['delay_seconds']
+        self.assertGreaterEqual(delay, 86400)
+        self.assertLessEqual(delay, 95040)
+        queue.get_scrape_progress.assert_not_awaited()
+        queue.set_meta.assert_not_awaited()
+        queue.update_tier.assert_not_awaited()
+        queue.mark.assert_not_awaited()
+        mock_exists.assert_not_awaited()
+        mock_scrape.assert_not_awaited()
+
+    @patch(
+        'tools.yt_channel_scrape._channel_exists_on_exchange',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape._do_scrape_channel_to_disk_typed',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape.check_channel_migration',
+        new_callable=AsyncMock,
+    )
+    async def test_unknown_uses_short_retry_delay(
+        self,
+        mock_migration: AsyncMock,
+        mock_scrape: AsyncMock,
+        mock_exists: AsyncMock,
+    ) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import _scrape_one_queued
+
+        mock_migration.return_value = MigrationResult(
+            outcome='unknown', retry_delay=7200.0,
+        )
+        queue: AsyncMock = _mock_queue()
+        queue.get_meta.return_value = self._small_meta()
+        queue.defer_scheduled.return_value = True
+        creator_map = AsyncMock()
+        creator_map.get.return_value = 'foo'
+        await _scrape_one_queued(
+            'UCabc00000000000000000000',
+            queue=queue,
+            settings=self._gate_settings(),
+            fm=MagicMock(),
+            creator_map_backend=creator_map,
+            http_client=MagicMock(),
+            exchange_client=MagicMock(
+                authenticated_username='account',
+                exchange_url='https://scrape.exchange',
+            ),
+        )
+        delay: int = queue.defer_scheduled.await_args.kwargs['delay_seconds']
+        self.assertGreaterEqual(delay, 7200)
+        mock_exists.assert_not_awaited()
+        mock_scrape.assert_not_awaited()
+
+    @patch(
+        'tools.yt_channel_scrape._channel_exists_on_exchange',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape._do_scrape_channel_to_disk_typed',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape.check_channel_migration',
+        new_callable=AsyncMock,
+    )
+    async def test_migrated_api_match_reuses_existence(
+        self,
+        mock_migration: AsyncMock,
+        mock_scrape: AsyncMock,
+        mock_exists: AsyncMock,
+    ) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import _scrape_one_queued
+
+        mock_migration.return_value = MigrationResult(
+            outcome='migrated', exchange_exists=True,
+        )
+        mock_scrape.return_value = _mock_channel(
+            subscriber_count=1_000_000,
+        )
+        queue: AsyncMock = _mock_queue()
+        queue.get_meta.return_value = self._small_meta()
+        creator_map = AsyncMock()
+        creator_map.get.return_value = 'foo'
+        await _scrape_one_queued(
+            'UCabc00000000000000000000',
+            queue=queue,
+            settings=self._gate_settings(),
+            fm=MagicMock(),
+            creator_map_backend=creator_map,
+            http_client=MagicMock(),
+            exchange_client=MagicMock(
+                authenticated_username='account',
+                exchange_url='https://scrape.exchange',
+            ),
+        )
+        mock_exists.assert_not_awaited()
+        mock_scrape.assert_awaited_once()
+        queue.get_scrape_progress.assert_awaited_once()
+
+    @patch(
+        'tools.yt_channel_scrape._channel_exists_on_exchange',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape._do_scrape_channel_to_disk_typed',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape._worker_sleep',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape.check_channel_migration',
+        new_callable=AsyncMock,
+    )
+    async def test_deferral_errors_never_mark_unavailable(
+        self,
+        mock_migration: AsyncMock,
+        mock_sleep: AsyncMock,
+        mock_scrape: AsyncMock,
+        mock_exists: AsyncMock,
+    ) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import _scrape_one_queued
+
+        mock_migration.return_value = MigrationResult(
+            outcome='not_migrated',
+        )
+        queue: AsyncMock = _mock_queue()
+        queue.get_meta.return_value = self._small_meta()
+        queue.defer_scheduled.side_effect = RuntimeError('redis down')
+        queue.requeue_interrupted.return_value = True
+        creator_map = AsyncMock()
+        creator_map.get.return_value = 'foo'
+        await _scrape_one_queued(
+            'UCabc00000000000000000000',
+            queue=queue,
+            settings=self._gate_settings(),
+            fm=MagicMock(),
+            creator_map_backend=creator_map,
+            http_client=MagicMock(),
+            exchange_client=MagicMock(
+                authenticated_username='account',
+                exchange_url='https://scrape.exchange',
+            ),
+        )
+        queue.mark_soft_unavailable.assert_not_awaited()
+        queue.requeue_interrupted.assert_awaited_once()
+        mock_sleep.assert_awaited_once()
+        mock_scrape.assert_not_awaited()
+
+    @patch(
+        'tools.yt_channel_scrape.check_channel_migration',
+        new_callable=AsyncMock,
+    )
+    async def test_stale_deferral_is_counted_not_requeued(
+        self,
+        mock_migration: AsyncMock,
+    ) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import _scrape_one_queued
+
+        mock_migration.return_value = MigrationResult(
+            outcome='not_migrated',
+        )
+        queue: AsyncMock = _mock_queue()
+        queue.get_meta.return_value = self._small_meta()
+        queue.defer_scheduled.return_value = False
+        creator_map = AsyncMock()
+        creator_map.get.return_value = 'foo'
+        await _scrape_one_queued(
+            'UCabc00000000000000000000',
+            queue=queue,
+            settings=self._gate_settings(),
+            fm=MagicMock(),
+            creator_map_backend=creator_map,
+            http_client=MagicMock(),
+            exchange_client=MagicMock(
+                authenticated_username='account',
+                exchange_url='https://scrape.exchange',
+            ),
+        )
+        queue.mark_soft_unavailable.assert_not_awaited()
+        queue.requeue_interrupted.assert_not_awaited()
+
+    @patch(
+        'tools.yt_channel_scrape.check_channel_migration',
+        new_callable=AsyncMock,
+    )
+    async def test_cancellation_propagates(
+        self,
+        mock_migration: AsyncMock,
+    ) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import _scrape_one_queued
+
+        mock_migration.return_value = MigrationResult(
+            outcome='not_migrated',
+        )
+        queue: AsyncMock = _mock_queue()
+        queue.get_meta.return_value = self._small_meta()
+        queue.defer_scheduled.side_effect = asyncio.CancelledError()
+        creator_map = AsyncMock()
+        creator_map.get.return_value = 'foo'
+        with self.assertRaises(asyncio.CancelledError):
+            await _scrape_one_queued(
+                'UCabc00000000000000000000',
+                queue=queue,
+                settings=self._gate_settings(),
+                fm=MagicMock(),
+                creator_map_backend=creator_map,
+                http_client=MagicMock(),
+                exchange_client=MagicMock(
+                    authenticated_username='account',
+                    exchange_url='https://scrape.exchange',
+                ),
+            )
+        queue.mark_soft_unavailable.assert_not_awaited()
+
+    def test_startup_requires_authenticated_account(self) -> None:
+        from tools.yt_channel_scrape import _validate_rescrape_startup
+
+        settings: MagicMock = self._gate_settings()
+        with self.assertRaises(SystemExit):
+            _validate_rescrape_startup(settings, None)
+        with self.assertRaises(SystemExit):
+            _validate_rescrape_startup(
+                settings, MagicMock(authenticated_username=None),
+            )
+        _validate_rescrape_startup(
+            settings, MagicMock(authenticated_username='account'),
+        )
+        settings.youtube_rescrape_min_subscribers = 0
+        _validate_rescrape_startup(settings, None)
+
+    async def test_startup_refuses_unsupported_server(self) -> None:
+        from scrape_exchange.channel_scrape_queue import (
+            DelayedReleaseUnsupported,
+        )
+        from tools.yt_channel_scrape import (
+            _validate_rescrape_server_capability,
+        )
+
+        queue: AsyncMock = AsyncMock()
+        queue.require_delayed_release.side_effect = (
+            DelayedReleaseUnsupported('old server')
+        )
+        with self.assertRaises(SystemExit):
+            await _validate_rescrape_server_capability(
+                queue, self._gate_settings(),
+            )
+        settings: MagicMock = self._gate_settings()
+        settings.youtube_rescrape_min_subscribers = 0
+        await _validate_rescrape_server_capability(queue, settings)
+        self.assertEqual(queue.require_delayed_release.await_count, 1)
 
 
 class TestScrapeWorkers(

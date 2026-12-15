@@ -14,7 +14,9 @@ import asyncio
 import itertools
 import json
 import logging
+import math
 import os
+import random
 import re
 import resource
 import shutil
@@ -48,11 +50,13 @@ from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
     ChannelState,
+    DelayedReleaseUnsupported,
     RedisChannelScrapeQueue,
     channel_queue_from_settings,
     parse_channel_priority_queues,
     parse_channel_priority_weights,
 )
+from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.creator_map import (
     CreatorMap,
     FileCreatorMap,
@@ -141,6 +145,13 @@ from scrape_exchange.youtube.privacy import (
     is_topic_channel_title,
     mask_channel,
     parse_count,
+)
+from scrape_exchange.youtube.rescrape import (
+    MigrationResult,
+    check_channel_migration,
+    is_numbered_volume_url,
+    needs_migration_check,
+    record_rescrape_outcome,
 )
 from scrape_exchange.youtube.settings import (
     DEFAULT_CHANNEL_MIN_SUBSCRIBERS,
@@ -837,6 +848,129 @@ def _build_channel_queue(
     )
 
 
+async def _validate_rescrape_server_capability(
+    queue: ChannelScrapeQueue, settings: ChannelSettings,
+) -> None:
+    '''Refuse to start claiming when the gate needs a capability the
+    configured queue backend cannot verify.'''
+    if settings.youtube_rescrape_min_subscribers <= 0:
+        return
+    try:
+        await queue.require_delayed_release()
+    except DelayedReleaseUnsupported as exc:
+        logging.critical(
+            'Rescrape gate cannot start claiming: %s',
+            exc,
+        )
+        raise SystemExit(1) from exc
+
+
+def _validate_rescrape_startup(
+    settings: ChannelSettings, client: ExchangeClient | None,
+) -> None:
+    '''Refuse to start with the gate enabled and no authenticated
+    Exchange account.'''
+    if settings.youtube_rescrape_min_subscribers <= 0:
+        return
+    username: str | None = (
+        client.authenticated_username if client is not None else None
+    )
+    if not username:
+        logging.critical(
+            'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS is enabled but the '
+            'channel worker has no authenticated Exchange account; '
+            'configure the API credentials or disable the gate',
+        )
+        raise SystemExit(1)
+
+
+def _unknown_migration_delay(
+    settings: ChannelSettings,
+    retry_delay: float | None = None,
+) -> int:
+    '''Short jittered retry for an unknown migration result.
+
+    The base setting is jittered by up to 10% and any longer API
+    Retry-After delay is respected.
+    '''
+    base: int = max(1, int(settings.youtube_rescrape_unknown_retry_seconds))
+    delay: float = base + base * 0.1 * random.random()
+    if retry_delay is not None and retry_delay > delay:
+        delay = float(retry_delay)
+    return max(1, int(math.ceil(delay)))
+
+
+async def _defer_small_channel(
+    queue: ChannelScrapeQueue,
+    channel_id: str,
+    *,
+    delay_seconds: int,
+    forced: bool,
+    worker_index: int,
+    settings: ChannelSettings,
+) -> None:
+    '''Return a popped small channel to the queue; never raises a
+    scheduling error into the generic scrape failure path.'''
+    try:
+        deferred: bool = await queue.defer_scheduled(
+            channel_id, delay_seconds=int(delay_seconds),
+        )
+    except asyncio.CancelledError:
+        raise
+    except DelayedReleaseUnsupported:
+        raise
+    except Exception as exc:  # noqa: BLE001 - isolated scheduling error
+        record_rescrape_outcome('channel_scraper', 'defer_error')
+        logging.warning(
+            'Could not defer small channel; recovering queue state',
+            exc_info=exc,
+            extra={
+                'channel_id': channel_id,
+                'worker_index': worker_index,
+                'delay_seconds': delay_seconds,
+            },
+        )
+        try:
+            await asyncio.shield(
+                queue.requeue_interrupted(channel_id, now=time.time()),
+            )
+        except Exception:  # noqa: BLE001 - alert and keep working
+            logging.critical(
+                'Could not recover interrupted channel after defer '
+                'failure; reconcile manually',
+                exc_info=True,
+                extra={
+                    'channel_id': channel_id,
+                    'worker_index': worker_index,
+                },
+            )
+            record_rescrape_outcome('channel_scraper', 'recovery_failed')
+        await _worker_sleep(
+            max(1.0, float(settings.channel_queue_idle_poll_seconds)),
+            worker_index=worker_index,
+        )
+        return
+    if not deferred:
+        record_rescrape_outcome('channel_scraper', 'stale')
+        logging.info(
+            'Small channel deferral left alone (stale claim or state '
+            'changed)',
+            extra={'channel_id': channel_id, 'worker_index': worker_index},
+        )
+        return
+    record_rescrape_outcome('channel_scraper', 'deferred')
+    if forced:
+        record_rescrape_outcome('channel_scraper', 'forced_deferred')
+        logging.info(
+            'Deferred forced scrape request for small channel',
+            extra={
+                'channel_id': channel_id,
+                'worker_index': worker_index,
+                'delay_seconds': delay_seconds,
+            },
+        )
+
+
 async def _run_worker(
     ctx: ScraperRunContext,
 ) -> None:
@@ -847,6 +981,7 @@ async def _run_worker(
     '''
 
     settings: ChannelSettings = ctx.settings
+    _validate_rescrape_startup(settings, ctx.client)
 
     _: int
     _hard: int
@@ -889,8 +1024,11 @@ async def _run_worker(
         redis_client: aioredis.Redis = (
             creator_map_backend.redis_client
         )
-        channel_queue: RedisChannelScrapeQueue = (
+        channel_queue: ChannelScrapeQueue = (
             _build_channel_queue(settings, redis_client)
+        )
+        await _validate_rescrape_server_capability(
+            channel_queue, settings,
         )
 
     if not settings.proxies:
@@ -953,6 +1091,7 @@ async def _run_worker(
                             shutdown_event=shutdown_event,
                             http_client=http_client,
                             name_map=name_map_backend,
+                            exchange_client=ctx.client,
                         ),
                     )
                 )
@@ -995,6 +1134,7 @@ async def _run_worker(
                     shutdown_event=shutdown_event,
                     http_client=http_client,
                     name_map=name_map_backend,
+                    exchange_client=ctx.client,
                 )
         finally:
             await http_client.aclose()
@@ -1002,6 +1142,7 @@ async def _run_worker(
         await scrape_channels(
             settings, fm, creator_map_backend,
             identity_store,
+            exchange_client=ctx.client,
         )
 
 
@@ -1106,6 +1247,8 @@ async def scrape_channels(
     fm: AssetFileManagement,
     creator_map_backend: CreatorMap,
     identity_store: ChannelIdentityStore,
+    *,
+    exchange_client: ExchangeClient | None = None,
 ) -> None:
 
     uploaded_handles: set[str] = _load_uploaded_channel_handles(
@@ -1181,6 +1324,7 @@ async def scrape_channels(
                 failed: bool = await scrape_channel(
                     settings, fm,
                     channel_id, creator_map_backend,
+                    exchange_client=exchange_client,
                 )
                 if failed:
                     errors += 1
@@ -1563,6 +1707,7 @@ async def _queue_driven_loop(
     shutdown_event: asyncio.Event,
     http_client: httpx.AsyncClient,
     name_map: NameMap | None = None,
+    exchange_client: ExchangeClient | None = None,
 ) -> None:
     '''Queue-driven main loop.
 
@@ -1600,6 +1745,7 @@ async def _queue_driven_loop(
                 shutdown_event=shutdown_event,
                 active_started_at=active_started_at,
                 record_completed=record_completed,
+                exchange_client=exchange_client,
             ),
         )
         for index in range(worker_count)
@@ -1866,10 +2012,23 @@ async def _scrape_scheduled_worker(
     record_completed: Callable[[], None],
     identity: ChannelIdentityStore | None = None,
     name_map: NameMap | None = None,
+    exchange_client: ExchangeClient | None = None,
 ) -> None:
     '''Continuously claim and scrape scheduled channel IDs.'''
     while not shutdown_event.is_set():
         Watchdog.get().touch_work()
+        if settings.youtube_rescrape_min_subscribers > 0:
+            try:
+                await queue.require_delayed_release()
+            except DelayedReleaseUnsupported as exc:
+                logging.critical(
+                    'Rescrape gate stopped claiming: %s', exc,
+                )
+                record_rescrape_outcome(
+                    'channel_scraper', 'unsupported_server',
+                )
+                shutdown_event.set()
+                return
         try:
             ids: list[str] = await queue.pop_scheduled(
                 1,
@@ -1921,6 +2080,7 @@ async def _scrape_scheduled_worker(
                 identity=identity,
                 name_map=name_map,
                 worker_index=worker_index,
+                exchange_client=exchange_client,
             )
         except asyncio.CancelledError:
             # Shutdown: the popped channel is in no scheduled tier until
@@ -1929,6 +2089,16 @@ async def _scrape_scheduled_worker(
                 _requeue_interrupted(queue, channel_id),
             )
             raise
+        except DelayedReleaseUnsupported as exc:
+            logging.critical(
+                'Delayed release rejected by channel-server; '
+                'stopping claims: %s', exc,
+            )
+            record_rescrape_outcome(
+                'channel_scraper', 'unsupported_server',
+            )
+            shutdown_event.set()
+            return
         except ChannelServerUnavailable:
             # Do not re-send a mutating command. The lease expires and
             # another worker (or this one after reconnecting) retries.
@@ -2523,6 +2693,7 @@ async def _scrape_one_queued(
     identity: ChannelIdentityStore | None = None,
     name_map: NameMap | None = None,
     worker_index: int = 0,
+    exchange_client: ExchangeClient | None = None,
 ) -> None:
     '''Scrape a single channel_id popped from the
     scheduled queue.
@@ -2544,29 +2715,57 @@ async def _scrape_one_queued(
     )
     if force_mode not in ('full', 'metadata'):
         force_mode = None
+    migrated_existence: bool | None = None
+    if needs_migration_check(
+        meta, floor=settings.youtube_rescrape_min_subscribers,
+    ):
+        result: MigrationResult = await check_channel_migration(
+            exchange_client,
+            getattr(creator_map_backend, 'redis_client', None),
+            channel_id,
+            scraper='channel_scraper',
+        )
+        if result.outcome != 'migrated':
+            if result.outcome == 'not_migrated':
+                delay_seconds: int = random.randint(86400, 95040)
+            else:
+                delay_seconds = _unknown_migration_delay(
+                    settings, result.retry_delay,
+                )
+            await _defer_small_channel(
+                queue,
+                channel_id,
+                delay_seconds=delay_seconds,
+                forced=force_mode is not None,
+                worker_index=worker_index,
+                settings=settings,
+            )
+            return
+        migrated_existence = result.exchange_exists
     # Optional: a display label only. A missing handle is a non-event —
     # the scrape keys on channel_id.
     handle: str | None = (
         await creator_map_backend.get(channel_id)
     )
     filename: str = get_channel_filename(channel_id)
-    try:
-        existence: bool | None = (
-            await _channel_exists_on_exchange(
+    if migrated_existence is True:
+        existence: bool | None = True
+    else:
+        try:
+            existence = await _channel_exists_on_exchange(
                 http_client, settings.exchange_url, channel_id,
             )
-        )
-    except Exception:
-        logging.warning(
-            'existence check raised unexpectedly; '
-            'falling back to unknown channel status',
-            exc_info=True,
-            extra={'channel_id': channel_id},
-        )
-        CHANNEL_EXCHANGE_EXISTENCE_CHECK.labels(
-            outcome='error',
-        ).inc()
-        existence = None
+        except Exception:
+            logging.warning(
+                'existence check raised unexpectedly; '
+                'falling back to unknown channel status',
+                exc_info=True,
+                extra={'channel_id': channel_id},
+            )
+            CHANNEL_EXCHANGE_EXISTENCE_CHECK.labels(
+                outcome='error',
+            ).inc()
+            existence = None
     progress: ChannelScrapeProgress = await queue.get_scrape_progress(
         channel_id, existing=existence is True,
     )
@@ -4311,6 +4510,8 @@ async def scrape_channel(
     fm: AssetFileManagement,
     channel_id: str,
     creator_map_backend: CreatorMap,
+    *,
+    exchange_client: ExchangeClient | None = None,
 ) -> bool:
     '''
     Scrapes a single YouTube channel and stores it on disk.

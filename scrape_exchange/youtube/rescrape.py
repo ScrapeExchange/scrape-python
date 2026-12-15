@@ -1,26 +1,70 @@
 '''
-Eligibility helpers for the temporary YouTube rescrape subscriber floor.
+Eligibility and migration helpers for the temporary YouTube rescrape
+subscriber floor.
 
-Pure functions shared by the channel and RSS scrapers. A channel
-qualifies for the migration check only when it has established prior
-history and a measured positive subscriber count below the configured
-floor.
+Pure decision helpers are shared by the channel and RSS scrapers. The
+asynchronous migration check confirms that the scraper account's copy
+of a channel record has moved to a numbered storage volume on
+scrape.exchange, using Dragonfly as a positive-only cache.
 
 :maintainer : Boinko <boinko@scrape.exchange>
 :copyright  : Copyright 2026
 :license    : GPLv3
 '''
 
+import json
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+from prometheus_client import Counter
 
 from ..channel_scrape_queue import ChannelState
 from .privacy import parse_count
 
 __all__ = [
+    'MigrationResult',
     'below_rescrape_floor',
+    'check_channel_migration',
     'historical_subscribers',
+    'is_numbered_volume_url',
+    'migration_set_key',
     'needs_migration_check',
+    'normalize_exchange_origin',
+    'record_rescrape_outcome',
 ]
+
+YOUTUBE_RESCRAPE_TOTAL: Counter = Counter(
+    'youtube_rescrape_total',
+    'Rescrape sub-scraper deferral outcomes by scraper and outcome.',
+    ['scraper', 'outcome'],
+)
+
+YOUTUBE_RESCRAPE_MIGRATION_TOTAL: Counter = Counter(
+    'youtube_rescrape_migration_total',
+    'Migration lookup outcomes by scraper and outcome.',
+    ['scraper', 'reason'],
+)
+
+_VOLUME_SEGMENT: re.Pattern[str] = re.compile(r'^data-[0-9]{2}$')
+_LAYOUT_SEGMENTS: frozenset[str] = frozenset({'v1', 'v2'})
+_PAGE_SIZE: int = 100
+
+
+def record_rescrape_outcome(scraper: str, outcome: str) -> None:
+    '''Count one rescrape deferral outcome for *scraper*.'''
+    YOUTUBE_RESCRAPE_TOTAL.labels(
+        scraper=scraper, outcome=outcome,
+    ).inc()
+
+
+def record_migration_outcome(scraper: str, reason: str) -> None:
+    '''Count one migration lookup outcome for *scraper*.'''
+    YOUTUBE_RESCRAPE_MIGRATION_TOTAL.labels(
+        scraper=scraper, reason=reason,
+    ).inc()
 
 
 def below_rescrape_floor(count: int | None, floor: int) -> bool:
@@ -110,3 +154,239 @@ def needs_migration_check(
         meta, allow_parked=allow_parked,
     )
     return below_rescrape_floor(count, floor)
+
+
+def normalize_exchange_origin(exchange_url: str) -> str:
+    '''The canonical origin used in the migration cache key.
+
+    Always ``https``, lowercased host, default port 443 removed, and no
+    path, query or trailing slash.
+    '''
+    parts = urlsplit(exchange_url.strip())
+    host: str = (parts.hostname or '').lower()
+    port: int | None = parts.port
+    if port is not None and port != 443:
+        return f'https://{host}:{port}'
+    return f'https://{host}'
+
+
+def migration_set_key(exchange_url: str, username: str) -> str:
+    '''The Dragonfly set holding migrated channel IDs for one account.
+
+    The origin and username are encoded as a JSON array so a username
+    containing the separator cannot collide with another account.
+    '''
+    origin: str = normalize_exchange_origin(exchange_url)
+    encoded: str = json.dumps(
+        [origin, username], separators=(',', ':'),
+    )
+    return f'youtube:channel:migrated:numbered:v1:{encoded}'
+
+
+def is_numbered_volume_url(data_url: object) -> bool:
+    '''True when *data_url* names a record on a numbered volume.
+
+    Requires an HTTP(S) URL with a host whose raw path is
+    ``/data-NN/(v1|v2)/...``, with no empty, ``.`` or ``..`` segments.
+    Escaped separators are not decoded.
+    '''
+    if not isinstance(data_url, str) or not data_url:
+        return False
+    parts = urlsplit(data_url)
+    if parts.scheme.lower() not in ('http', 'https'):
+        return False
+    if not parts.hostname:
+        return False
+    path: str = parts.path
+    if not path.startswith('/'):
+        return False
+    segments: list[str] = path.split('/')[1:]
+    if not segments:
+        return False
+    if any(
+        segment == '' or segment in ('.', '..')
+        for segment in segments
+    ):
+        return False
+    if not _VOLUME_SEGMENT.fullmatch(segments[0]):
+        return False
+    if len(segments) < 2 or segments[1] not in _LAYOUT_SEGMENTS:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class MigrationResult:
+    '''Outcome of one migration lookup for a channel.'''
+
+    outcome: str
+    exchange_exists: bool | None = None
+    retry_delay: float | None = None
+    reason: str = 'unknown'
+
+
+def _retry_after(response: Any) -> float | None:
+    '''A positive Retry-After delay from an HTTP response, if any.'''
+    try:
+        raw: str | None = response.headers.get('Retry-After')
+    except Exception:  # noqa: BLE001 - optional header
+        return None
+    if not raw:
+        return None
+    try:
+        delay: float = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return delay if delay > 0 else None
+
+
+def _node_is_channel_record(
+    node: Any, channel_id: str, username: str,
+) -> bool:
+    '''True when *node* is the scraper account's YouTube channel
+    record for *channel_id*.'''
+    platform: Any = getattr(node.platform, 'value', node.platform)
+    return (
+        str(platform).lower() == 'youtube'
+        and node.entity == 'channel'
+        and node.platform_content_id == channel_id
+        and node.username == username
+    )
+
+
+async def _lookup_account_records(
+    client: Any, channel_id: str, username: str,
+) -> MigrationResult:
+    '''Page the content endpoint and classify the account's records.'''
+    import httpx
+
+    from ..scrape_api import get_data_by_content
+
+    after: str | None = None
+    seen_cursors: set[str] = set()
+    account_data_urls: list[object] = []
+    any_nodes: bool = False
+    first_page: bool = True
+    while True:
+        try:
+            page = await get_data_by_content(
+                client,
+                platform='youtube',
+                entity='channel',
+                platform_content_id=channel_id,
+                after=after,
+                first=_PAGE_SIZE,
+            )
+        except httpx.HTTPStatusError as exc:
+            status: int = exc.response.status_code
+            if status == 404 and first_page:
+                return MigrationResult(
+                    outcome='not_migrated',
+                    exchange_exists=False,
+                    reason='not_migrated',
+                )
+            return MigrationResult(
+                outcome='unknown',
+                retry_delay=(
+                    _retry_after(exc.response) if status == 429 else None
+                ),
+                reason='lookup_error',
+            )
+        except Exception:  # noqa: BLE001 - any lookup failure is unknown
+            return MigrationResult(
+                outcome='unknown', reason='lookup_error',
+            )
+        edges: list[Any] = list(page.edges)
+        if edges:
+            any_nodes = True
+        for edge in edges:
+            node: Any = edge.node
+            if _node_is_channel_record(node, channel_id, username):
+                account_data_urls.append(node.data_url)
+        if first_page and not edges and not page.page_info.has_next_page:
+            return MigrationResult(
+                outcome='not_migrated',
+                exchange_exists=False,
+                reason='not_migrated',
+            )
+        first_page = False
+        if not page.page_info.has_next_page:
+            break
+        cursor: str | None = page.page_info.end_cursor
+        if not cursor or cursor in seen_cursors:
+            return MigrationResult(
+                outcome='unknown', reason='lookup_error',
+            )
+        seen_cursors.add(cursor)
+        after = cursor
+    if not account_data_urls:
+        return MigrationResult(
+            outcome='not_migrated',
+            exchange_exists=any_nodes,
+            reason='not_migrated',
+        )
+    if all(
+        is_numbered_volume_url(url) for url in account_data_urls
+    ):
+        return MigrationResult(
+            outcome='migrated',
+            exchange_exists=True,
+            reason='migrated',
+        )
+    return MigrationResult(
+        outcome='not_migrated',
+        exchange_exists=True,
+        reason='not_migrated',
+    )
+
+
+async def check_channel_migration(
+    client: Any,
+    redis: Any | None,
+    channel_id: str,
+    *,
+    scraper: str,
+    write_cache: bool = True,
+) -> MigrationResult:
+    '''Check whether the scraper account's record is on a numbered
+    storage volume.
+
+    A Dragonfly set membership hit returns ``migrated`` without an API
+    call. Confirmed API migrations are persisted with ``SADD``; no
+    negative or error is ever stored. Cache read errors fall back to
+    the API and cache write errors do not block the confirmed scrape.
+    '''
+    username: str | None = getattr(
+        client, 'authenticated_username', None,
+    )
+    if not username:
+        record_migration_outcome(scraper, 'unavailable_identity')
+        return MigrationResult(
+            outcome='unknown', reason='unavailable_identity',
+        )
+    exchange_url: str = str(getattr(client, 'exchange_url', ''))
+    key: str = migration_set_key(exchange_url, username)
+    if redis is not None:
+        try:
+            member: Any = await redis.sismember(key, channel_id)
+            if member:
+                record_migration_outcome(scraper, 'cache_hit')
+                return MigrationResult(
+                    outcome='migrated', reason='cache_hit',
+                )
+        except Exception:  # noqa: BLE001 - fall back to the API
+            record_migration_outcome(scraper, 'cache_read_error')
+    result: MigrationResult = await _lookup_account_records(
+        client, channel_id, username,
+    )
+    record_migration_outcome(scraper, result.reason)
+    if (
+        result.outcome == 'migrated'
+        and redis is not None
+        and write_cache
+    ):
+        try:
+            await redis.sadd(key, channel_id)
+        except Exception:  # noqa: BLE001 - the scrape may proceed
+            record_migration_outcome(scraper, 'cache_write_error')
+    return result

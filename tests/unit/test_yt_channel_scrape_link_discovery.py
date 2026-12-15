@@ -15,6 +15,8 @@ def _discovery_settings(**overrides) -> MagicMock:
     settings.channel_discover_linked_channels = True
     settings.exchange_url = 'https://scrape.exchange'
     settings.channel_min_subscribers = 10
+    settings.youtube_rescrape_min_subscribers = 0
+    settings.youtube_rescrape_unknown_retry_seconds = 900
     for key, value in overrides.items():
         setattr(settings, key, value)
     return settings

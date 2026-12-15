@@ -39,6 +39,8 @@ def _settings(directory: str) -> MagicMock:
     settings.channel_views_per_subscriber = 100
     settings.channel_first_scrape_max_videos = 200
     settings.extra_allowed_domains = frozenset()
+    settings.youtube_rescrape_min_subscribers = 0
+    settings.youtube_rescrape_unknown_retry_seconds = 900
     return settings
 
 

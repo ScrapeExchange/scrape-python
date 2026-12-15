@@ -5,11 +5,18 @@ import unittest
 from unittest import mock
 
 from scrape_exchange.youtube.rescrape import (
+    MigrationResult,
     below_rescrape_floor,
+    check_channel_migration,
     historical_subscribers,
+    is_numbered_volume_url,
+    migration_set_key,
     needs_migration_check,
+    normalize_exchange_origin,
 )
 from scrape_exchange.youtube.settings import YouTubeScraperSettings
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 
 def _settings(env: dict[str, str]) -> YouTubeScraperSettings:
@@ -213,6 +220,313 @@ class TestParkedHistory(unittest.TestCase):
             subscriber_count='55',
         )
         self.assertIsNone(historical_subscribers(meta, allow_parked=True))
+
+
+class TestMigrationPathAndKey(unittest.TestCase):
+
+    def test_numbered_volume_url_examples(self) -> None:
+        cases: list[tuple[object, bool]] = [
+            ('https://files.scrape.exchange/data-03/v1/c.json.br', True),
+            ('https://files.scrape.exchange/data-03/v2/c.json.br', True),
+            ('https://files.scrape.exchange/data/v2/c.json.br', False),
+            ('https://files.scrape.exchange/data-3/c.json.br', False),
+            ('https://files.scrape.exchange/data-003/c.json.br', False),
+            (
+                'https://files.scrape.exchange/archive/data-03/v2/c',
+                False,
+            ),
+            (
+                'https://files.scrape.exchange/data-03/../data/v2/c',
+                False,
+            ),
+            ('https://files.scrape.exchange/data-03/c.json.br', False),
+            (
+                'https://files.scrape.exchange/data/v1/c?x=/data-03/v1/',
+                False,
+            ),
+            (
+                'https://files.scrape.exchange/data-03/v1/a%2F..%2Fb',
+                True,
+            ),
+            ('ftp://files.scrape.exchange/data-03/v1/c', False),
+            ('/data-03/v1/c.json.br', False),
+            (None, False),
+        ]
+        for data_url, expected in cases:
+            with self.subTest(data_url=data_url):
+                self.assertEqual(
+                    is_numbered_volume_url(data_url), expected,
+                )
+
+    def test_origin_normalization_and_key_encoding(self) -> None:
+        self.assertEqual(
+            normalize_exchange_origin('http://Scrape.Exchange/'),
+            'https://scrape.exchange',
+        )
+        self.assertEqual(
+            normalize_exchange_origin('https://scrape.exchange:443/x'),
+            'https://scrape.exchange',
+        )
+        self.assertEqual(
+            normalize_exchange_origin('https://scrape.exchange:8443/x'),
+            'https://scrape.exchange:8443',
+        )
+        self.assertEqual(
+            migration_set_key('https://scrape.exchange', 'a:b'),
+            migration_set_key('http://SCRAPE.exchange/', 'a:b'),
+        )
+        self.assertNotEqual(
+            migration_set_key('https://scrape.exchange', 'a:b'),
+            migration_set_key('https://scrape.exchange', 'a'),
+        )
+
+
+def _client(username: str | None = 'acct') -> SimpleNamespace:
+    return SimpleNamespace(
+        authenticated_username=username,
+        exchange_url='https://scrape.exchange',
+    )
+
+
+def _node(
+    *,
+    username: str = 'acct',
+    data_url: object = 'https://files.scrape.exchange/data-03/v2/c',
+    content_id: str = 'UC1',
+    platform: str = 'youtube',
+    entity: str = 'channel',
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        username=username,
+        data_url=data_url,
+        platform_content_id=content_id,
+        platform=platform,
+        entity=entity,
+    )
+
+
+def _page(
+    nodes: list[SimpleNamespace],
+    *,
+    has_next: bool = False,
+    cursor: str | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        edges=[SimpleNamespace(node=node, cursor='c') for node in nodes],
+        page_info=SimpleNamespace(
+            has_next_page=has_next, end_cursor=cursor,
+        ),
+    )
+
+
+class TestCheckChannelMigration(
+    unittest.IsolatedAsyncioTestCase,
+):
+
+    def _redis(self) -> AsyncMock:
+        redis: AsyncMock = AsyncMock()
+        redis.sismember.return_value = False
+        redis.sadd.return_value = 1
+        return redis
+
+    async def test_unavailable_identity(self) -> None:
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+        ) as api:
+            result: MigrationResult = await check_channel_migration(
+                _client(None), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'unknown')
+        self.assertEqual(result.reason, 'unavailable_identity')
+        api.assert_not_awaited()
+
+    async def test_cache_hit_skips_api(self) -> None:
+        redis: AsyncMock = self._redis()
+        redis.sismember.return_value = True
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+        ) as api:
+            result: MigrationResult = await check_channel_migration(
+                _client(), redis, 'UC1', scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'migrated')
+        api.assert_not_awaited()
+
+    async def test_cache_read_error_falls_back_to_api(self) -> None:
+        redis: AsyncMock = self._redis()
+        redis.sismember.side_effect = ConnectionError('down')
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            return_value=_page([_node()]),
+        ) as api:
+            result: MigrationResult = await check_channel_migration(
+                _client(), redis, 'UC1', scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'migrated')
+        api.assert_awaited_once()
+        redis.sadd.assert_awaited_once()
+
+    async def test_all_account_nodes_must_be_numbered(self) -> None:
+        page: SimpleNamespace = _page([
+            _node(
+                data_url='https://files.scrape.exchange/data/v1/c',
+            ),
+        ])
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            return_value=page,
+        ):
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'not_migrated')
+        self.assertTrue(result.exchange_exists)
+
+    async def test_multi_page_mixed_accounts(self) -> None:
+        pages: list[SimpleNamespace] = [
+            _page(
+                [
+                    _node(username='other',
+                          data_url='https://x/data-03/v2/c'),
+                    _node(content_id='UCother'),
+                ],
+                has_next=True,
+                cursor='next1',
+            ),
+            _page([_node()]),
+        ]
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            side_effect=pages,
+        ) as api:
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'migrated')
+        self.assertEqual(api.await_count, 2)
+
+    async def test_account_node_unnumbered_then_numbered_defers(self) -> None:
+        pages: list[SimpleNamespace] = [
+            _page(
+                [_node(data_url='https://x/data/v1/c')],
+                has_next=True,
+                cursor='next1',
+            ),
+            _page([_node()]),
+        ]
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            side_effect=pages,
+        ):
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'not_migrated')
+
+    async def test_repeated_cursor_is_unknown(self) -> None:
+        pages: list[SimpleNamespace] = [
+            _page([], has_next=True, cursor='same'),
+            _page([], has_next=True, cursor='same'),
+        ]
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            side_effect=pages,
+        ):
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'unknown')
+        self.assertEqual(result.reason, 'lookup_error')
+
+    async def test_initial_404_is_not_migrated(self) -> None:
+        import httpx
+        request = httpx.Request('GET', 'https://scrape.exchange/x')
+        response = httpx.Response(404, request=request)
+        error = httpx.HTTPStatusError(
+            '404', request=request, response=response,
+        )
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            side_effect=error,
+        ):
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'not_migrated')
+        self.assertFalse(result.exchange_exists)
+
+    async def test_429_returns_retry_delay(self) -> None:
+        import httpx
+        request = httpx.Request('GET', 'https://scrape.exchange/x')
+        response = httpx.Response(
+            429, request=request, headers={'Retry-After': '120'},
+        )
+        error = httpx.HTTPStatusError(
+            '429', request=request, response=response,
+        )
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            side_effect=error,
+        ):
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'unknown')
+        self.assertEqual(result.retry_delay, 120.0)
+
+    async def test_malformed_response_is_unknown(self) -> None:
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            side_effect=ValueError('bad json'),
+        ):
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'unknown')
+
+    async def test_cache_write_failure_still_migrated(self) -> None:
+        redis: AsyncMock = self._redis()
+        redis.sadd.side_effect = ConnectionError('down')
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            return_value=_page([_node()]),
+        ):
+            result: MigrationResult = await check_channel_migration(
+                _client(), redis, 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'migrated')
+
+    async def test_graph_missing_url_counts_unnumbered(self) -> None:
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            return_value=_page([_node(data_url=None)]),
+        ):
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'not_migrated')
 
 
 if __name__ == '__main__':
