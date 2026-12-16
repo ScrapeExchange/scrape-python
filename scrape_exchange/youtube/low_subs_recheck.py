@@ -12,9 +12,13 @@ videos.
 
 import asyncio
 import enum
+import heapq
+import json
 import logging
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+import os
+import tempfile
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -45,6 +49,14 @@ __all__ = [
 ]
 
 SECONDS_PER_DAY: float = 86400.0
+
+# The migration re-check spools the due entries of its single scan to
+# temporary disk runs of this many entries, sorted per run, so the
+# scan never holds more than one chunk in memory. The runs are re-read
+# in priority order, merged in groups of this many files so the open
+# file handles stay bounded however many records are parked.
+_SPOOL_CHUNK: int = 512
+_SPOOL_FANIN: int = 64
 
 
 async def read_low_subs_released(redis: aioredis.Redis) -> set[str]:
@@ -110,6 +122,17 @@ def parse_low_subs_entries(
     return result
 
 
+def _priority_key(entry: LowSubsEntry) -> tuple[bool, bool, int]:
+    '''The re-check order of one entry: never-checked first, then the
+    largest stored subscriber count, unknown counts last. The sorts and
+    the spool merge are stable, so equal keys keep their input order.'''
+    return (
+        entry.checked_at is not None,
+        entry.subscriber_count is None,
+        -(entry.subscriber_count or 0),
+    )
+
+
 def select_due(
     entries: list[LowSubsEntry],
     *,
@@ -128,11 +151,7 @@ def select_due(
         if entry.checked_at is None or entry.checked_at <= cutoff
     ]
     skipped: int = len(entries) - len(due)
-    due.sort(key=lambda entry: (
-        entry.checked_at is not None,
-        entry.subscriber_count is None,
-        -(entry.subscriber_count or 0),
-    ))
+    due.sort(key=_priority_key)
     if limit is not None:
         due = due[:limit]
     return due, skipped
@@ -291,6 +310,188 @@ async def _recheck_one(
     await queue.mark_low_subs_released(entry.channel_id)
 
 
+def _write_spool_run(entries: list[LowSubsEntry], spool_dir: str) -> str:
+    '''Write one priority-sorted spool run; return its path.'''
+    entries.sort(key=_priority_key)
+    fd: int
+    path: str
+    fd, path = tempfile.mkstemp(
+        dir=spool_dir, prefix='run-', suffix='.jsonl',
+    )
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        entry: LowSubsEntry
+        for entry in entries:
+            handle.write(json.dumps(asdict(entry)))
+            handle.write('\n')
+    return path
+
+
+def _read_spool_run(path: str) -> Iterator[LowSubsEntry]:
+    '''The entries of one spool run, in its stored order.'''
+    with open(path, encoding='utf-8') as handle:
+        line: str
+        for line in handle:
+            values: dict[str, Any] = json.loads(line)
+            yield LowSubsEntry(**values)
+
+
+async def _spool_due_entries(
+    queue: RedisChannelScrapeQueue,
+    cutoff: float,
+    spool_dir: str,
+) -> tuple[list[str], int]:
+    '''One scan of the ``low_subs`` state hash into temporary spool
+    runs: every due entry is written in chunks of ``_SPOOL_CHUNK``,
+    each chunk sorted, so the scan holds no more than one chunk in
+    memory however many records are parked. ``iter_parked`` is
+    unordered; the runs restore the priority order when they are
+    re-read. Returns the run paths and the number of entries not due
+    yet.'''
+    runs: list[str] = []
+    chunk: list[LowSubsEntry] = []
+    not_due: int = 0
+    async for member, record in queue.iter_parked(ChannelState.LOW_SUBS):
+        parsed: list[LowSubsEntry] = parse_low_subs_entries(
+            [(member, record)],
+        )
+        if not parsed:
+            continue
+        entry: LowSubsEntry = parsed[0]
+        if entry.checked_at is not None and entry.checked_at > cutoff:
+            not_due += 1
+            continue
+        chunk.append(entry)
+        if len(chunk) >= _SPOOL_CHUNK:
+            runs.append(_write_spool_run(chunk, spool_dir))
+            chunk = []
+    if chunk:
+        runs.append(_write_spool_run(chunk, spool_dir))
+    return runs, not_due
+
+
+def _merge_spool_runs(runs: list[str], spool_dir: str) -> list[str]:
+    '''Merge the spool runs in groups of ``_SPOOL_FANIN`` until few
+    enough remain to re-read in one pass, bounding the open file
+    handles. Merging keeps the priority order and the stable tie
+    order, and removes the merged-away run files.'''
+    while len(runs) > _SPOOL_FANIN:
+        merged: list[str] = []
+        for start in range(0, len(runs), _SPOOL_FANIN):
+            group: list[str] = runs[start:start + _SPOOL_FANIN]
+            if len(group) == 1:
+                merged.append(group[0])
+                continue
+            fd: int
+            path: str
+            fd, path = tempfile.mkstemp(
+                dir=spool_dir, prefix='merge-', suffix='.jsonl',
+            )
+            with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                for entry in heapq.merge(
+                    *(_read_spool_run(run) for run in group),
+                    key=_priority_key,
+                ):
+                    out.write(json.dumps(asdict(entry)))
+                    out.write('\n')
+            for run in group:
+                os.unlink(run)
+            merged.append(path)
+        runs = merged
+    return runs
+
+
+async def _stream_eligible(
+    runs: list[str],
+    migration_filter: MigrationFilterFn,
+    limit: int | None,
+    summary: RecheckSummary,
+) -> AsyncIterator[LowSubsEntry]:
+    '''The spooled entries in priority order, each through
+    *migration_filter*: eligible ones are yielded, excluded ones stay
+    parked and are counted in ``filtered``. The stream stops as soon
+    as *limit* entries are eligible, so no further lookups happen.'''
+    selected: int = 0
+    for entry in heapq.merge(
+        *(_read_spool_run(run) for run in runs), key=_priority_key,
+    ):
+        if limit is not None and selected >= limit:
+            return
+        summary.lookups += 1
+        if await migration_filter(entry):
+            selected += 1
+            yield entry
+        else:
+            summary.filtered += 1
+
+
+async def _recheck_stream(
+    queue: RedisChannelScrapeQueue,
+    settings: YouTubeScraperSettings,
+    browse: BrowseFn,
+    summary: RecheckSummary,
+    entries: AsyncIterator[LowSubsEntry],
+    *,
+    apply: bool,
+    now: float,
+    concurrency: int,
+) -> None:
+    '''Check the entries as they stream in, keeping at most
+    ``max(concurrency, 1)`` browse tasks in flight however long the
+    stream is.'''
+    max_active: int = max(concurrency, 1)
+    pending: set[asyncio.Task[None]] = set()
+    async for entry in entries:
+        pending.add(asyncio.create_task(
+            _recheck_one(
+                queue, settings, browse, entry, summary,
+                apply=apply, now=now,
+            ),
+        ))
+        if len(pending) >= max_active:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                task.result()
+    if pending:
+        await asyncio.gather(*pending)
+
+
+async def _recheck_migration(
+    queue: RedisChannelScrapeQueue,
+    settings: YouTubeScraperSettings,
+    browse: BrowseFn,
+    *,
+    apply: bool,
+    now: float,
+    recheck_after_days: float,
+    limit: int | None,
+    concurrency: int,
+    migration_filter: MigrationFilterFn,
+) -> RecheckSummary:
+    '''The migration-filtered pass, bounded by the parked-record count
+    and the limit alike: a single scan spools the due entries into a
+    temporary disk spool in sorted chunks, the spool is re-read in
+    priority order without repeated queue scans, the filter stops at
+    *limit* eligible entries, and no more than *concurrency* browses
+    run at once.'''
+    summary: RecheckSummary = RecheckSummary()
+    cutoff: float = now - recheck_after_days * SECONDS_PER_DAY
+    with tempfile.TemporaryDirectory(prefix='low-subs-recheck-') as spool:
+        runs, not_due = await _spool_due_entries(queue, cutoff, spool)
+        if limit is None:
+            summary.not_due = not_due
+        merged: list[str] = await asyncio.to_thread(
+            _merge_spool_runs, runs, spool,
+        )
+        await _recheck_stream(
+            queue, settings, browse, summary,
+            _stream_eligible(merged, migration_filter, limit, summary),
+            apply=apply, now=now, concurrency=concurrency,
+        )
+    return summary
+
+
 async def recheck_low_subs_channels(
     queue: RedisChannelScrapeQueue,
     settings: YouTubeScraperSettings,
@@ -308,54 +509,40 @@ async def recheck_low_subs_channels(
     tier. In dry-run nothing is written.
 
     When *migration_filter* is supplied, entries are streamed in
-    priority order and the filter decides whether each may be checked;
-    excluded entries stay parked and are counted in ``filtered``.
+    priority order (never checked first, measured count descending,
+    unknown last, stable ties) and the filter decides whether each may
+    be checked; excluded entries stay parked and are counted in
+    ``filtered``. That pass is bounded: one scan spools the due
+    entries to a temporary disk spool that is re-read in priority
+    order, lookups stop once *limit* entries are eligible, and no more
+    than *concurrency* browses run at once, whatever the number of
+    parked records or the limit.
     '''
-    summary: RecheckSummary = RecheckSummary()
-    if migration_filter is None:
-        if limit is not None:
-            n: int = limit
-        else:
-            counts: dict[ChannelState, int] = await queue.count_by_state()
-            n = counts.get(ChannelState.LOW_SUBS, 0)
-        pairs: list[tuple[str, dict[str, Any]]] = await queue.top_parked(
-            ChannelState.LOW_SUBS,
-            n,
-            checked_before=(
-                now - recheck_after_days * SECONDS_PER_DAY
-            ),
-        )
-        entries: list[LowSubsEntry] = parse_low_subs_entries(pairs)
-        due: list[LowSubsEntry] = entries
-        if limit is None:
-            summary.not_due = max(n - len(entries), 0)
-    else:
-        all_pairs: list[tuple[str, dict[str, Any]]] = [
-            pair async for pair in queue.iter_parked(
-                ChannelState.LOW_SUBS,
-            )
-        ]
-        all_entries: list[LowSubsEntry] = parse_low_subs_entries(
-            all_pairs,
-        )
-        ordered, skipped = select_due(
-            all_entries,
-            now=now,
+    if migration_filter is not None:
+        return await _recheck_migration(
+            queue, settings, browse,
+            apply=apply, now=now,
             recheck_after_days=recheck_after_days,
-            limit=None,
+            limit=limit, concurrency=concurrency,
+            migration_filter=migration_filter,
         )
-        if limit is None:
-            summary.not_due = skipped
-        due = []
-        entry: LowSubsEntry
-        for entry in ordered:
-            if limit is not None and len(due) >= limit:
-                break
-            summary.lookups += 1
-            if await migration_filter(entry):
-                due.append(entry)
-            else:
-                summary.filtered += 1
+    summary: RecheckSummary = RecheckSummary()
+    if limit is not None:
+        n: int = limit
+    else:
+        counts: dict[ChannelState, int] = await queue.count_by_state()
+        n = counts.get(ChannelState.LOW_SUBS, 0)
+    pairs: list[tuple[str, dict[str, Any]]] = await queue.top_parked(
+        ChannelState.LOW_SUBS,
+        n,
+        checked_before=(
+            now - recheck_after_days * SECONDS_PER_DAY
+        ),
+    )
+    entries: list[LowSubsEntry] = parse_low_subs_entries(pairs)
+    due: list[LowSubsEntry] = entries
+    if limit is None:
+        summary.not_due = max(n - len(entries), 0)
     semaphore: asyncio.Semaphore = asyncio.Semaphore(max(concurrency, 1))
 
     async def run(entry: LowSubsEntry) -> None:
