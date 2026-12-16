@@ -1,11 +1,14 @@
 '''Tests for the temporary YouTube rescrape subscriber floor helpers.'''
 
+import asyncio
 import os
 import unittest
 from unittest import mock
 
+from scrape_exchange.scrape_api import get_data_by_content
 from scrape_exchange.youtube.rescrape import (
     MigrationResult,
+    _migration_deadline,
     below_rescrape_floor,
     check_channel_migration,
     historical_subscribers,
@@ -557,6 +560,255 @@ class TestCheckChannelMigration(
                 scraper='channel_scraper',
             )
         self.assertEqual(result.outcome, 'not_migrated')
+
+
+class _StubResponse:
+    '''Minimal stand-in for an httpx response with one empty page.'''
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return {
+            'total_count': 0,
+            'edges': [],
+            'page_info': {'has_next_page': False, 'end_cursor': None},
+        }
+
+
+class _StubGetClient:
+    '''ExchangeClient stand-in recording the GET kwargs it receives.'''
+
+    exchange_url = 'https://scrape.exchange'
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def get(self, url: str, **kwargs: object) -> _StubResponse:
+        self.calls.append(kwargs)
+        return _StubResponse()
+
+
+class TestGetDataReaderetries(unittest.IsolatedAsyncioTestCase):
+    '''``retries`` is an opt-in forward to ``ExchangeClient.get``.'''
+
+    async def test_default_call_keeps_previous_get_kwargs(self) -> None:
+        client = _StubGetClient()
+        await get_data_by_content(
+            client,  # type: ignore[arg-type]
+            platform='youtube',
+            entity='channel',
+            platform_content_id='UC1',
+            after='cur',
+            first=7,
+        )
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(
+            client.calls[0], {'params': {'first': '7', 'after': 'cur'}},
+        )
+
+    async def test_explicit_retries_is_forwarded(self) -> None:
+        client = _StubGetClient()
+        await get_data_by_content(
+            client,  # type: ignore[arg-type]
+            platform='youtube',
+            entity='channel',
+            platform_content_id='UC1',
+            retries=0,
+        )
+        self.assertEqual(
+            client.calls[0],
+            {'params': {'first': '100'}, 'retries': 0},
+        )
+
+
+class TestMigrationDeadline(unittest.IsolatedAsyncioTestCase):
+    '''One ``asyncio.timeout`` budget bounds the whole migration check.
+
+    The deadline covers the Dragonfly membership read, every API page
+    together (including rate limiter waits) and the positive-cache
+    ``SADD`` write. Budgets are patched short and the slow legs are
+    event-driven so the tests are deterministic.
+    '''
+
+    def _redis(self) -> AsyncMock:
+        redis: AsyncMock = AsyncMock()
+        redis.sismember.return_value = False
+        redis.sadd.return_value = 1
+        return redis
+
+    def _client(self, read: object = None) -> SimpleNamespace:
+        return SimpleNamespace(
+            authenticated_username='acct',
+            exchange_url='https://scrape.exchange',
+            timeout=SimpleNamespace(read=read),
+        )
+
+    def test_deadline_budget_selection(self) -> None:
+        import scrape_exchange.youtube.rescrape as module
+
+        default = module._MIGRATION_TIMEOUT_SECONDS
+        self.assertEqual(default, 5.0)
+        with patch.object(module, '_MIGRATION_TIMEOUT_SECONDS', 0.25):
+            self.assertEqual(_migration_deadline(self._client()), 0.25)
+            # A shorter positive numeric read timeout narrows the
+            # budget; longer, zero, negative and malformed values keep
+            # the cap.
+            self.assertEqual(
+                _migration_deadline(self._client(read=0.1)), 0.1,
+            )
+            self.assertEqual(
+                _migration_deadline(self._client(read=30)), 0.25,
+            )
+            self.assertEqual(
+                _migration_deadline(self._client(read=0)), 0.25,
+            )
+            self.assertEqual(
+                _migration_deadline(self._client(read=-1)), 0.25,
+            )
+            self.assertEqual(
+                _migration_deadline(self._client(read='abc')), 0.25,
+            )
+        # A client without a timeout object keeps the cap.
+        plain = SimpleNamespace(
+            authenticated_username='acct',
+            exchange_url='https://scrape.exchange',
+        )
+        self.assertEqual(_migration_deadline(plain), 5.0)
+
+    async def test_single_deadline_spans_all_pages(self) -> None:
+        started = asyncio.Event()
+
+        async def fake_page(*args: object, **kwargs: object) -> object:
+            if kwargs.get('after') is None:
+                # First page spends part of the budget.
+                await asyncio.sleep(0.05)
+                return _page([_node()], has_next=True, cursor='next1')
+            started.set()
+            # Second page hangs forever: only a single overall
+            # deadline (not a per-page budget) can end the check.
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
+
+        with patch(
+            'scrape_exchange.youtube.rescrape._MIGRATION_TIMEOUT_SECONDS',
+            0.2,
+        ), patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            side_effect=fake_page,
+        ):
+            redis = self._redis()
+            try:
+                result: MigrationResult = (
+                    await asyncio.wait_for(
+                        check_channel_migration(
+                            self._client(), redis, 'UC1',
+                            scraper='channel_scraper',
+                        ),
+                        timeout=3,
+                    )
+                )
+            except TimeoutError:
+                self.fail(
+                    'per-page budget instead of one overall deadline',
+                )
+        self.assertEqual(result.outcome, 'unknown')
+        self.assertEqual(result.reason, 'lookup_error')
+        self.assertTrue(started.is_set())
+        redis.sadd.assert_not_awaited()
+
+    async def test_slow_cache_read_times_out_before_confirmation(
+        self,
+    ) -> None:
+        redis = self._redis()
+
+        async def slow_read(*args: object) -> object:
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
+
+        redis.sismember.side_effect = slow_read
+        with patch(
+            'scrape_exchange.youtube.rescrape._MIGRATION_TIMEOUT_SECONDS',
+            0.05,
+        ), patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+        ) as api:
+            result = await check_channel_migration(
+                self._client(), redis, 'UC1', scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'unknown')
+        self.assertEqual(result.reason, 'lookup_error')
+        api.assert_not_awaited()
+        redis.sadd.assert_not_awaited()
+
+    async def test_slow_cache_write_keeps_confirmed_migration(
+        self,
+    ) -> None:
+        redis = self._redis()
+
+        async def slow_write(*args: object) -> object:
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
+
+        redis.sadd.side_effect = slow_write
+        with patch(
+            'scrape_exchange.youtube.rescrape._MIGRATION_TIMEOUT_SECONDS',
+            0.05,
+        ), patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            return_value=_page([_node()]),
+        ), patch(
+            'scrape_exchange.youtube.rescrape.record_migration_outcome',
+        ) as record:
+            result = await check_channel_migration(
+                self._client(), redis, 'UC1', scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'migrated')
+        self.assertTrue(result.exchange_exists)
+        self.assertEqual(result.reason, 'migrated')
+        reasons = [
+            call.args[1] for call in record.call_args_list
+            if len(call.args) > 1
+        ]
+        self.assertIn('cache_write_error', reasons)
+
+    async def test_external_cancellation_propagates(self) -> None:
+        called = asyncio.Event()
+
+        async def fake_page(*args: object, **kwargs: object) -> object:
+            called.set()
+            await asyncio.Event().wait()
+            raise AssertionError('unreachable')
+
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            side_effect=fake_page,
+        ):
+            task = asyncio.create_task(
+                check_channel_migration(
+                    self._client(), self._redis(), 'UC1',
+                    scraper='channel_scraper',
+                ),
+            )
+            await asyncio.wait_for(called.wait(), timeout=3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+    async def test_migration_requests_disable_retries(self) -> None:
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new_callable=AsyncMock,
+            return_value=_page([_node()]),
+        ) as api:
+            result: MigrationResult = await check_channel_migration(
+                _client(), self._redis(), 'UC1',
+                scraper='channel_scraper',
+            )
+        self.assertEqual(result.outcome, 'migrated')
+        self.assertEqual(api.await_args.kwargs.get('retries'), 0)
 
 
 if __name__ == '__main__':

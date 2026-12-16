@@ -12,6 +12,7 @@ scrape.exchange, using Dragonfly as a positive-only cache.
 :license    : GPLv3
 '''
 
+import asyncio
 import json
 import re
 from collections.abc import Mapping
@@ -51,6 +52,11 @@ YOUTUBE_RESCRAPE_MIGRATION_TOTAL: Counter = Counter(
 _VOLUME_SEGMENT: re.Pattern[str] = re.compile(r'^data-[0-9]{2}$')
 _LAYOUT_SEGMENTS: frozenset[str] = frozenset({'v1', 'v2'})
 _PAGE_SIZE: int = 100
+# Overall deadline for one migration check (Dragonfly lookup + every
+# API page together including rate limiter waits + cache write). The
+# cap is deliberately short relative to the 600s RSS claim and the
+# ordinary channel lease so a stalled lookup never blocks a scrape.
+_MIGRATION_TIMEOUT_SECONDS: float = 5.0
 
 
 def record_rescrape_outcome(scraper: str, outcome: str) -> None:
@@ -276,6 +282,7 @@ async def _lookup_account_records(
                 platform_content_id=channel_id,
                 after=after,
                 first=_PAGE_SIZE,
+                retries=0,
             )
         except httpx2.HTTPStatusError as exc:
             status: int = exc.response.status_code
@@ -341,6 +348,26 @@ async def _lookup_account_records(
     )
 
 
+def _migration_deadline(client: Any) -> float:
+    '''The overall budget for one migration check, in seconds.
+
+    Capped at ``_MIGRATION_TIMEOUT_SECONDS``; a shorter, positive
+    numeric ``client.timeout.read`` (an httpx read timeout) narrows
+    it further. A missing or non-numeric value keeps the cap.
+    '''
+    budget: float = _MIGRATION_TIMEOUT_SECONDS
+    read: object = getattr(
+        getattr(client, 'timeout', None), 'read', None,
+    )
+    try:
+        value: float = float(read)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return budget
+    if 0 < value < budget:
+        return value
+    return budget
+
+
 async def check_channel_migration(
     client: Any,
     redis: Any | None,
@@ -356,6 +383,14 @@ async def check_channel_migration(
     call. Confirmed API migrations are persisted with ``SADD``; no
     negative or error is ever stored. Cache read errors fall back to
     the API and cache write errors do not block the confirmed scrape.
+
+    The whole check -- the Dragonfly membership read, every API page
+    together including rate limiter waits, and the ``SADD`` write --
+    runs under a single deadline. A timeout before confirmation is an
+    ``unknown``/``lookup_error`` result with no partial page cached;
+    a timeout while writing the positive cache keeps the confirmed
+    ``migrated`` result and counts ``cache_write_error``. External
+    cancellation is propagated unchanged.
     '''
     username: str | None = getattr(
         client, 'authenticated_username', None,
@@ -367,27 +402,42 @@ async def check_channel_migration(
         )
     exchange_url: str = str(getattr(client, 'exchange_url', ''))
     key: str = migration_set_key(exchange_url, username)
-    if redis is not None:
-        try:
-            member: Any = await redis.sismember(key, channel_id)
-            if member:
-                record_migration_outcome(scraper, 'cache_hit')
-                return MigrationResult(
-                    outcome='migrated', reason='cache_hit',
-                )
-        except Exception:  # noqa: BLE001 - fall back to the API
-            record_migration_outcome(scraper, 'cache_read_error')
-    result: MigrationResult = await _lookup_account_records(
-        client, channel_id, username,
+    result: MigrationResult = MigrationResult(
+        outcome='unknown', reason='lookup_error',
     )
-    record_migration_outcome(scraper, result.reason)
-    if (
-        result.outcome == 'migrated'
-        and redis is not None
-        and write_cache
-    ):
-        try:
-            await redis.sadd(key, channel_id)
-        except Exception:  # noqa: BLE001 - the scrape may proceed
+    confirmed: bool = False
+    try:
+        async with asyncio.timeout(_migration_deadline(client)):
+            if redis is not None:
+                try:
+                    member: Any = await redis.sismember(key, channel_id)
+                    if member:
+                        record_migration_outcome(scraper, 'cache_hit')
+                        return MigrationResult(
+                            outcome='migrated', reason='cache_hit',
+                        )
+                except Exception:  # noqa: BLE001 - fall back to the API
+                    record_migration_outcome(scraper, 'cache_read_error')
+            result = await _lookup_account_records(
+                client, channel_id, username,
+            )
+            record_migration_outcome(scraper, result.reason)
+            if (
+                result.outcome == 'migrated'
+                and redis is not None
+                and write_cache
+            ):
+                confirmed = True
+                try:
+                    await redis.sadd(key, channel_id)
+                except Exception:  # noqa: BLE001 - the scrape may proceed
+                    record_migration_outcome(scraper, 'cache_write_error')
+            return result
+    except TimeoutError:
+        if confirmed:
             record_migration_outcome(scraper, 'cache_write_error')
-    return result
+            return result
+        record_migration_outcome(scraper, 'lookup_error')
+        return MigrationResult(
+            outcome='unknown', reason='lookup_error',
+        )

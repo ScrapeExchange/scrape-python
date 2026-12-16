@@ -229,10 +229,14 @@ async def get_data_by_content(
     platform_content_id: str,
     after: str | None = None,
     first: int = _DEFAULT_PAGE_SIZE,
+    retries: int | None = None,
 ) -> QueryResponseModel[GetDataResponseModel]:
     '''``GET /api/v1/data/content/{platform}/{entity}/{platform_content_id}``.
 
-    Returns all uploaders' records for one content item.
+    Returns all uploaders' records for one content item. When
+    *retries* is set, it is forwarded to ``ExchangeClient.get`` so
+    deadline-bounded callers can disable the retry backoff; by
+    default the GET is issued with the client's own retry behaviour.
     '''
     platform_value: str = _platform_path_component(platform)
     url: str = (
@@ -242,7 +246,10 @@ async def get_data_by_content(
     params: dict[str, str] = {'first': str(first)}
     if after is not None:
         params['after'] = after
-    response = await client.get(url, params=params)
+    get_kwargs: dict[str, Any] = {'params': params}
+    if retries is not None:
+        get_kwargs['retries'] = retries
+    response = await client.get(url, **get_kwargs)
     response.raise_for_status()
     return QueryResponseModel[GetDataResponseModel].model_validate(
         response.json(),
