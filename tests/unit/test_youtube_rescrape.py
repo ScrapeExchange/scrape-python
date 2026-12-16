@@ -451,44 +451,74 @@ class TestCheckChannelMigration(
         self.assertEqual(result.reason, 'lookup_error')
 
     async def test_initial_404_is_not_migrated(self) -> None:
-        import httpx
-        request = httpx.Request('GET', 'https://scrape.exchange/x')
-        response = httpx.Response(404, request=request)
-        error = httpx.HTTPStatusError(
-            '404', request=request, response=response,
+        import httpx2
+        client = _client()
+        request = httpx2.Request('GET', 'https://scrape.exchange/x')
+        response = httpx2.Response(404, request=request)
+        client.get = AsyncMock(return_value=response)
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
         )
-        with patch(
-            'scrape_exchange.scrape_api.get_data_by_content',
-            new_callable=AsyncMock,
-            side_effect=error,
-        ):
-            result: MigrationResult = await check_channel_migration(
-                _client(), self._redis(), 'UC1',
-                scraper='channel_scraper',
-            )
         self.assertEqual(result.outcome, 'not_migrated')
         self.assertFalse(result.exchange_exists)
+        redis.sadd.assert_not_awaited()
 
     async def test_429_returns_retry_delay(self) -> None:
-        import httpx
-        request = httpx.Request('GET', 'https://scrape.exchange/x')
-        response = httpx.Response(
+        import httpx2
+        client = _client()
+        request = httpx2.Request('GET', 'https://scrape.exchange/x')
+        response = httpx2.Response(
             429, request=request, headers={'Retry-After': '120'},
         )
-        error = httpx.HTTPStatusError(
-            '429', request=request, response=response,
+        client.get = AsyncMock(return_value=response)
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
         )
-        with patch(
-            'scrape_exchange.scrape_api.get_data_by_content',
-            new_callable=AsyncMock,
-            side_effect=error,
-        ):
-            result: MigrationResult = await check_channel_migration(
-                _client(), self._redis(), 'UC1',
-                scraper='channel_scraper',
-            )
         self.assertEqual(result.outcome, 'unknown')
         self.assertEqual(result.retry_delay, 120.0)
+        redis.sadd.assert_not_awaited()
+
+    async def test_503_returns_retry_delay(self) -> None:
+        import httpx2
+        client = _client()
+        request = httpx2.Request('GET', 'https://scrape.exchange/x')
+        response = httpx2.Response(
+            503, request=request, headers={'Retry-After': '45'},
+        )
+        client.get = AsyncMock(return_value=response)
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
+        )
+        self.assertEqual(result.outcome, 'unknown')
+        self.assertEqual(result.retry_delay, 45.0)
+        redis.sadd.assert_not_awaited()
+
+    async def test_later_page_404_is_unknown(self) -> None:
+        import httpx2
+        client = _client()
+        request = httpx2.Request('GET', 'https://scrape.exchange/x')
+        first_page = httpx2.Response(
+            200,
+            request=request,
+            json={
+                'total_count': 0,
+                'edges': [],
+                'page_info': {'has_next_page': True, 'end_cursor': 'c'},
+            },
+        )
+        second_page = httpx2.Response(404, request=request)
+        client.get = AsyncMock(side_effect=[first_page, second_page])
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
+        )
+        self.assertEqual(result.outcome, 'unknown')
+        self.assertIsNone(result.exchange_exists)
+        self.assertEqual(result.reason, 'lookup_error')
+        redis.sadd.assert_not_awaited()
 
     async def test_malformed_response_is_unknown(self) -> None:
         with patch(

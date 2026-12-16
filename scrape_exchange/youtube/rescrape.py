@@ -258,7 +258,7 @@ async def _lookup_account_records(
     client: Any, channel_id: str, username: str,
 ) -> MigrationResult:
     '''Page the content endpoint and classify the account's records.'''
-    import httpx
+    import httpx2
 
     from ..scrape_api import get_data_by_content
 
@@ -277,7 +277,7 @@ async def _lookup_account_records(
                 after=after,
                 first=_PAGE_SIZE,
             )
-        except httpx.HTTPStatusError as exc:
+        except httpx2.HTTPStatusError as exc:
             status: int = exc.response.status_code
             if status == 404 and first_page:
                 return MigrationResult(
@@ -288,7 +288,8 @@ async def _lookup_account_records(
             return MigrationResult(
                 outcome='unknown',
                 retry_delay=(
-                    _retry_after(exc.response) if status == 429 else None
+                    _retry_after(exc.response)
+                    if status in (429, 503) else None
                 ),
                 reason='lookup_error',
             )
