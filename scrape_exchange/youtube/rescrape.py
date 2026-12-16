@@ -51,6 +51,14 @@ YOUTUBE_RESCRAPE_MIGRATION_TOTAL: Counter = Counter(
 
 _VOLUME_SEGMENT: re.Pattern[str] = re.compile(r'^data-[0-9]{2}$')
 _LAYOUT_SEGMENTS: frozenset[str] = frozenset({'v1', 'v2'})
+# Percent-encoded traversal / separator ambiguity: ``%2e``/``%2E``
+# (dot), ``%2f``/``%2F`` (slash), ``%5c``/``%5C`` (backslash) and
+# ``%25`` (an encoded percent, the double-encoding vector). Such a
+# segment looks innocuous raw but resolves to ``.``, ``..``, ``/`` or
+# ``\`` once decoded, so a numbered-volume URL must never carry one.
+_ENCODED_AMBIGUITY: re.Pattern[str] = re.compile(
+    r'%(?:2e|2f|5c|25)', re.IGNORECASE,
+)
 _PAGE_SIZE: int = 100
 # Overall deadline for one migration check (Dragonfly lookup + every
 # API page together including rate limiter waits + cache write). The
@@ -193,18 +201,40 @@ def is_numbered_volume_url(data_url: object) -> bool:
     '''True when *data_url* names a record on a numbered volume.
 
     Requires an HTTP(S) URL with a host whose raw path is
-    ``/data-NN/(v1|v2)/...``, with no empty, ``.`` or ``..`` segments.
-    Escaped separators are not decoded.
+    ``/data-NN/(v1|v2)/...``, with no empty, ``.``, ``..`` or
+    percent-encoded traversal/separator segments (``%2e``, ``%2f``,
+    ``%5c``, ``%25``). Malformed input — a non-string, an invalid
+    bracketed host or port, whitespace or control characters, a
+    missing host or a non-HTTP(S) scheme — returns False instead of
+    raising.
     '''
     if not isinstance(data_url, str) or not data_url:
         return False
-    parts = urlsplit(data_url)
-    if parts.scheme.lower() not in ('http', 'https'):
+    if any(
+        character.isspace() or not character.isprintable()
+        for character in data_url
+    ):
         return False
-    if not parts.hostname:
+    try:
+        parts = urlsplit(data_url)
+        # ``hostname`` and ``port`` raise ValueError on invalid
+        # bracketed hosts and out-of-range or non-numeric ports.
+        scheme: str = parts.scheme.lower()
+        host: str | None = parts.hostname
+        port: int | None = parts.port
+    except ValueError:
+        return False
+    if scheme not in ('http', 'https'):
+        return False
+    if not host:
+        return False
+    if port == 0:
+        # Port 0 is reserved and cannot name a real service.
         return False
     path: str = parts.path
     if not path.startswith('/'):
+        return False
+    if _ENCODED_AMBIGUITY.search(path):
         return False
     segments: list[str] = path.split('/')[1:]
     if not segments:
@@ -283,6 +313,10 @@ async def _lookup_account_records(
                 after=after,
                 first=_PAGE_SIZE,
                 retries=0,
+                # Migration only: a node whose data_url is missing or
+                # non-string must count as unnumbered rather than
+                # failing the whole response's validation.
+                data_url_required=False,
             )
         except httpx2.HTTPStatusError as exc:
             status: int = exc.response.status_code

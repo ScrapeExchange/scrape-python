@@ -31,12 +31,12 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 from uuid import UUID
 
 import brotli
 import orjson
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .brotli import _best_effort_decompress
 from .datatypes import Platform
@@ -122,6 +122,29 @@ class GetDataResponseModel(BaseModel):
     platform_content_thumbnail_url: str | None = None
     platform_creator_thumbnail_url: str | None = None
     platform_topic_thumbnail_url: str | None = None
+
+
+class MigrationDataResponseModel(GetDataResponseModel):
+    ''':class:`GetDataResponseModel` with ``data_url`` made lenient.
+
+    Used only by the YouTube migration check, where a record whose
+    ``data_url`` is missing, ``null`` or a non-string must count as
+    unnumbered instead of rejecting the whole response. Every other
+    field keeps the base model's strict validation; other callers
+    must keep using :class:`GetDataResponseModel`.
+    '''
+
+    data_url: Any = None
+
+    @field_validator('data_url', mode='before')
+    @classmethod
+    def _lenient_data_url(cls, value: object) -> object:
+        # Coerce a missing/null/non-string data_url to None so the
+        # migration check can classify it as unnumbered; real strings
+        # (valid or malformed) pass through unchanged. The field is
+        # typed Any so the subclass override stays compatible with
+        # the base model's ``data_url: str``.
+        return value if isinstance(value, str) else None
 
 
 class PostFilterRequestModel(BaseModel):
@@ -230,6 +253,7 @@ async def get_data_by_content(
     after: str | None = None,
     first: int = _DEFAULT_PAGE_SIZE,
     retries: int | None = None,
+    data_url_required: bool = True,
 ) -> QueryResponseModel[GetDataResponseModel]:
     '''``GET /api/v1/data/content/{platform}/{entity}/{platform_content_id}``.
 
@@ -237,6 +261,12 @@ async def get_data_by_content(
     *retries* is set, it is forwarded to ``ExchangeClient.get`` so
     deadline-bounded callers can disable the retry backoff; by
     default the GET is issued with the client's own retry behaviour.
+
+    ``data_url`` is required by default. Pass *data_url_required* =
+    False (the YouTube migration check only) to validate with
+    :class:`MigrationDataResponseModel`, which treats a missing,
+    ``null`` or non-string ``data_url`` as ``None`` instead of
+    rejecting the response; every other field stays strict.
     '''
     platform_value: str = _platform_path_component(platform)
     url: str = (
@@ -251,8 +281,20 @@ async def get_data_by_content(
         get_kwargs['retries'] = retries
     response = await client.get(url, **get_kwargs)
     response.raise_for_status()
-    return QueryResponseModel[GetDataResponseModel].model_validate(
-        response.json(),
+    payload: Any = response.json()
+    if data_url_required:
+        return QueryResponseModel[
+            GetDataResponseModel
+        ].model_validate(payload)
+    # The lenient model is a GetDataResponseModel subclass whose
+    # data_url may be None; only the migration check uses this path
+    # and reads nodes duck-typed, so the invariant-generic return is
+    # safe to widen back to the declared type.
+    return cast(
+        'QueryResponseModel[GetDataResponseModel]',
+        QueryResponseModel[MigrationDataResponseModel].model_validate(
+            payload,
+        ),
     )
 
 

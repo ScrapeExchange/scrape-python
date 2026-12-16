@@ -249,7 +249,7 @@ class TestMigrationPathAndKey(unittest.TestCase):
             ),
             (
                 'https://files.scrape.exchange/data-03/v1/a%2F..%2Fb',
-                True,
+                False,
             ),
             ('ftp://files.scrape.exchange/data-03/v1/c', False),
             ('/data-03/v1/c.json.br', False),
@@ -260,6 +260,47 @@ class TestMigrationPathAndKey(unittest.TestCase):
                 self.assertEqual(
                     is_numbered_volume_url(data_url), expected,
                 )
+
+    def test_malformed_url_returns_false_without_raising(self) -> None:
+        cases: list[object] = [
+            # Invalid bracketed hosts (urlsplit raises ValueError).
+            'https://[::1/data-03/v1/c',
+            'https://]/data-03/v1/c',
+            'https://[/data-03/v1/c',
+            'https://[not-an-ip]/data-03/v1/c',
+            # Invalid ports.
+            'https://host:notaport/data-03/v1/c',
+            'https://host:70000/data-03/v1/c',
+            'https://host:-1/data-03/v1/c',
+            'https://host:0/data-03/v1/c',
+            # Whitespace and control characters.
+            ' https://files.scrape.exchange/data-03/v1/c',
+            '\thttps://files.scrape.exchange/data-03/v1/c',
+            'https://files.scrape.exchange /data-03/v1/c',
+            'https://files.scrape.exchange/data-03/v1/c\n',
+            'https://files.scrape.exchange/data-03/v1/c\r\n',
+            'https://files.scrape.exchange/data-03/v1/\x00c',
+            # Missing host.
+            'https:///data-03/v1/c',
+            'https://?x=/data-03/v1/c',
+            # Non-HTTP(S) schemes.
+            'ftp://files.scrape.exchange/data-03/v1/c',
+            'file:///data-03/v1/c',
+            'data:text/html,x',
+            # Encoded traversal / separator ambiguity.
+            'https://files.scrape.exchange/data-03/v1/%2e%2e/c',
+            'https://files.scrape.exchange/data-03/v1/%2E/c',
+            'https://files.scrape.exchange/data-03/v1/a%5Cb',
+            'https://files.scrape.exchange/data-03/v1/%252e/c',
+            # Non-string input.
+            None,
+            123,
+            b'https://files.scrape.exchange/data-03/v1/c',
+            ['https://files.scrape.exchange/data-03/v1/c'],
+        ]
+        for data_url in cases:
+            with self.subTest(data_url=data_url):
+                self.assertFalse(is_numbered_volume_url(data_url))
 
     def test_origin_normalization_and_key_encoding(self) -> None:
         self.assertEqual(
@@ -809,6 +850,178 @@ class TestMigrationDeadline(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(result.outcome, 'migrated')
         self.assertEqual(api.await_args.kwargs.get('retries'), 0)
+
+
+def _record_payload(**overrides: object) -> dict:
+    '''A valid channel-record JSON payload; keys can be overridden.'''
+    record: dict = {
+        'item_id': '11111111-1111-1111-1111-111111111111',
+        'username': 'acct',
+        'schema_username': 'acct',
+        'platform': 'youtube',
+        'entity': 'channel',
+        'version': '1.0.0',
+        'platform_content_id': 'UC1',
+        'source_url': 'https://www.youtube.com/watch?v=x',
+        'last_modified_timestamp': '2026-01-01T00:00:00Z',
+        'created_timestamp': '2026-01-01T00:00:00Z',
+        'data_url': 'https://files.scrape.exchange/data-03/v1/c.json.br',
+    }
+    record.update(overrides)
+    return record
+
+
+def _page_payload(
+    records: list[dict],
+    *,
+    has_next: bool = False,
+    cursor: str | None = None,
+) -> dict:
+    return {
+        'total_count': len(records),
+        'edges': [{'cursor': 'c', 'node': record} for record in records],
+        'page_info': {'has_next_page': has_next, 'end_cursor': cursor},
+    }
+
+
+def _content_client(*pages: dict) -> SimpleNamespace:
+    '''A client whose GET returns real httpx2 JSON page responses.'''
+    import httpx2
+    client = _client()
+    request = httpx2.Request('GET', 'https://scrape.exchange/x')
+    client.get = AsyncMock(side_effect=[
+        httpx2.Response(200, request=request, json=page)
+        for page in pages
+    ])
+    return client
+
+
+class TestMigrationLenientDataUrl(unittest.IsolatedAsyncioTestCase):
+    '''A missing/non-string/malformed node data_url is unnumbered.
+
+    Driven through ``check_channel_migration`` with real httpx2 JSON
+    responses so the lenient ``MigrationDataResponseModel`` and the
+    hardened ``is_numbered_volume_url`` are exercised end to end.
+    '''
+
+    def _redis(self) -> AsyncMock:
+        redis: AsyncMock = AsyncMock()
+        redis.sismember.return_value = False
+        redis.sadd.return_value = 1
+        return redis
+
+    async def test_missing_data_url_is_unnumbered_not_cached(self) -> None:
+        record = _record_payload()
+        record.pop('data_url')
+        client = _content_client(_page_payload([record]))
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
+        )
+        self.assertEqual(result.outcome, 'not_migrated')
+        self.assertTrue(result.exchange_exists)
+        redis.sadd.assert_not_awaited()
+
+    async def test_null_data_url_is_unnumbered(self) -> None:
+        client = _content_client(
+            _page_payload([_record_payload(data_url=None)]),
+        )
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
+        )
+        self.assertEqual(result.outcome, 'not_migrated')
+        self.assertTrue(result.exchange_exists)
+        redis.sadd.assert_not_awaited()
+
+    async def test_non_string_data_url_is_unnumbered(self) -> None:
+        client = _content_client(
+            _page_payload([_record_payload(data_url=123)]),
+        )
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
+        )
+        self.assertEqual(result.outcome, 'not_migrated')
+        self.assertTrue(result.exchange_exists)
+        redis.sadd.assert_not_awaited()
+
+    async def test_malformed_account_url_not_migrated_not_cached(self) -> None:
+        # An invalid bracketed host used to raise ValueError out of
+        # the migration check; it must now classify as unnumbered,
+        # return not_migrated and never be cached.
+        client = _content_client(
+            _page_payload([
+                _record_payload(data_url='https://[::1/data-03/v1/c'),
+            ]),
+        )
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
+        )
+        self.assertEqual(result.outcome, 'not_migrated')
+        self.assertTrue(result.exchange_exists)
+        redis.sadd.assert_not_awaited()
+
+    async def test_lenient_model_still_validates_other_fields(self) -> None:
+        # Only data_url is lenient: a bad item_id must still reject
+        # the response, surfacing as unknown/lookup_error rather than
+        # a silently accepted not_migrated.
+        client = _content_client(
+            _page_payload([_record_payload(item_id='not-a-uuid')]),
+        )
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
+        )
+        self.assertEqual(result.outcome, 'unknown')
+        self.assertEqual(result.reason, 'lookup_error')
+        redis.sadd.assert_not_awaited()
+
+    async def test_strict_get_data_by_content_rejects_missing_data_url(
+        self,
+    ) -> None:
+        # The default (strict) path used by every other caller must
+        # still reject a record with a missing data_url.
+        from pydantic import ValidationError
+        record = _record_payload()
+        record.pop('data_url')
+        client = _content_client(_page_payload([record]))
+        with self.assertRaises(ValidationError):
+            await get_data_by_content(
+                client,  # type: ignore[arg-type]
+                platform='youtube',
+                entity='channel',
+                platform_content_id='UC1',
+            )
+
+    async def test_pagination_requires_all_matching_records_numbered(
+        self,
+    ) -> None:
+        # Page 1 carries a matching record whose data_url is missing
+        # (unnumbered) plus has_next_page; page 2 carries a matching
+        # numbered record. The all-records requirement means one
+        # unnumbered match keeps the channel not_migrated, and the
+        # second page must be fetched with the first page's cursor.
+        missing = _record_payload()
+        missing.pop('data_url')
+        numbered = _record_payload(
+            data_url='https://files.scrape.exchange/data-03/v1/c.json.br',
+        )
+        client = _content_client(
+            _page_payload([missing], has_next=True, cursor='cur1'),
+            _page_payload([numbered]),
+        )
+        redis: AsyncMock = self._redis()
+        result: MigrationResult = await check_channel_migration(
+            client, redis, 'UC1', scraper='channel_scraper',
+        )
+        self.assertEqual(result.outcome, 'not_migrated')
+        self.assertTrue(result.exchange_exists)
+        redis.sadd.assert_not_awaited()
+        self.assertEqual(client.get.await_count, 2)
+        second_params: dict = client.get.await_args_list[1].kwargs['params']
+        self.assertEqual(second_params['after'], 'cur1')
 
 
 if __name__ == '__main__':
