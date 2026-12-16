@@ -3,12 +3,18 @@
 import asyncio
 import os
 import unittest
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis.aioredis
 
 from scrape_exchange.channel_state_reader import ChannelStateUnavailable
+from scrape_exchange.creator_queue import (
+    DEFAULT_CLAIM_TTL,
+    RedisCreatorQueue,
+    TierConfig,
+)
 from scrape_exchange.youtube.rescrape import MigrationResult
 from scrape_exchange.youtube.settings import YouTubeScraperSettings
 from tools import yt_rss_scrape
@@ -403,6 +409,123 @@ class TestProcessChannelObservation(
         self.assertTrue(result)
         queue.redis_client.set.assert_awaited_once_with(
             rss_observation_key('v1', CID), '99999', ex=604800,
+        )
+
+
+class TestUnavailableClaimRecovery(unittest.IsolatedAsyncioTestCase):
+    '''
+    End-to-end worker failure path on a real RedisCreatorQueue
+    (fakeredis): a failed required state read reschedules the
+    claimed channel at its claim expiry without polling, a
+    normal release, feed/failure state changes or SLA.
+    '''
+
+    async def test_unavailable_reschedules_claim_without_release(
+        self,
+    ) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        state = SimpleNamespace(
+            calls=0,
+            worker_ids=[],
+            identities=[],
+        )
+
+        class OneShotQueue(RedisCreatorQueue):
+            '''Real Redis queue that cancels after one claim.'''
+
+            async def claim_batch(
+                self,
+                batch_size: int,
+                worker_id: str,
+                claim_ttl: int = DEFAULT_CLAIM_TTL,
+                cutoff: float | None = None,
+                claim_identity: str | None = None,
+            ) -> list[tuple[str, str, float]]:
+                state.calls += 1
+                if state.calls > 1:
+                    raise asyncio.CancelledError()
+                state.worker_ids.append(worker_id)
+                state.identities.append(claim_identity)
+                return await super().claim_batch(
+                    batch_size, worker_id,
+                    claim_ttl=claim_ttl, cutoff=cutoff,
+                    claim_identity=claim_identity,
+                )
+
+        queue: RedisCreatorQueue = OneShotQueue(
+            redis_dsn='redis://fake',
+            worker_id='w1',
+            platform='test',
+        )
+        queue._redis = redis
+        tiers: list[TierConfig] = [
+            TierConfig(
+                tier=1, min_subscribers=1_000_000,
+                interval_hours=4.0,
+            ),
+        ]
+        queue._tiers = tiers
+        queue._key_queues = queue._build_queue_keys(tiers)
+        now: float = datetime.now(UTC).timestamp()
+        await redis.hset(queue._key_creators, CID, 'name')
+        await redis.hset(queue._key_tiers, CID, '1')
+        await redis.zadd(queue._queue_key(1), {CID: now - 1})
+
+        reader: AsyncMock = AsyncMock()
+        reader.lookup.side_effect = ChannelStateUnavailable('down')
+        settings: RssSettings = _settings(
+            youtube_rescrape_min_subscribers=100000,
+        )
+        watchdog = MagicMock()
+        watchdog.get.return_value = MagicMock()
+        with patch.object(
+            yt_rss_scrape.Watchdog, 'get', return_value=watchdog,
+        ), patch.object(
+            yt_rss_scrape, 'process_channel', new_callable=AsyncMock,
+        ) as process, self.assertRaises(asyncio.CancelledError):
+            await yt_rss_scrape._stream_processor(
+                streamer_id=0,
+                creator_queue=queue,
+                client=MagicMock(),
+                creator_map_backend=MagicMock(),
+                name_map_backend=MagicMock(),
+                channel_validator=MagicMock(),
+                settings=settings,
+                video_queue=MagicMock(),
+                reader=reader,
+            )
+        process.assert_not_awaited()
+
+        # Rescheduled into the established tier at ~now+TTL.
+        score: float | None = await redis.zscore(
+            queue._queue_key(1), CID,
+        )
+        self.assertIsNotNone(score)
+        assert score is not None
+        self.assertGreater(score - now, 590.0)
+        self.assertLess(score - now, 610.0)
+        # The claim was preserved under the unique identity the
+        # worker passed to claim_batch — not released. The
+        # identity is per-claim unique under the worker id.
+        identity: str | None = state.identities[0]
+        self.assertIsNotNone(identity)
+        assert identity is not None
+        worker: str = yt_rss_scrape.get_worker_id()
+        self.assertTrue(identity.startswith(f'{worker}:'))
+        self.assertEqual(len(identity), len(worker) + 1 + 32)
+        self.assertEqual(await queue.claim_owner(CID), identity)
+        self.assertTrue(
+            await redis.hexists(queue._key_claims, CID),
+        )
+        # One claim ran, then cancellation on the next.
+        self.assertEqual(state.calls, 2)
+        # No feed/failure state was written.
+        self.assertIsNone(
+            await redis.hget(queue._key_creator_state, CID),
+        )
+        self.assertEqual(
+            await redis.exists(f'{queue._no_feeds_prefix}{CID}'),
+            0,
         )
 
 

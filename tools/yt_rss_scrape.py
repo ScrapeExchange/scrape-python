@@ -24,6 +24,7 @@ from time import monotonic
 from datetime import UTC
 from datetime import datetime
 from typing import Any, Awaitable, TypeVar
+from uuid import uuid4
 
 from scrape_exchange.brotli import brotli_read, brotli_write_async
 import orjson
@@ -2854,6 +2855,49 @@ async def _timed(
         _observe_phase(phase, started)
 
 
+async def _recover_unavailable_claim(
+    creator_queue: CreatorQueue,
+    channel_id: str,
+    claim_identity: str | None,
+) -> None:
+    '''Reschedule a channel whose required state read failed.
+
+    ``RedisCreatorQueue.claim_batch`` removes the member from
+    its tier queue and leaves only a field-TTL claim, so a
+    worker that cannot read channel state would otherwise
+    leave the channel unqueued until the claim expires and a
+    fleet-wide orphan scan re-queues it. When the claim was
+    taken with a unique identity, the claim is preserved (no
+    poll, no normal release, no feed/failure state change, no
+    SLA) and the member is atomically rescheduled into its
+    established tier at the claim's expiry.
+
+    Any failure here is non-fatal: the claim simply expires
+    and the existing orphan recovery remains the fallback.
+    '''
+    if claim_identity is None:
+        return
+    if not isinstance(creator_queue, RedisCreatorQueue):
+        return
+    try:
+        rescheduled: bool = await creator_queue.recover_claim(
+            channel_id, claim_identity,
+        )
+    except Exception as exc:
+        logging.warning(
+            'Targeted claim recovery failed; leaving claim '
+            'for orphan recovery',
+            exc_info=exc, extra={'channel_id': channel_id},
+        )
+        return
+    if not rescheduled:
+        logging.info(
+            'Claim recovery skipped; the claim is no longer '
+            'held under this identity',
+            extra={'channel_id': channel_id},
+        )
+
+
 async def _stream_processor(
     streamer_id: int,
     creator_queue: CreatorQueue,
@@ -2896,9 +2940,22 @@ async def _stream_processor(
         # genuinely idle queue keeps the watchdog fresh.
         Watchdog.get().touch_work()
         try:
+            floor: int = _rescrape_floor(settings)
+            claim_identity: str | None = None
+            if (
+                floor > 0
+                and isinstance(creator_queue, RedisCreatorQueue)
+            ):
+                # Unique per-claim identity: worker_id alone
+                # repeats across claims by the same worker, so
+                # a stale recovery write from an earlier claim
+                # could otherwise clobber a newer one.
+                claim_identity = f'{worker_id}:{uuid4().hex}'
             t0: float = monotonic()
             batch: list[tuple[str, str, float]] = (
-                await creator_queue.claim_batch(1, worker_id)
+                await creator_queue.claim_batch(
+                    1, worker_id, claim_identity=claim_identity,
+                )
             )
             _observe_phase('claim', t0)
 
@@ -2914,12 +2971,14 @@ async def _stream_processor(
             )
 
             history: RssHistory | None = None
-            floor: int = _rescrape_floor(settings)
             if floor > 0:
                 history = await _load_rss_history(
                     creator_queue, reader, settings, cid,
                 )
                 if history.unavailable:
+                    await _recover_unavailable_claim(
+                        creator_queue, cid, claim_identity,
+                    )
                     continue
                 effective_count: int | None = (
                     history.channel_count

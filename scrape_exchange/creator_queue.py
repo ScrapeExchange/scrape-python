@@ -284,6 +284,7 @@ class CreatorQueue(ABC):
         worker_id: str,
         claim_ttl: int = DEFAULT_CLAIM_TTL,
         cutoff: float | None = None,
+        claim_identity: str | None = None,
     ) -> list[tuple[str, str, float]]:
         '''
         Atomically pop up to *batch_size* creators that
@@ -291,6 +292,16 @@ class CreatorQueue(ABC):
 
         :param cutoff: Unix timestamp ceiling.
             Defaults to ``now`` when ``None``.
+        :param claim_identity: Optional unique identity for
+            this claim. Backends with expiring server-side
+            claims store it as the claim's owner value so a
+            later targeted recovery can verify the claim has
+            not been superseded — a ``worker_id`` alone
+            repeats across claims by the same worker.
+            ``None`` (the default) keeps the historical
+            behaviour of claiming under ``worker_id``.
+            Backends without server-side claim identities
+            accept and ignore it.
 
         Fills from tier 1 first, then tier 2, etc.
 
@@ -1046,7 +1057,11 @@ class FileCreatorQueue(CreatorQueue):
         worker_id: str,
         claim_ttl: int = DEFAULT_CLAIM_TTL,
         cutoff: float | None = None,
+        claim_identity: str | None = None,
     ) -> list[tuple[str, str, float]]:
+        # ``claim_identity`` is accepted for API symmetry with
+        # the Redis backend and ignored: the in-memory claimed
+        # set has no server-side claim identities to verify.
         ts: float = (
             cutoff
             if cutoff is not None
@@ -1482,6 +1497,67 @@ return 1
 '''
 
 
+# Reschedule a claimed creator at its claim expiry without
+# releasing the claim, for a worker whose required state read
+# failed. Guards against stale writes and never overwrites an
+# existing schedule. All keys are declared for Dragonfly.
+#
+# KEYS[1..N]   = queue:1..queue:N
+# KEYS[N+1]    = tiers hash
+# KEYS[N+2]    = claims hash
+# KEYS[N+3]    = excluded set
+# ARGV[1]      = creator id
+# ARGV[2]      = claim identity (must equal the claim value)
+# ARGV[3]      = score (the claim's expiry)
+# ARGV[4]      = number of tier queues (N)
+# ARGV[5+i]    = tier number belonging to KEYS[i]
+#
+# Returns 1 when rescheduled, 0 when the claim is stale,
+# 2 when the creator is excluded, 3 when already queued.
+
+_LUA_RECOVER_CLAIM: str = '''\
+local num_q = tonumber(ARGV[4])
+local cid = ARGV[1]
+-- Stale guard: the claim must still be held under this exact
+-- identity. A worker_id alone repeats when the same worker
+-- reacquires the creator after a claim expired, so the
+-- identity is unique per claim.
+if redis.call('HGET', KEYS[num_q + 2], cid) ~= ARGV[2] then
+    return 0
+end
+-- Never reinsert an operator-removed member.
+if redis.call('SISMEMBER', KEYS[num_q + 3], cid) == 1 then
+    return 2
+end
+-- Never overwrite an existing schedule: a member already
+-- queued in any tier keeps its current score, which also
+-- makes repeat recoveries idempotent.
+for i = 1, num_q do
+    if redis.call('ZSCORE', KEYS[i], cid) then
+        return 3
+    end
+end
+-- Established tier from the tiers hash; when the entry is
+-- missing, self-heal it like release() so the cid never
+-- becomes a zset orphan. An unknown tier falls back to the
+-- lowest-priority declared queue.
+local tier = redis.call('HGET', KEYS[num_q + 1], cid)
+local target = KEYS[num_q]
+if tier then
+    for i = 1, num_q do
+        if ARGV[4 + i] == tier then
+            target = KEYS[i]
+            break
+        end
+    end
+else
+    redis.call('HSET', KEYS[num_q + 1], cid, ARGV[4 + num_q])
+end
+redis.call('ZADD', target, ARGV[3], cid)
+return 1
+'''
+
+
 class RedisCreatorQueue(CreatorQueue):
     '''
     Redis-backed queue using per-tier sorted sets.
@@ -1579,6 +1655,7 @@ class RedisCreatorQueue(CreatorQueue):
 
         self._claim_script: Any = None
         self._schedule_script: Any = None
+        self._recover_script: Any = None
 
     def use_queue_keys(self, keys: list[str]) -> None:
         '''Use *keys* as the tier queues for operations that must drop
@@ -1660,6 +1737,11 @@ class RedisCreatorQueue(CreatorQueue):
         self._schedule_script = (
             self._redis.register_script(
                 _LUA_SCHEDULE_IF_ABSENT,
+            )
+        )
+        self._recover_script = (
+            self._redis.register_script(
+                _LUA_RECOVER_CLAIM,
             )
         )
 
@@ -1950,6 +2032,7 @@ class RedisCreatorQueue(CreatorQueue):
         worker_id: str,
         claim_ttl: int = DEFAULT_CLAIM_TTL,
         cutoff: float | None = None,
+        claim_identity: str | None = None,
     ) -> list[tuple[str, str, float]]:
         self._ensure_lua_scripts()
         ts: float = (
@@ -1967,7 +2050,11 @@ class RedisCreatorQueue(CreatorQueue):
                 args=[
                     str(ts),
                     str(batch_size),
-                    worker_id,
+                    # The claim's owner value: the unique
+                    # identity when the caller opts in, else
+                    # the worker id (unchanged behaviour).
+                    worker_id if claim_identity is None
+                    else claim_identity,
                     str(claim_ttl),
                 ],
             )
@@ -1980,6 +2067,84 @@ class RedisCreatorQueue(CreatorQueue):
                 float(raw[i + 2]),
             ))
         return result
+
+    async def recover_claim(
+        self,
+        creator_id: str,
+        claim_identity: str,
+        *,
+        claim_ttl: int = DEFAULT_CLAIM_TTL,
+    ) -> bool:
+        '''
+        Reschedule a claimed creator at its claim expiry
+        without releasing the claim.
+
+        For a worker whose required state read failed:
+        :meth:`claim_batch` removes the member from its tier
+        queue and leaves only the field-TTL claim, so the
+        channel would otherwise sit unqueued until the claim
+        expires and a fleet-wide orphan scan re-queues it.
+        This atomically puts the member back into its
+        established tier at ``now + claim_ttl`` — the moment
+        the claim lapses — while preserving the unexpired
+        claim, so the member cannot be claimed early.
+
+        Guards (one script, all keys declared for Dragonfly):
+
+        * the claims hash must still map the creator to
+          *claim_identity* (a ``worker_id`` alone repeats
+          across claims by the same worker, so the identity
+          is unique per claim);
+        * excluded (operator-removed) members are never
+          reinserted;
+        * a member already queued in any tier keeps its
+          existing schedule (repeat calls are idempotent).
+
+        :param creator_id: the claimed creator id.
+        :param claim_identity: the unique identity passed to
+            :meth:`claim_batch` when this worker claimed the
+            creator.
+        :param claim_ttl: the claim TTL (seconds) the claim
+            was taken with; the rescheduled score is
+            ``now + claim_ttl``.
+        :returns: ``True`` when the member was rescheduled;
+            ``False`` when a guard skipped the write (stale
+            identity, excluded, or already queued). Redis
+            failures propagate — callers must keep their
+            fallback recovery (the claim simply expires and
+            the fleet orphan scan re-queues the member).
+        '''
+
+        if (
+            not self._key_queues
+            or len(self._tiers) != len(self._key_queues)
+        ):
+            # Nothing to schedule into before populate().
+            return False
+        self._ensure_lua_scripts()
+        now: float = datetime.now(UTC).timestamp()
+        tiers: list[str] = [
+            str(tc.tier)
+            for tc in sorted(self._tiers, key=lambda t: t.tier)
+        ]
+        result: int = int(
+            await self._recover_script(
+                keys=[
+                    *self._key_queues,
+                    self._key_tiers,
+                    self._key_claims,
+                    self._key_excluded,
+                ],
+                args=[
+                    creator_id,
+                    claim_identity,
+                    str(now + claim_ttl),
+                    str(len(self._key_queues)),
+                    *tiers,
+                ],
+            )
+        )
+        return result == 1
 
     async def release(
         self,
