@@ -468,7 +468,7 @@ def _record_player_response(
         or not shape['has_title']
         or not shape['has_thumbnails']
     ):
-        logging.warning(
+        logging.debug(
             'InnerTube PLAYER returned sparse videoDetails',
             extra={
                 'video_id': video_id,
