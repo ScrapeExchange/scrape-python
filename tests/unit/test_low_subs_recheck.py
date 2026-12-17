@@ -17,7 +17,6 @@ from scrape_exchange.channel_scrape_queue import (
     ChannelState,
     RedisChannelScrapeQueue,
 )
-from scrape_exchange.youtube import low_subs_recheck
 from scrape_exchange.youtube.low_subs_recheck import (
     BrowseResult,
     LowSubsEntry,
@@ -34,6 +33,7 @@ from scrape_exchange.youtube.low_subs_recheck import (
     read_low_subs_released,
 )
 from scrape_exchange.youtube.youtube_channel import YouTubeChannel
+from scrape_exchange.youtube.rescrape import needs_migration_check
 
 NOW: float = 1_000_000.0
 DAY: float = 86400.0
@@ -329,9 +329,8 @@ class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.not_due, 1)
         self.assertEqual(summary.lookups, 1)
 
-    async def test_migration_order_across_spool_batches(self) -> None:
-        '''The migration pass re-reads its spool in priority order
-        across batch boundaries: never-checked first by descending
+    async def test_migration_spool_preserves_priority_and_ties(self) -> None:
+        '''The migration pass re-reads its spool in priority order: never-checked first by descending
         count, unknown counts last, equal keys in scan order.'''
         scanned: list[tuple[str, dict[str, object]]] = [
             ('i:UCmid', {'subscriber_count': '50',
@@ -361,11 +360,7 @@ class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
         async def migration_filter(entry: LowSubsEntry) -> bool:
             return True
 
-        with (
-            patch.object(self.queue, 'iter_parked', fake_iter),
-            patch.object(low_subs_recheck, '_SPOOL_CHUNK', 1),
-            patch.object(low_subs_recheck, '_SPOOL_FANIN', 2),
-        ):
+        with patch.object(self.queue, 'iter_parked', fake_iter):
             summary: RecheckSummary = await recheck_low_subs_channels(
                 self.queue, _settings(), browse,
                 apply=False, now=NOW, recheck_after_days=30,
@@ -462,6 +457,37 @@ class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lookups, 10)
         self.assertEqual(max_in_flight, 2)
 
+    async def test_cancellation_drains_active_browses(self) -> None:
+        await self._park('UCa', subs='50')
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+        release = asyncio.Event()
+
+        async def browse(channel_id: str) -> BrowseResult:
+            started.set()
+            try:
+                await release.wait()
+                return BrowseResult(data={}, is_topic=False)
+            finally:
+                stopped.set()
+
+        async def migration_filter(entry: LowSubsEntry) -> bool:
+            return True
+
+        task = asyncio.create_task(recheck_low_subs_channels(
+            self.queue, _settings(), browse,
+            apply=True, now=NOW, recheck_after_days=30,
+            limit=None, concurrency=1, migration_filter=migration_filter,
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(stopped.is_set())
+        finally:
+            release.set()
+
     async def test_dry_run_migration_writes_nothing(self) -> None:
         '''A filtered dry run counts lookups and decisions but writes
         nothing, even for a channel that would be re-queued.'''
@@ -489,6 +515,33 @@ class TestRecheckChannels(unittest.IsolatedAsyncioTestCase):
         self.browse.assert_awaited_once_with('UCa')
         self.assertEqual(await self._snapshot(), before)
         self.assertIn('dry_run=true', summary.line(False))
+
+    async def test_stored_count_requeues_for_week_without_browse(self) -> None:
+        # A hard-coded 100,000 cutoff would reject this requeue.
+        member: str = await self._park('UCa', subs='110000')
+        await self.queue.set_meta(member, successful_scrapes='0')
+        settings: MagicMock = _settings()
+        settings.youtube_rescrape_min_subscribers = 120_000
+        migration_filter = AsyncMock(return_value=False)
+        summary: RecheckSummary = await recheck_low_subs_channels(
+            self.queue, settings, self.browse,
+            apply=True, now=NOW, recheck_after_days=30,
+            limit=1, concurrency=1, migration_filter=migration_filter,
+        )
+        self.assertEqual(summary.requeued, 1)
+        self.assertEqual(summary.checked, 0)
+        migration_filter.assert_not_awaited()
+        self.browse.assert_not_awaited()
+        tier: int = self.queue.tier_for_sub_count(110_000)
+        self.assertEqual(
+            await self.redis.zscore(self.queue._k_scheduled(tier), member),
+            NOW + 7 * DAY,
+        )
+        meta: dict[str, str] = await self.queue.get_meta(member)
+        self.assertEqual(meta['successful_scrapes'], '0')
+        self.assertTrue(needs_migration_check(
+            meta, floor=settings.youtube_rescrape_min_subscribers,
+        ))
 
     async def test_grown_channel_requeued(self) -> None:
         member: str = await self._park('UCa')

@@ -59,6 +59,9 @@ _LAYOUT_SEGMENTS: frozenset[str] = frozenset({'v1', 'v2'})
 _ENCODED_AMBIGUITY: re.Pattern[str] = re.compile(
     r'%(?:2e|2f|5c|25)', re.IGNORECASE,
 )
+_INVALID_PERCENT_ESCAPE: re.Pattern[str] = re.compile(
+    r'%(?![0-9a-fA-F]{2})',
+)
 _PAGE_SIZE: int = 100
 # Overall deadline for one migration check (Dragonfly lookup + every
 # API page together including rate limiter waits + cache write). The
@@ -128,8 +131,9 @@ def historical_subscribers(
     ``successful_scrapes`` counter, a legacy record (present state,
     missing counter and a recorded attempt), or, when *allow_parked* is
     true, a measured ``low_subs`` parked record. A missing state, an
-    explicit zero counter, a malformed counter, or a missing,
-    malformed or non-positive count yields ``None``.
+    explicit zero or malformed counter, or an invalid count generally
+    yields ``None``. A scheduled record stamped by the parked recheck
+    retains its measured history even without a completed full scrape.
     '''
     if not meta:
         return None
@@ -143,6 +147,8 @@ def historical_subscribers(
         return count
     if state != ChannelState.SCHEDULED.value:
         return None
+    if _valid_timestamp(meta.get('checked_at')):
+        return count
     counter: bool | None = _positive_counter(
         meta.get('successful_scrapes'),
     )
@@ -201,14 +207,17 @@ def is_numbered_volume_url(data_url: object) -> bool:
     '''True when *data_url* names a record on a numbered volume.
 
     Requires an HTTP(S) URL with a host whose raw path is
-    ``/data-NN/(v1|v2)/...``, with no empty, ``.``, ``..`` or
+    ``/data-NN/(v1|v2)/<asset>``, with no empty, ``.``, ``..`` or
     percent-encoded traversal/separator segments (``%2e``, ``%2f``,
-    ``%5c``, ``%25``). Malformed input — a non-string, an invalid
+    ``%5c``, ``%25``). Raw backslashes and invalid percent escapes
+    are rejected. Malformed input — a non-string, an invalid
     bracketed host or port, whitespace or control characters, a
     missing host or a non-HTTP(S) scheme — returns False instead of
     raising.
     '''
     if not isinstance(data_url, str) or not data_url:
+        return False
+    if '\\' in data_url or _INVALID_PERCENT_ESCAPE.search(data_url):
         return False
     if any(
         character.isspace() or not character.isprintable()
@@ -237,7 +246,7 @@ def is_numbered_volume_url(data_url: object) -> bool:
     if _ENCODED_AMBIGUITY.search(path):
         return False
     segments: list[str] = path.split('/')[1:]
-    if not segments:
+    if len(segments) < 3:
         return False
     if any(
         segment == '' or segment in ('.', '..')
@@ -246,7 +255,7 @@ def is_numbered_volume_url(data_url: object) -> bool:
         return False
     if not _VOLUME_SEGMENT.fullmatch(segments[0]):
         return False
-    if len(segments) < 2 or segments[1] not in _LAYOUT_SEGMENTS:
+    if segments[1] not in _LAYOUT_SEGMENTS:
         return False
     return True
 

@@ -263,6 +263,11 @@ class TestMigrationPathAndKey(unittest.TestCase):
 
     def test_malformed_url_returns_false_without_raising(self) -> None:
         cases: list[object] = [
+            'https://files.scrape.exchange/data-03/v1',
+            r'https://files.scrape.exchange/data-03/v1/a\..\c',
+            'https://files.scrape.exchange/data-03/v1/c%zz',
+            'https://files.scrape.exchange/data-03/v1/c%',
+            'https://files.scrape.exchange/data-03/v1/c%2',
             # Invalid bracketed hosts (urlsplit raises ValueError).
             'https://[::1/data-03/v1/c',
             'https://]/data-03/v1/c',
@@ -301,6 +306,11 @@ class TestMigrationPathAndKey(unittest.TestCase):
         for data_url in cases:
             with self.subTest(data_url=data_url):
                 self.assertFalse(is_numbered_volume_url(data_url))
+
+    def test_well_formed_percent_escape_in_asset_name(self) -> None:
+        self.assertTrue(is_numbered_volume_url(
+            'https://files.scrape.exchange/data-03/v2/a%20b.json.br',
+        ))
 
     def test_origin_normalization_and_key_encoding(self) -> None:
         self.assertEqual(

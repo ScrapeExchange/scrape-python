@@ -12,13 +12,14 @@ videos.
 
 import asyncio
 import enum
-import heapq
 import json
 import logging
-import os
+import sqlite3
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, closing
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -49,15 +50,7 @@ __all__ = [
 ]
 
 SECONDS_PER_DAY: float = 86400.0
-
-# The migration re-check spools the due entries of its single scan to
-# temporary disk runs of this many entries, sorted per run, so the
-# scan never holds more than one chunk in memory. The runs are re-read
-# in priority order, merged in groups of this many files so the open
-# file handles stay bounded however many records are parked.
-_SPOOL_CHUNK: int = 512
-_SPOOL_FANIN: int = 64
-
+REQUEUE_DELAY_SECONDS: float = 7 * SECONDS_PER_DAY
 
 async def read_low_subs_released(redis: aioredis.Redis) -> set[str]:
     '''The channel IDs the channel pass moved out of ``low_subs``.'''
@@ -161,6 +154,20 @@ def effective_count(fresh: int | None, stored: int | None) -> int | None:
     '''The fresh count, else the stored one: a single parse miss must
     not make a known channel tiny.'''
     return fresh if fresh is not None else stored
+
+
+def _count_for_delayed_requeue(
+    entry: LowSubsEntry, settings: YouTubeScraperSettings,
+) -> int | None:
+    count: int | None = entry.subscriber_count
+    floor: int = settings.youtube_rescrape_min_subscribers
+    if (
+        isinstance(floor, int)
+        and count is not None
+        and settings.channel_min_subscribers < count < floor
+    ):
+        return count
+    return None
 
 
 def decide(
@@ -310,118 +317,68 @@ async def _recheck_one(
     await queue.mark_low_subs_released(entry.channel_id)
 
 
-def _write_spool_run(entries: list[LowSubsEntry], spool_dir: str) -> str:
-    '''Write one priority-sorted spool run; return its path.'''
-    entries.sort(key=_priority_key)
-    fd: int
-    path: str
-    fd, path = tempfile.mkstemp(
-        dir=spool_dir, prefix='run-', suffix='.jsonl',
-    )
-    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        entry: LowSubsEntry
-        for entry in entries:
-            handle.write(json.dumps(asdict(entry)))
-            handle.write('\n')
-    return path
-
-
-def _read_spool_run(path: str) -> Iterator[LowSubsEntry]:
-    '''The entries of one spool run, in its stored order.'''
-    with open(path, encoding='utf-8') as handle:
-        line: str
-        for line in handle:
-            values: dict[str, Any] = json.loads(line)
-            yield LowSubsEntry(**values)
-
-
 async def _spool_due_entries(
     queue: RedisChannelScrapeQueue,
     cutoff: float,
-    spool_dir: str,
-) -> tuple[list[str], int]:
-    '''One scan of the ``low_subs`` state hash into temporary spool
-    runs: every due entry is written in chunks of ``_SPOOL_CHUNK``,
-    each chunk sorted, so the scan holds no more than one chunk in
-    memory however many records are parked. ``iter_parked`` is
-    unordered; the runs restore the priority order when they are
-    re-read. Returns the run paths and the number of entries not due
-    yet.'''
-    runs: list[str] = []
-    chunk: list[LowSubsEntry] = []
+    spool: sqlite3.Connection,
+) -> int:
+    """Store due entries and their priority in a temporary database."""
+    spool.execute('PRAGMA cache_size = -2048')
+    spool.execute('PRAGMA temp_store = FILE')
+    spool.execute(
+        'CREATE TABLE due (checked INTEGER, unknown INTEGER, '
+        'priority INTEGER, payload TEXT NOT NULL)',
+    )
+    spool.execute(
+        'CREATE INDEX due_priority ON due (checked, unknown, priority)',
+    )
     not_due: int = 0
-    async for member, record in queue.iter_parked(ChannelState.LOW_SUBS):
-        parsed: list[LowSubsEntry] = parse_low_subs_entries(
-            [(member, record)],
-        )
-        if not parsed:
-            continue
-        entry: LowSubsEntry = parsed[0]
-        if entry.checked_at is not None and entry.checked_at > cutoff:
-            not_due += 1
-            continue
-        chunk.append(entry)
-        if len(chunk) >= _SPOOL_CHUNK:
-            runs.append(_write_spool_run(chunk, spool_dir))
-            chunk = []
-    if chunk:
-        runs.append(_write_spool_run(chunk, spool_dir))
-    return runs, not_due
-
-
-def _merge_spool_runs(runs: list[str], spool_dir: str) -> list[str]:
-    '''Merge the spool runs in groups of ``_SPOOL_FANIN`` until few
-    enough remain to re-read in one pass, bounding the open file
-    handles. Merging keeps the priority order and the stable tie
-    order, and removes the merged-away run files.'''
-    while len(runs) > _SPOOL_FANIN:
-        merged: list[str] = []
-        for start in range(0, len(runs), _SPOOL_FANIN):
-            group: list[str] = runs[start:start + _SPOOL_FANIN]
-            if len(group) == 1:
-                merged.append(group[0])
-                continue
-            fd: int
-            path: str
-            fd, path = tempfile.mkstemp(
-                dir=spool_dir, prefix='merge-', suffix='.jsonl',
+    with spool:
+        async for member, record in queue.iter_parked(
+            ChannelState.LOW_SUBS,
+        ):
+            parsed: list[LowSubsEntry] = parse_low_subs_entries(
+                [(member, record)],
             )
-            with os.fdopen(fd, 'w', encoding='utf-8') as out:
-                for entry in heapq.merge(
-                    *(_read_spool_run(run) for run in group),
-                    key=_priority_key,
-                ):
-                    out.write(json.dumps(asdict(entry)))
-                    out.write('\n')
-            for run in group:
-                os.unlink(run)
-            merged.append(path)
-        runs = merged
-    return runs
+            if not parsed:
+                continue
+            entry: LowSubsEntry = parsed[0]
+            if entry.checked_at is not None and entry.checked_at > cutoff:
+                not_due += 1
+                continue
+            spool.execute(
+                'INSERT INTO due VALUES (?, ?, ?, ?)',
+                (*_priority_key(entry), json.dumps(asdict(entry))),
+            )
+    return not_due
 
 
 async def _stream_eligible(
-    runs: list[str],
+    spool: sqlite3.Connection,
+    settings: YouTubeScraperSettings,
     migration_filter: MigrationFilterFn,
     limit: int | None,
     summary: RecheckSummary,
 ) -> AsyncIterator[LowSubsEntry]:
-    '''The spooled entries in priority order, each through
-    *migration_filter*: eligible ones are yielded, excluded ones stay
-    parked and are counted in ``filtered``. The stream stops as soon
-    as *limit* entries are eligible, so no further lookups happen.'''
+    """Filter entries in priority order, preserving scan order on ties."""
     selected: int = 0
-    for entry in heapq.merge(
-        *(_read_spool_run(run) for run in runs), key=_priority_key,
-    ):
-        if limit is not None and selected >= limit:
-            return
-        summary.lookups += 1
-        if await migration_filter(entry):
-            selected += 1
-            yield entry
-        else:
-            summary.filtered += 1
+    with closing(spool.execute(
+        'SELECT payload FROM due ORDER BY checked, unknown, priority, rowid',
+    )) as rows:
+        for (payload,) in rows:
+            if limit is not None and selected >= limit:
+                return
+            entry: LowSubsEntry = LowSubsEntry(**json.loads(payload))
+            if _count_for_delayed_requeue(entry, settings) is not None:
+                selected += 1
+                yield entry
+                continue
+            summary.lookups += 1
+            if await migration_filter(entry):
+                selected += 1
+                yield entry
+            else:
+                summary.filtered += 1
 
 
 async def _recheck_stream(
@@ -440,21 +397,43 @@ async def _recheck_stream(
     stream is.'''
     max_active: int = max(concurrency, 1)
     pending: set[asyncio.Task[None]] = set()
-    async for entry in entries:
-        pending.add(asyncio.create_task(
-            _recheck_one(
-                queue, settings, browse, entry, summary,
-                apply=apply, now=now,
-            ),
-        ))
-        if len(pending) >= max_active:
-            done, pending = await asyncio.wait(
-                pending, return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in done:
-                task.result()
-    if pending:
-        await asyncio.gather(*pending)
+    try:
+        async for entry in entries:
+            count: int | None = _count_for_delayed_requeue(entry, settings)
+            if count is not None:
+                if apply:
+                    await queue.unmark(
+                        entry.member, score=now + REQUEUE_DELAY_SECONDS,
+                        tier=queue.tier_for_sub_count(count),
+                    )
+                    # Preserve the measured parked history after unmark
+                    # clears the parked fields on channel-server.
+                    await queue.set_meta(
+                        entry.member, subscriber_count=str(count),
+                        checked_at=str(int(now)),
+                    )
+                    await queue.mark_low_subs_released(entry.channel_id)
+                summary.requeued += 1
+                continue
+            pending.add(asyncio.create_task(
+                _recheck_one(
+                    queue, settings, browse, entry, summary,
+                    apply=apply, now=now,
+                ),
+            ))
+            if len(pending) >= max_active:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED,
+                )
+                await asyncio.gather(*done)
+        if pending:
+            await asyncio.gather(*pending)
+
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _recheck_migration(
@@ -471,24 +450,25 @@ async def _recheck_migration(
 ) -> RecheckSummary:
     '''The migration-filtered pass, bounded by the parked-record count
     and the limit alike: a single scan spools the due entries into a
-    temporary disk spool in sorted chunks, the spool is re-read in
+    temporary indexed database with a bounded page cache, read in
     priority order without repeated queue scans, the filter stops at
     *limit* eligible entries, and no more than *concurrency* browses
     run at once.'''
     summary: RecheckSummary = RecheckSummary()
     cutoff: float = now - recheck_after_days * SECONDS_PER_DAY
-    with tempfile.TemporaryDirectory(prefix='low-subs-recheck-') as spool:
-        runs, not_due = await _spool_due_entries(queue, cutoff, spool)
-        if limit is None:
-            summary.not_due = not_due
-        merged: list[str] = await asyncio.to_thread(
-            _merge_spool_runs, runs, spool,
-        )
-        await _recheck_stream(
-            queue, settings, browse, summary,
-            _stream_eligible(merged, migration_filter, limit, summary),
-            apply=apply, now=now, concurrency=concurrency,
-        )
+    with tempfile.TemporaryDirectory(prefix='low-subs-recheck-') as spool_dir:
+        spool_path: Path = Path(spool_dir) / 'due.sqlite3'
+        with closing(sqlite3.connect(spool_path)) as spool:
+            not_due: int = await _spool_due_entries(queue, cutoff, spool)
+            if limit is None:
+                summary.not_due = not_due
+            async with aclosing(_stream_eligible(
+                spool, settings, migration_filter, limit, summary,
+            )) as entries:
+                await _recheck_stream(
+                    queue, settings, browse, summary, entries,
+                    apply=apply, now=now, concurrency=concurrency,
+                )
     return summary
 
 
@@ -511,7 +491,9 @@ async def recheck_low_subs_channels(
     When *migration_filter* is supplied, entries are streamed in
     priority order (never checked first, measured count descending,
     unknown last, stable ties) and the filter decides whether each may
-    be checked; excluded entries stay parked and are counted in
+    be checked. A stored count strictly between the permanent minimum
+    and the temporary floor qualifies for a delayed requeue without a
+    lookup or browse. Other excluded entries stay parked and count in
     ``filtered``. That pass is bounded: one scan spools the due
     entries to a temporary disk spool that is re-read in priority
     order, lookups stop once *limit* entries are eligible, and no more
