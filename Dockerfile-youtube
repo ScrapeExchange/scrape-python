@@ -1,0 +1,119 @@
+# syntax=docker/dockerfile:1
+#
+# YouTube-only image for the yt scraping tools:
+#   tools/yt_video_scrape.py
+#   tools/yt_channel_scrape.py
+#   tools/yt_rss_scrape.py
+#   tools/yt_discover_search.py
+#
+# Same Python environment as the full Dockerfile, minus everything the
+# YouTube scrapers do not use: no Camoufox/Firefox browser assets or
+# browser system libraries, no Playwright/TikTokApi packages, and no
+# TikTok/Instagram/Twitch/OnlyFans data directories or env vars.
+
+# ── Builder stage ────────────────────────────────────────────────
+FROM python:3.14-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        curl \
+        libcurl4-openssl-dev \
+        libssl-dev \
+        unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+WORKDIR /app
+
+# Deno is required by the YouTube video/channel scrapers for yt-dlp's
+# JavaScript/PO-token handling.
+ENV DENO_INSTALL=/usr/local/deno
+RUN curl -fsSL https://deno.land/install.sh \
+    | DENO_INSTALL=${DENO_INSTALL} sh
+
+# Install dependencies first (layer caching)
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
+
+# Copy project source and install it
+COPY scrape_exchange/ scrape_exchange/
+COPY tools/ tools/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev
+
+# Camoufox/Playwright/TikTokApi are only used by the TikTok, Instagram,
+# Twitch and OnlyFans scrapers. Remove them after the final sync (which
+# would otherwise reinstall them from the lockfile); their browser
+# assets are never fetched, so the YouTube image stays lean.
+RUN uv pip uninstall --python /app/.venv/bin/python \
+        camoufox playwright tiktokapi \
+    && rm -rf /root/.cache/camoufox /app/.venv/lib/python3.14/site-packages/playwright/driver
+
+# Wheels often include caches, test suites, development headers and
+# native debug symbols. None are needed by the running application.
+RUN find /app/.venv -type d -name __pycache__ \
+        -prune -exec rm -rf '{}' + \
+    && find /app/.venv -type f \( -name '*.pyc' -o -name '*.pyo' \) \
+        -delete \
+    && rm -rf \
+        /app/.venv/lib/python3.14/site-packages/numpy/*/tests \
+        /app/.venv/lib/python3.14/site-packages/numpy/tests \
+        /app/.venv/lib/python3.14/site-packages/pandas/tests \
+        /app/.venv/lib/python3.14/site-packages/pyarrow/include \
+        /app/.venv/lib/python3.14/site-packages/pyarrow/src \
+        /app/.venv/lib/python3.14/site-packages/pyarrow/tests \
+    && find /app/.venv -type f \
+        \( -perm /111 -o -name '*.so' -o -name '*.so.*' \) \
+        -exec sh -c 'for file do \
+            if readelf -h "$file" >/dev/null 2>&1; then \
+                strip --strip-unneeded "$file"; \
+            fi; \
+        done' sh '{}' +
+
+# ── Runtime stage ────────────────────────────────────────────────
+FROM python:3.14-slim
+
+# The YouTube scrapers need no browser/GTK/X11/cairo system libraries.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Deno is required by the video scraper for PO token handling.
+ENV DENO_INSTALL=/usr/local/deno
+COPY --from=builder /usr/local/deno /usr/local/deno
+ENV PATH="${DENO_INSTALL}/bin:${PATH}"
+ENV DENO_PATH="${DENO_INSTALL}/bin/deno"
+
+WORKDIR /app
+
+# Copy the venv from builder
+COPY --from=builder /app/.venv /app/.venv
+ENV PATH="/app/.venv/bin:${PATH}" \
+    PYTHONPATH=/app \
+    PYTHONDONTWRITEBYTECODE=1
+
+# Copy project source
+COPY scrape_exchange/ scrape_exchange/
+COPY tools/ tools/
+
+# Create default directories
+RUN mkdir -p /data/videos /data/channels \
+    /var/log/scrape/scraper \
+    /var/tmp/yt_dlp_cache
+
+# Sensible defaults for container environment
+ENV YOUTUBE_VIDEO_DATA_DIR=/data/videos \
+    YOUTUBE_CHANNEL_DATA_DIR=/data/channels \
+    YOUTUBE_CHANNEL_LIST=/data/channels.lst \
+    YOUTUBE_CHANNEL_MAP_FILE=/data/channel_map.csv \
+    RSS_QUEUE_FILE=/data/rss-queue.json \
+    NO_FEEDS_FILE=/data/rss-no-feeds.txt \
+    YTDLP_CACHE_DIR=/var/tmp/yt_dlp_cache \
+    LOG_FORMAT=json \
+    PO_TOKEN_URL=http://localhost:4416
+
+# Ensure scraper output remains readable by host-side users even when
+# the container runtime supplies a restrictive default umask.
+ENTRYPOINT ["sh", "-c", "umask 0022; exec python \"$@\"", "--"]

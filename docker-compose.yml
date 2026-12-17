@@ -199,6 +199,7 @@ services:
 
   yt-video:
     <<: *scraper-common
+    image: ghcr.io/scrapeexchange/scrape-python-youtube:latest
     command: ["tools/yt_video_scrape.py"]
     depends_on:
       - po-token-provider
@@ -206,16 +207,19 @@ services:
 
   yt-channel:
     <<: *scraper-common
+    image: ghcr.io/scrapeexchange/scrape-python-youtube:latest
     command: ["tools/yt_channel_scrape.py"]
     container_name: yt-channel
 
   yt-rss:
     <<: *scraper-common
+    image: ghcr.io/scrapeexchange/scrape-python-youtube:latest
     command: ["tools/yt_rss_scrape.py"]
     container_name: yt-rss
 
   yt-discover-search:
     <<: *scraper-common
+    image: ghcr.io/scrapeexchange/scrape-python-youtube:latest
     profiles: ["discovery"]
     container_name: yt-discover-search
     init: true
