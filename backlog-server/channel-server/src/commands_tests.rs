@@ -270,7 +270,7 @@ fn release_requeues_popped() {
         assert_eq!(popped.len(), 1);
         let token: u64 = popped[0].2;
         assert_eq!(
-            owner.handle(Request::Release { id, token }, NOW),
+            owner.handle(Request::Release { id, token, delay_seconds: 0 }, NOW),
             Value::Int(1)
         );
         assert!(!owner.leases.is_leased(id));
@@ -294,7 +294,7 @@ fn release_noop_when_already_queued() {
     let before: Record = record(&owner, id);
 
     assert_eq!(
-        owner.handle(Request::Release { id, token: 0 }, NOW + 5),
+        owner.handle(Request::Release { id, token: 0, delay_seconds: 0 }, NOW + 5),
         Value::Int(0)
     );
     let after: Record = record(&owner, id);
@@ -319,7 +319,7 @@ fn release_noop_when_terminal() {
     put(&mut owner, id, terminal);
 
     assert_eq!(
-        owner.handle(Request::Release { id, token }, NOW),
+        owner.handle(Request::Release { id, token, delay_seconds: 0 }, NOW),
         Value::Int(0)
     );
     assert!(!owner.leases.is_leased(id), "the lease was not ended");
@@ -342,7 +342,7 @@ fn release_after_no_respawn_is_noop() {
     put(&mut owner, id, no_respawn);
 
     assert_eq!(
-        owner.handle(Request::Release { id, token: 5 }, NOW),
+        owner.handle(Request::Release { id, token: 5, delay_seconds: 0 }, NOW),
         Value::Int(0)
     );
     assert_eq!(owner.schedule.heap_len(0), 0, "the channel came back");
@@ -369,13 +369,85 @@ fn release_with_stale_token_is_noop() {
     assert_ne!(fresh, stale);
 
     assert_eq!(
-        owner.handle(Request::Release { id, token: stale }, later),
+        owner.handle(Request::Release { id, token: stale, delay_seconds: 0 }, later),
         Value::Int(0)
     );
     assert_eq!(owner.leases.holder(id), Some(fresh), "stale release won");
     assert_eq!(
-        owner.handle(Request::Release { id, token: fresh }, later),
+        owner.handle(Request::Release { id, token: fresh, delay_seconds: 0 }, later),
         Value::Int(1)
+    );
+}
+
+#[test]
+fn release_delay_survives_restart() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(120);
+    {
+        let mut owner: Owner = owner(d.path());
+        owner.handle(enqueue_scheduled(id, 0), NOW);
+        let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+        let token: u64 = popped[0].2;
+        let before: Record = record(&owner, id);
+        assert_eq!(
+            owner.handle(
+                Request::Release {
+                    id,
+                    token,
+                    delay_seconds: 86400,
+                },
+                NOW,
+            ),
+            Value::Int(1)
+        );
+        let after: Record = record(&owner, id);
+        assert_eq!(after.tier, before.tier);
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.sched_seq, before.sched_seq.wrapping_add(1));
+        assert_eq!(after.next_due, NOW + 86400);
+        assert!(!owner.leases.is_leased(id));
+        assert!(pop(&mut owner, 1, &[0], NOW + 86399).is_empty());
+        owner.checkpoint().unwrap();
+    }
+    let mut owner: Owner = owner(d.path());
+    assert!(pop(&mut owner, 1, &[0], NOW + 86399).is_empty());
+    let again: Vec<(ChannelId, u8, u64)> =
+        pop(&mut owner, 1, &[0], NOW + 86400);
+    assert_eq!(again.len(), 1, "the delayed entry did not survive");
+    assert_eq!(again[0].0, id);
+}
+
+#[test]
+fn release_delay_saturates() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let id: ChannelId = ChannelId(121);
+    let mut owner: Owner = owner(d.path());
+    owner.handle(enqueue_scheduled(id, 0), NOW);
+    let popped: Vec<(ChannelId, u8, u64)> = pop(&mut owner, 1, &[0], NOW);
+    assert_eq!(
+        owner.handle(
+            Request::Release {
+                id,
+                token: popped[0].2,
+                delay_seconds: u32::MAX,
+            },
+            NOW,
+        ),
+        Value::Int(1)
+    );
+    let after: Record = record(&owner, id);
+    assert_eq!(after.next_due, u32::MAX);
+    assert!(pop(&mut owner, 1, &[0], u32::MAX - 1).is_empty());
+}
+
+#[test]
+fn info_advertises_delayed_release() {
+    let d: tempfile::TempDir = tempfile::tempdir().unwrap();
+    let owner: Owner = owner(d.path());
+    let pairs: Vec<(Value, Value)> = owner.info_pairs();
+    assert!(
+        pairs.contains(&(meta_key("delayed_release"), Value::Int(1))),
+        "{pairs:?}"
     );
 }
 
@@ -634,7 +706,7 @@ fn promote_unknown_field_errors() {
 
 #[test]
 fn parse_rejects_bad_arity_and_ids() {
-    let cases: [(&[&str], &str); 8] = [
+    let cases: [(&[&str], &str); 11] = [
         (
             &["CHANNEL.ENQUEUE", VALID, "scheduled", "cli", "0"],
             "expects 5",
@@ -655,6 +727,12 @@ fn parse_rejects_bad_arity_and_ids() {
         (&["CHANNEL.POP", "1"], "expects 2"),
         (&["CHANNEL.PROMOTE", VALID, "0", "not json"], "JSON"),
         (&["CHANNEL.RELEASE", VALID, "x"], "token"),
+        (&["CHANNEL.RELEASE", VALID], "2 or 3"),
+        (&["CHANNEL.RELEASE", VALID, "1", "-1"], "delay_seconds"),
+        (
+            &["CHANNEL.RELEASE", VALID, "1", "99999999999999"],
+            "delay_seconds",
+        ),
         (&["CHANNEL.NOPE", "1"], "unknown command"),
     ];
     for (args, expected) in cases {
@@ -769,7 +847,7 @@ fn scheduled_channel_survives_power_loss_before_checkpoint() {
                 assert_eq!(popped.len(), 1);
                 let token: u64 = popped[0].2;
                 assert_eq!(
-                    owner.handle(Request::Release { id, token }, NOW),
+                    owner.handle(Request::Release { id, token, delay_seconds: 0 }, NOW),
                     Value::Int(1)
                 );
             },
@@ -3757,6 +3835,7 @@ fn background_checkpoint_keeps_changes_made_while_it_runs() {
                 Request::Release {
                     id: before,
                     token: leased[0].2,
+                    delay_seconds: 0,
                 },
                 NOW,
             ),

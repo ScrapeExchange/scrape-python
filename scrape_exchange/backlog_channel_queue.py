@@ -36,6 +36,7 @@ from .channel_scrape_queue import (
     ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
     ChannelState,
+    DelayedReleaseUnsupported,
     RedisChannelScrapeQueue,
 )
 from .channel_state_reader import (
@@ -786,6 +787,68 @@ class BacklogChannelScrapeQueue(ChannelScrapeQueue):
             'CHANNEL.RELEASE', channel_id, str(token),
         )
         self._drop_token(channel_id)
+        return _int(reply) == 1
+
+    async def require_delayed_release(self) -> None:
+        '''Verify the server advertises delayed release.
+
+        Fails closed: a missing capability, a non-integer value or an
+        unreadable INFO reply raises
+        :class:`DelayedReleaseUnsupported`.
+        '''
+        try:
+            reply: Any = await self._execute('CHANNEL.INFO')
+        except ChannelServerUnavailable as exc:
+            raise DelayedReleaseUnsupported(
+                f'could not read CHANNEL.INFO: {exc}',
+            ) from exc
+        pairs: dict[str, Any] = _pairs(reply)
+        value: Any = pairs.get('delayed_release')
+        supported: bool = (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and value == 1
+        )
+        if not supported:
+            raise DelayedReleaseUnsupported(
+                'channel-server does not advertise delayed release; '
+                'upgrade channel-server or disable '
+                'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS',
+            )
+
+    async def defer_scheduled(
+        self, channel_id: str, *, delay_seconds: int,
+    ) -> bool:
+        '''Release the popped channel's lease due after *delay_seconds*.
+
+        The local token is dropped only when it still matches the
+        captured token, including on error and cancellation. An
+        unsupported arity reply raises
+        :class:`DelayedReleaseUnsupported`.
+        '''
+        channel_id = self._require_channel_id(channel_id)
+        token: int | None = self._tokens.get(channel_id)
+        if token is None:
+            return False
+        try:
+            reply: Any = await self._execute(
+                'CHANNEL.RELEASE', channel_id, str(token),
+                str(int(delay_seconds)),
+            )
+        except RuntimeError as exc:
+            lowered: str = str(exc).lower()
+            if (
+                'expects 2 arguments' in lowered
+                or 'unknown command' in lowered
+            ):
+                raise DelayedReleaseUnsupported(
+                    'channel-server rejected delayed release; '
+                    'stop claiming and upgrade the server',
+                ) from exc
+            raise
+        finally:
+            if self._tokens.get(channel_id) == token:
+                self._drop_token(channel_id)
         return _int(reply) == 1
 
     async def mark_not_found_confirmed(

@@ -27,6 +27,7 @@ def _settings(**overrides: object) -> MagicMock:
     settings.recheck_apply = False
     settings.recheck_after_days = 30.0
     settings.recheck_limit = None
+    settings.youtube_rescrape_min_subscribers = 0
     for name, value in overrides.items():
         setattr(settings, name, value)
     return settings
@@ -62,6 +63,62 @@ class TestRunRecheck(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(code, 2)
         recheck.assert_not_awaited()
+
+    async def test_enabled_recheck_builds_client_and_dry_run_filter(
+        self,
+    ) -> None:
+        from scrape_exchange.youtube.low_subs_recheck import LowSubsEntry
+        from scrape_exchange.youtube.rescrape import MigrationResult
+
+        responses: list[bool] = []
+        client: MagicMock = MagicMock()
+        client.authenticated_username = 'account'
+        client.aclose = AsyncMock()
+
+        async def recheck(*args: object, **kwargs: object) -> RecheckSummary:
+            migration_filter = kwargs['migration_filter']
+            self.assertIsNotNone(migration_filter)
+            entry: LowSubsEntry = LowSubsEntry(
+                member='i:UCa', channel_id='UCa',
+                subscriber_count=55, view_count=None,
+                checked_at=None, record={},
+            )
+            responses.append(await migration_filter(entry))
+            return RecheckSummary()
+
+        with patch.object(
+            yt_channel_scrape, 'recheck_low_subs_channels',
+            side_effect=recheck,
+        ), patch.object(
+            yt_channel_scrape, '_build_channel_rate_limiter', MagicMock(),
+        ), patch.object(
+            yt_channel_scrape, 'redis_from_url',
+            return_value=fakeredis.aioredis.FakeRedis(
+                decode_responses=True,
+            ),
+        ), patch.object(
+            yt_channel_scrape.ExchangeClient, 'setup',
+            new=AsyncMock(return_value=client),
+        ) as setup, patch.object(
+            yt_channel_scrape, 'check_channel_migration',
+            new=AsyncMock(return_value=MigrationResult(
+                outcome='migrated',
+            )),
+        ) as migration:
+            code: int = await yt_channel_scrape._run_low_subs_recheck(
+                _settings(
+                    youtube_rescrape_min_subscribers=100000,
+                    recheck_apply=False,
+                ),
+            )
+        self.assertEqual(code, 0)
+        setup.assert_awaited_once()
+        migration.assert_awaited_once()
+        self.assertFalse(
+            migration.await_args.kwargs['write_cache'],
+        )
+        self.assertEqual(responses, [True])
+        client.aclose.assert_awaited_once()
 
     async def test_recheck_passes_settings(self) -> None:
         calls: list[str] = []

@@ -6,6 +6,7 @@ with canned replies in the wire formats of
 The embedded Redis queue runs on fakeredis.
 '''
 
+import asyncio
 import inspect
 import json
 import unittest
@@ -30,6 +31,7 @@ from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
     ChannelState,
+    DelayedReleaseUnsupported,
     RedisChannelScrapeQueue,
     channel_queue_from_settings,
 )
@@ -715,6 +717,87 @@ class TestErrors(_Base):
         with self.assertRaises(RuntimeError):
             await self.queue.get_state(f'i:{CID}')
         self.assertEqual(len(self.server.calls), 1)
+
+
+class TestDelayedRelease(_Base):
+
+    async def _pop(self) -> None:
+        self.server.replies.append([0, [[CID, 0, 7]]])
+        popped: list[str] = await self.queue.pop_scheduled(1, now=0.0)
+        self.assertEqual(popped, [CID])
+
+    async def test_defer_sends_token_and_delay(self) -> None:
+        await self._pop()
+        self.server.replies.append(1)
+        self.assertTrue(
+            await self.queue.defer_scheduled(CID, delay_seconds=86400),
+        )
+        self.assertEqual(
+            self.server.calls[-1],
+            ('CHANNEL.RELEASE', CID, '7', '86400'),
+        )
+        # The local token is gone, so a second deferral is a no-op.
+        self.assertFalse(
+            await self.queue.defer_scheduled(CID, delay_seconds=900),
+        )
+        self.assertEqual(len(self.server.calls), 2)
+
+    async def test_no_token_returns_false(self) -> None:
+        self.assertFalse(
+            await self.queue.defer_scheduled(CID, delay_seconds=900),
+        )
+        self.assertEqual(self.server.calls, [])
+
+    async def test_cancellation_drops_matching_token(self) -> None:
+        await self._pop()
+        self.server.replies.append(asyncio.CancelledError())
+        task: asyncio.Task[bool] = asyncio.create_task(
+            self.queue.defer_scheduled(CID, delay_seconds=900),
+        )
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(
+            await self.queue.defer_scheduled(CID, delay_seconds=900),
+        )
+        self.assertEqual(len(self.server.calls), 2)
+
+    async def test_protocol_mismatch_raises_unsupported(self) -> None:
+        await self._pop()
+        self.server.replies.append(
+            RuntimeError(
+                'ERR CHANNEL.RELEASE expects 2 arguments, got 3',
+            ),
+        )
+        with self.assertRaises(DelayedReleaseUnsupported):
+            await self.queue.defer_scheduled(CID, delay_seconds=900)
+        self.assertFalse(
+            await self.queue.defer_scheduled(CID, delay_seconds=900),
+        )
+
+    async def test_require_delayed_release_accepts_integer_one(self) -> None:
+        self.server.replies.append({'delayed_release': 1, 'records': 0})
+        await self.queue.require_delayed_release()
+
+    async def test_require_delayed_release_rejects_missing_or_bad(
+        self,
+    ) -> None:
+        for reply in ({}, {'delayed_release': '1'},
+                      {'delayed_release': 2}, {'delayed_release': True}):
+            with self.subTest(reply=reply):
+                self.server.replies.append(reply)
+                with self.assertRaises(DelayedReleaseUnsupported):
+                    await self.queue.require_delayed_release()
+
+    async def test_require_delayed_release_rejects_unreadable(self) -> None:
+        self.server.replies.extend(
+            [ConnectionError('down')] * 4,
+        )
+        with patch(
+            'scrape_exchange.backlog_channel_queue.asyncio.sleep',
+            new=AsyncMock(),
+        ):
+            with self.assertRaises(DelayedReleaseUnsupported):
+                await self.queue.require_delayed_release()
 
 
 class TestValidation(_Base):

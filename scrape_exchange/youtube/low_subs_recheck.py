@@ -12,9 +12,14 @@ videos.
 
 import asyncio
 import enum
+import json
 import logging
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+import sqlite3
+import tempfile
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, closing
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -45,7 +50,7 @@ __all__ = [
 ]
 
 SECONDS_PER_DAY: float = 86400.0
-
+REQUEUE_DELAY_SECONDS: float = 7 * SECONDS_PER_DAY
 
 async def read_low_subs_released(redis: aioredis.Redis) -> set[str]:
     '''The channel IDs the channel pass moved out of ``low_subs``.'''
@@ -110,6 +115,17 @@ def parse_low_subs_entries(
     return result
 
 
+def _priority_key(entry: LowSubsEntry) -> tuple[bool, bool, int]:
+    '''The re-check order of one entry: never-checked first, then the
+    largest stored subscriber count, unknown counts last. The sorts and
+    the spool merge are stable, so equal keys keep their input order.'''
+    return (
+        entry.checked_at is not None,
+        entry.subscriber_count is None,
+        -(entry.subscriber_count or 0),
+    )
+
+
 def select_due(
     entries: list[LowSubsEntry],
     *,
@@ -128,11 +144,7 @@ def select_due(
         if entry.checked_at is None or entry.checked_at <= cutoff
     ]
     skipped: int = len(entries) - len(due)
-    due.sort(key=lambda entry: (
-        entry.checked_at is not None,
-        entry.subscriber_count is None,
-        -(entry.subscriber_count or 0),
-    ))
+    due.sort(key=_priority_key)
     if limit is not None:
         due = due[:limit]
     return due, skipped
@@ -142,6 +154,20 @@ def effective_count(fresh: int | None, stored: int | None) -> int | None:
     '''The fresh count, else the stored one: a single parse miss must
     not make a known channel tiny.'''
     return fresh if fresh is not None else stored
+
+
+def _count_for_delayed_requeue(
+    entry: LowSubsEntry, settings: YouTubeScraperSettings,
+) -> int | None:
+    count: int | None = entry.subscriber_count
+    floor: int = settings.youtube_rescrape_min_subscribers
+    if (
+        isinstance(floor, int)
+        and count is not None
+        and settings.channel_min_subscribers < count < floor
+    ):
+        return count
+    return None
 
 
 def decide(
@@ -172,6 +198,7 @@ class BrowseResult:
 
 
 BrowseFn = Callable[[str], Awaitable[BrowseResult]]
+MigrationFilterFn = Callable[[LowSubsEntry], Awaitable[bool]]
 
 
 @dataclass
@@ -185,13 +212,16 @@ class RecheckSummary:
     still_tiny: int = 0
     failed: int = 0
     not_due: int = 0
+    filtered: int = 0
+    lookups: int = 0
 
     def line(self, apply: bool) -> str:
         return (
             f'recheck-low-subs: checked={self.checked} '
             f'requeued={self.requeued} topic={self.topic} '
             f'still_tiny={self.still_tiny} failed={self.failed} '
-            f'not_due={self.not_due} '
+            f'not_due={self.not_due} filtered={self.filtered} '
+            f'lookups={self.lookups} '
             f'dry_run={str(not apply).lower()}'
         )
 
@@ -287,6 +317,161 @@ async def _recheck_one(
     await queue.mark_low_subs_released(entry.channel_id)
 
 
+async def _spool_due_entries(
+    queue: RedisChannelScrapeQueue,
+    cutoff: float,
+    spool: sqlite3.Connection,
+) -> int:
+    """Store due entries and their priority in a temporary database."""
+    spool.execute('PRAGMA cache_size = -2048')
+    spool.execute('PRAGMA temp_store = FILE')
+    spool.execute(
+        'CREATE TABLE due (checked INTEGER, unknown INTEGER, '
+        'priority INTEGER, payload TEXT NOT NULL)',
+    )
+    spool.execute(
+        'CREATE INDEX due_priority ON due (checked, unknown, priority)',
+    )
+    not_due: int = 0
+    with spool:
+        async for member, record in queue.iter_parked(
+            ChannelState.LOW_SUBS,
+        ):
+            parsed: list[LowSubsEntry] = parse_low_subs_entries(
+                [(member, record)],
+            )
+            if not parsed:
+                continue
+            entry: LowSubsEntry = parsed[0]
+            if entry.checked_at is not None and entry.checked_at > cutoff:
+                not_due += 1
+                continue
+            spool.execute(
+                'INSERT INTO due VALUES (?, ?, ?, ?)',
+                (*_priority_key(entry), json.dumps(asdict(entry))),
+            )
+    return not_due
+
+
+async def _stream_eligible(
+    spool: sqlite3.Connection,
+    settings: YouTubeScraperSettings,
+    migration_filter: MigrationFilterFn,
+    limit: int | None,
+    summary: RecheckSummary,
+) -> AsyncIterator[LowSubsEntry]:
+    """Filter entries in priority order, preserving scan order on ties."""
+    selected: int = 0
+    with closing(spool.execute(
+        'SELECT payload FROM due ORDER BY checked, unknown, priority, rowid',
+    )) as rows:
+        for (payload,) in rows:
+            if limit is not None and selected >= limit:
+                return
+            entry: LowSubsEntry = LowSubsEntry(**json.loads(payload))
+            if _count_for_delayed_requeue(entry, settings) is not None:
+                selected += 1
+                yield entry
+                continue
+            summary.lookups += 1
+            if await migration_filter(entry):
+                selected += 1
+                yield entry
+            else:
+                summary.filtered += 1
+
+
+async def _recheck_stream(
+    queue: RedisChannelScrapeQueue,
+    settings: YouTubeScraperSettings,
+    browse: BrowseFn,
+    summary: RecheckSummary,
+    entries: AsyncIterator[LowSubsEntry],
+    *,
+    apply: bool,
+    now: float,
+    concurrency: int,
+) -> None:
+    '''Check the entries as they stream in, keeping at most
+    ``max(concurrency, 1)`` browse tasks in flight however long the
+    stream is.'''
+    max_active: int = max(concurrency, 1)
+    pending: set[asyncio.Task[None]] = set()
+    try:
+        async for entry in entries:
+            count: int | None = _count_for_delayed_requeue(entry, settings)
+            if count is not None:
+                if apply:
+                    await queue.unmark(
+                        entry.member, score=now + REQUEUE_DELAY_SECONDS,
+                        tier=queue.tier_for_sub_count(count),
+                    )
+                    # Preserve the measured parked history after unmark
+                    # clears the parked fields on channel-server.
+                    await queue.set_meta(
+                        entry.member, subscriber_count=str(count),
+                        checked_at=str(int(now)),
+                    )
+                    await queue.mark_low_subs_released(entry.channel_id)
+                summary.requeued += 1
+                continue
+            pending.add(asyncio.create_task(
+                _recheck_one(
+                    queue, settings, browse, entry, summary,
+                    apply=apply, now=now,
+                ),
+            ))
+            if len(pending) >= max_active:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED,
+                )
+                await asyncio.gather(*done)
+        if pending:
+            await asyncio.gather(*pending)
+
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _recheck_migration(
+    queue: RedisChannelScrapeQueue,
+    settings: YouTubeScraperSettings,
+    browse: BrowseFn,
+    *,
+    apply: bool,
+    now: float,
+    recheck_after_days: float,
+    limit: int | None,
+    concurrency: int,
+    migration_filter: MigrationFilterFn,
+) -> RecheckSummary:
+    '''The migration-filtered pass, bounded by the parked-record count
+    and the limit alike: a single scan spools the due entries into a
+    temporary indexed database with a bounded page cache, read in
+    priority order without repeated queue scans, the filter stops at
+    *limit* eligible entries, and no more than *concurrency* browses
+    run at once.'''
+    summary: RecheckSummary = RecheckSummary()
+    cutoff: float = now - recheck_after_days * SECONDS_PER_DAY
+    with tempfile.TemporaryDirectory(prefix='low-subs-recheck-') as spool_dir:
+        spool_path: Path = Path(spool_dir) / 'due.sqlite3'
+        with closing(sqlite3.connect(spool_path)) as spool:
+            not_due: int = await _spool_due_entries(queue, cutoff, spool)
+            if limit is None:
+                summary.not_due = not_due
+            async with aclosing(_stream_eligible(
+                spool, settings, migration_filter, limit, summary,
+            )) as entries:
+                await _recheck_stream(
+                    queue, settings, browse, summary, entries,
+                    apply=apply, now=now, concurrency=concurrency,
+                )
+    return summary
+
+
 async def recheck_low_subs_channels(
     queue: RedisChannelScrapeQueue,
     settings: YouTubeScraperSettings,
@@ -297,10 +482,33 @@ async def recheck_low_subs_channels(
     recheck_after_days: float,
     limit: int | None,
     concurrency: int,
+    migration_filter: MigrationFilterFn | None = None,
 ) -> RecheckSummary:
     '''Re-check the channels parked in ``low_subs`` that are due, and
     in *apply* mode move those that are no longer tiny back into their
-    tier. In dry-run nothing is written.'''
+    tier. In dry-run nothing is written.
+
+    When *migration_filter* is supplied, entries are streamed in
+    priority order (never checked first, measured count descending,
+    unknown last, stable ties) and the filter decides whether each may
+    be checked. A stored count strictly between the permanent minimum
+    and the temporary floor qualifies for a delayed requeue without a
+    lookup or browse. Other excluded entries stay parked and count in
+    ``filtered``. That pass is bounded: one scan spools the due
+    entries to a temporary disk spool that is re-read in priority
+    order, lookups stop once *limit* entries are eligible, and no more
+    than *concurrency* browses run at once, whatever the number of
+    parked records or the limit.
+    '''
+    if migration_filter is not None:
+        return await _recheck_migration(
+            queue, settings, browse,
+            apply=apply, now=now,
+            recheck_after_days=recheck_after_days,
+            limit=limit, concurrency=concurrency,
+            migration_filter=migration_filter,
+        )
+    summary: RecheckSummary = RecheckSummary()
     if limit is not None:
         n: int = limit
     else:
@@ -315,7 +523,6 @@ async def recheck_low_subs_channels(
     )
     entries: list[LowSubsEntry] = parse_low_subs_entries(pairs)
     due: list[LowSubsEntry] = entries
-    summary: RecheckSummary = RecheckSummary()
     if limit is None:
         summary.not_due = max(n - len(entries), 0)
     semaphore: asyncio.Semaphore = asyncio.Semaphore(max(concurrency, 1))

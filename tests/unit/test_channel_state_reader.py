@@ -280,6 +280,7 @@ def _settings(tmp: str) -> MagicMock:
     settings.channel_privacy_subscribers = 4000
     settings.channel_views_per_subscriber = 100
     settings.extra_allowed_domains = frozenset()
+    settings.youtube_rescrape_min_subscribers = 0
     settings.video_publish_cutoff = None
     return settings
 

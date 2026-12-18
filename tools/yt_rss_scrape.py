@@ -19,10 +19,12 @@ import resource
 import sys
 import asyncio
 import logging
+from dataclasses import dataclass
 from time import monotonic
 from datetime import UTC
 from datetime import datetime
-from typing import Awaitable, TypeVar
+from typing import Any, Awaitable, TypeVar
+from uuid import uuid4
 
 from scrape_exchange.brotli import brotli_read, brotli_write_async
 import orjson
@@ -156,6 +158,15 @@ from scrape_exchange.youtube.privacy import (
     is_topic_channel_title,
     lookup_channel_counts,
     mask_channel_record,
+    parse_count,
+)
+from scrape_exchange.youtube.rescrape import (
+    UNKNOWN_MIGRATION_DELAY_SECONDS,
+    MigrationResult,
+    below_rescrape_floor,
+    check_channel_migration,
+    historical_subscribers,
+    record_rescrape_outcome,
 )
 
 
@@ -395,6 +406,19 @@ class RssSettings(YouTubeScraperSettings):
             'SCHEMA_USERNAME', 'schema_owner'
         ),
         description='Username of the schema owner used for data API calls',
+    )
+    youtube_rescrape_rollout: str = Field(
+        default='v1',
+        validation_alias=AliasChoices(
+            'YOUTUBE_RESCRAPE_ROLLOUT',
+            'youtube_rescrape_rollout',
+        ),
+        description=(
+            'Namespace for RSS-only subscriber-count observations used '
+            'by the temporary rescrape floor gate. Change it to a '
+            'fresh value whenever the gate is reactivated so stale '
+            'observations are never reused.'
+        ),
     )
     queue_file: str = Field(
         default='yt-rss-reader-queue.json',
@@ -1332,9 +1356,137 @@ async def _circuit_gauge_reaper(
         await asyncio.sleep(poll_interval_seconds)
 
 
+RSS_OBSERVATION_TTL_SECONDS: int = 604800
+
+
+def _rescrape_floor(settings: RssSettings) -> int:
+    '''The configured subscriber floor, or 0 when disabled.'''
+    value: object = getattr(
+        settings, 'youtube_rescrape_min_subscribers', 0,
+    )
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if value > 0 else 0
+
+
+@dataclass(frozen=True)
+class RssHistory:
+    '''Subscriber evidence read once for a claimed channel.'''
+
+    channel_count: int | None
+    observed_count: int | None
+    tier_count: int | None
+    unavailable: bool = False
+
+
+def rss_observation_key(rollout: str, channel_id: str) -> str:
+    '''Per-channel key holding an RSS-only observed subscriber count.'''
+    return f'youtube:rss:rescrape:{rollout}:{channel_id}'
+
+
+async def _load_rss_history(
+    creator_queue: CreatorQueue,
+    reader: ChannelStateReader | None,
+    settings: RssSettings,
+    channel_id: str,
+) -> RssHistory:
+    '''Read channel history and, when it lacks a count, the RSS-only
+    observation in one place. A failed required state read returns
+    ``unavailable``; a failed optional observation read is ignored.'''
+    history_fields: tuple[str, ...] = (
+        'state', 'successful_scrapes', 'last_attempt_at',
+        'subscriber_count',
+    )
+    meta: dict[str, str | None] | None = None
+    if reader is not None:
+        try:
+            found: dict[str, dict[str, str | None] | None] = (
+                await reader.lookup([channel_id], history_fields)
+            )
+            meta = found.get(channel_id)
+        except Exception as exc:  # noqa: BLE001 - required read failed
+            logging.warning(
+                'Channel state unavailable; leaving claim for recovery',
+                exc_info=exc, extra={'channel_id': channel_id},
+            )
+            record_rescrape_outcome('rss_scraper', 'lookup_error')
+            return RssHistory(
+                channel_count=None, observed_count=None,
+                tier_count=None, unavailable=True,
+            )
+    channel_count: int | None = historical_subscribers(
+        meta, allow_parked=True,
+    )
+    observed_count: int | None = None
+    if channel_count is None:
+        redis: Any = getattr(creator_queue, 'redis_client', None)
+        if redis is not None:
+            key: str = rss_observation_key(
+                settings.youtube_rescrape_rollout, channel_id,
+            )
+            try:
+                raw: Any = await redis.get(key)
+            except Exception as exc:  # noqa: BLE001 - optional lookup
+                logging.warning(
+                    'Could not read RSS subscriber observation',
+                    extra={
+                        'channel_id': channel_id, 'error': str(exc),
+                    },
+                )
+                record_rescrape_outcome(
+                    'rss_scraper', 'observation_lookup_error',
+                )
+                raw = None
+            value: int | None = parse_count(raw)
+            if value is not None and value > 0:
+                observed_count = value
+    tier_count: int | None = (
+        channel_count if channel_count is not None else observed_count
+    )
+    return RssHistory(
+        channel_count=channel_count,
+        observed_count=observed_count,
+        tier_count=tier_count,
+        unavailable=False,
+    )
+
+
+async def _remember_rss_observation(
+    creator_queue: CreatorQueue,
+    settings: RssSettings,
+    channel_id: str,
+    parsed_count: int,
+    history: RssHistory | None,
+) -> None:
+    '''Persist a positive RSS-parsed count for RSS-only channels.'''
+    if _rescrape_floor(settings) <= 0:
+        return
+    if history is None or history.channel_count is not None:
+        return
+    if parsed_count <= 0:
+        return
+    redis: Any = getattr(creator_queue, 'redis_client', None)
+    if redis is None:
+        return
+    key: str = rss_observation_key(
+        settings.youtube_rescrape_rollout, channel_id,
+    )
+    try:
+        await redis.set(
+            key, str(parsed_count), ex=RSS_OBSERVATION_TTL_SECONDS,
+        )
+    except Exception as exc:  # noqa: BLE001 - poll still succeeded
+        logging.warning(
+            'Could not store RSS subscriber observation',
+            extra={'channel_id': channel_id, 'error': str(exc)},
+        )
+        record_rescrape_outcome('rss_scraper', 'observation_write_error')
+
+
 async def _tier_subscriber_count(
     creator_queue: CreatorQueue, channel_id: str, sub_count: int | None,
     reader: ChannelStateReader | None = None,
+    history: RssHistory | None = None,
 ) -> int | None:
     '''
     The subscriber count that sets the RSS tier of a channel after a
@@ -1355,12 +1507,27 @@ async def _tier_subscriber_count(
     :param channel_id: the YouTube channel ID
     :param sub_count: the count parsed from this poll, or None
     :param reader: the channel state reader for the configured backend
+    :param history: evidence already read for this claim, avoiding a
+        second state lookup
     :returns: the count to pass to ``update_tier``, or None when the
         channel state is unavailable and the tier must not change
     '''
 
     source: str = 'parsed'
     count: int | None = sub_count
+    if count is None and history is not None:
+        if history.unavailable:
+            return None
+        if history.tier_count is not None:
+            count = history.tier_count
+            source = 'last_known'
+        else:
+            count = 0
+            source = 'lowest_tier'
+        METRIC_RSS_TIER_COUNT_SOURCE.labels(
+            platform='youtube', scraper='rss_scraper', source=source,
+        ).inc()
+        return count
     if count is None:
         active: ChannelStateReader | None = reader
         if active is None and isinstance(
@@ -1410,6 +1577,7 @@ async def process_channel(
     tier: int,
     video_queue: VideoScrapeQueue,
     reader: ChannelStateReader | None = None,
+    history: RssHistory | None = None,
 ) -> bool | None:
     '''
     Fetches the RSS feed for one channel and checks or stores each video.
@@ -1566,8 +1734,12 @@ async def process_channel(
             channel_id, rss_url, channel_handle, 1,
         )
         return False
+    if sub_count is not None:
+        await _remember_rss_observation(
+            creator_queue, settings, channel_id, sub_count, history,
+        )
     tier_count: int | None = await _tier_subscriber_count(
-        creator_queue, channel_id, sub_count, reader,
+        creator_queue, channel_id, sub_count, reader, history=history,
     )
     if tier_count is not None:
         await creator_queue.update_tier(channel_id, tier_count)
@@ -2670,6 +2842,49 @@ async def _timed(
         _observe_phase(phase, started)
 
 
+async def _recover_unavailable_claim(
+    creator_queue: CreatorQueue,
+    channel_id: str,
+    claim_identity: str | None,
+) -> None:
+    '''Reschedule a channel whose required state read failed.
+
+    ``RedisCreatorQueue.claim_batch`` removes the member from
+    its tier queue and leaves only a field-TTL claim, so a
+    worker that cannot read channel state would otherwise
+    leave the channel unqueued until the claim expires and a
+    fleet-wide orphan scan re-queues it. When the claim was
+    taken with a unique identity, the claim is preserved (no
+    poll, no normal release, no feed/failure state change, no
+    SLA) and the member is atomically rescheduled into its
+    established tier at the claim's expiry.
+
+    Any failure here is non-fatal: the claim simply expires
+    and the existing orphan recovery remains the fallback.
+    '''
+    if claim_identity is None:
+        return
+    if not isinstance(creator_queue, RedisCreatorQueue):
+        return
+    try:
+        rescheduled: bool = await creator_queue.recover_claim(
+            channel_id, claim_identity,
+        )
+    except Exception as exc:
+        logging.warning(
+            'Targeted claim recovery failed; leaving claim '
+            'for orphan recovery',
+            exc_info=exc, extra={'channel_id': channel_id},
+        )
+        return
+    if not rescheduled:
+        logging.info(
+            'Claim recovery skipped; the claim is no longer '
+            'held under this identity',
+            extra={'channel_id': channel_id},
+        )
+
+
 async def _stream_processor(
     streamer_id: int,
     creator_queue: CreatorQueue,
@@ -2712,9 +2927,22 @@ async def _stream_processor(
         # genuinely idle queue keeps the watchdog fresh.
         Watchdog.get().touch_work()
         try:
+            floor: int = _rescrape_floor(settings)
+            claim_identity: str | None = None
+            if (
+                floor > 0
+                and isinstance(creator_queue, RedisCreatorQueue)
+            ):
+                # Unique per-claim identity: worker_id alone
+                # repeats across claims by the same worker, so
+                # a stale recovery write from an earlier claim
+                # could otherwise clobber a newer one.
+                claim_identity = f'{worker_id}:{uuid4().hex}'
             t0: float = monotonic()
             batch: list[tuple[str, str, float]] = (
-                await creator_queue.claim_batch(1, worker_id)
+                await creator_queue.claim_batch(
+                    1, worker_id, claim_identity=claim_identity,
+                )
             )
             _observe_phase('claim', t0)
 
@@ -2729,6 +2957,45 @@ async def _stream_processor(
                 await creator_queue.get_tier(cid)
             )
 
+            history: RssHistory | None = None
+            if floor > 0:
+                history = await _load_rss_history(
+                    creator_queue, reader, settings, cid,
+                )
+                if history.unavailable:
+                    await _recover_unavailable_claim(
+                        creator_queue, cid, claim_identity,
+                    )
+                    continue
+                effective_count: int | None = (
+                    history.channel_count
+                    if history.channel_count is not None
+                    else history.observed_count
+                )
+                if below_rescrape_floor(effective_count, floor):
+                    migration: MigrationResult = (
+                        await check_channel_migration(
+                            client,
+                            getattr(creator_queue, 'redis_client', None),
+                            cid,
+                            scraper='rss_scraper',
+                        )
+                    )
+                    if migration.outcome != 'migrated':
+                        t_rel: float = monotonic()
+                        if migration.outcome == 'not_migrated':
+                            await creator_queue.release(cid)
+                        else:
+                            await creator_queue.release(
+                                cid,
+                                delay_seconds=(
+                                    UNKNOWN_MIGRATION_DELAY_SECONDS
+                                ),
+                            )
+                        record_rescrape_outcome('rss_scraper', 'deferred')
+                        _observe_phase('release', t_rel)
+                        continue
+
             t_proc: float = monotonic()
             try:
                 result: object = await process_channel(
@@ -2739,6 +3006,7 @@ async def _stream_processor(
                     claim_tier,
                     video_queue,
                     reader,
+                    history,
                 )
             except Exception as exc:
                 result = exc
@@ -2958,6 +3226,15 @@ async def _run_worker(
     enters :func:`worker_loop`.
     '''
     settings: RssSettings = ctx.settings
+    if _rescrape_floor(settings) > 0 and (
+        ctx.client is None or not ctx.client.authenticated_username
+    ):
+        logging.critical(
+            'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS is enabled but the RSS '
+            'worker has no authenticated Exchange account. Configure '
+            'the API credentials or disable the gate.',
+        )
+        raise SystemExit(1)
 
     # Raise the open-file soft limit to the hard limit so
     # _queue_video_for_scrape's path.touch() does not hit
