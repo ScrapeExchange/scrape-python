@@ -15,7 +15,10 @@ from scrape_exchange.creator_queue import (
     RedisCreatorQueue,
     TierConfig,
 )
-from scrape_exchange.youtube.rescrape import MigrationResult
+from scrape_exchange.youtube.rescrape import (
+    UNKNOWN_MIGRATION_DELAY_SECONDS,
+    MigrationResult,
+)
 from scrape_exchange.youtube.settings import YouTubeScraperSettings
 from tools import yt_rss_scrape
 from tools.yt_rss_scrape import (
@@ -37,6 +40,50 @@ def _settings(**overrides: object) -> RssSettings:
         _cli_parse_args=[],
         **overrides,
     )
+
+
+class TestRssStartupIdentity(unittest.IsolatedAsyncioTestCase):
+    async def test_gate_requires_authenticated_account_before_startup(
+        self,
+    ) -> None:
+        for client in (None, SimpleNamespace(authenticated_username=None)):
+            with self.subTest(client=client), patch.object(
+                yt_rss_scrape.resource, 'getrlimit',
+            ) as getrlimit, self.assertLogs(level='CRITICAL') as logs:
+                ctx: SimpleNamespace = SimpleNamespace(
+                    settings=_settings(
+                        youtube_rescrape_min_subscribers=100_000,
+                    ),
+                    client=client,
+                )
+                with self.assertRaises(SystemExit) as failure:
+                    await yt_rss_scrape._run_worker(ctx)
+                self.assertEqual(failure.exception.code, 1)
+                getrlimit.assert_not_called()
+                self.assertIn(
+                    'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS', logs.output[0],
+                )
+
+    async def test_valid_account_or_disabled_gate_continues_startup(
+        self,
+    ) -> None:
+        for floor, client in (
+            (100_000, SimpleNamespace(authenticated_username='account')),
+            (0, None),
+        ):
+            with self.subTest(floor=floor), patch.object(
+                yt_rss_scrape.resource, 'getrlimit',
+                side_effect=RuntimeError('worker startup reached'),
+            ) as getrlimit:
+                ctx: SimpleNamespace = SimpleNamespace(
+                    settings=_settings(youtube_rescrape_min_subscribers=floor),
+                    client=client,
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError, 'worker startup reached',
+                ):
+                    await yt_rss_scrape._run_worker(ctx)
+                getrlimit.assert_called_once()
 
 
 class TestRssRolloutSetting(unittest.TestCase):
@@ -278,7 +325,7 @@ class TestStreamProcessorGate(unittest.IsolatedAsyncioTestCase):
         queue.release.assert_awaited_once_with(CID)
         queue.remove.assert_not_awaited()
 
-    async def test_unknown_uses_short_explicit_delay(self) -> None:
+    async def test_unknown_uses_exact_one_week_delay(self) -> None:
         queue: MagicMock = self._queue([(CID, 'name', 0.0)])
         reader: AsyncMock = AsyncMock()
         reader.lookup.return_value = {CID: {
@@ -293,19 +340,123 @@ class TestStreamProcessorGate(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             yt_rss_scrape, 'check_channel_migration',
             new=AsyncMock(return_value=MigrationResult(
-                outcome='unknown', retry_delay=None,
+                outcome='unknown',
             )),
         ), patch.object(
             yt_rss_scrape, 'process_channel', new_callable=AsyncMock,
-        ) as process:
+        ) as process, patch.object(
+            yt_rss_scrape, '_record_tier_sla',
+        ) as record_sla:
             await self._run(queue, reader, settings)
         process.assert_not_awaited()
+        record_sla.assert_not_called()
         queue.release.assert_awaited_once()
         assert queue.release.await_args is not None
         self.assertEqual(queue.release.await_args.args, (CID,))
         delay: int = queue.release.await_args.kwargs['delay_seconds']
-        self.assertGreaterEqual(delay, 900)
-        self.assertLessEqual(delay, 990)
+        self.assertEqual(delay, UNKNOWN_MIGRATION_DELAY_SECONDS)
+        self.assertEqual(delay, 604800)
+        # Deferral must not refresh the RSS-only observation.
+        queue.redis_client.set.assert_not_awaited()
+
+    async def test_unknown_delay_ignores_longer_retry_after(
+        self,
+    ) -> None:
+        # A real httpx2 429 whose Retry-After is two weeks (longer
+        # than the one-week deferral) must not stretch the exact
+        # delay: the worker boundary runs the real migration check,
+        # classifies the response unknown and releases at the fixed
+        # constant.
+        import httpx2
+
+        queue: MagicMock = self._queue([(CID, 'name', 0.0)])
+        # Bypass the Dragonfly membership cache so the real lookup
+        # runs against the mocked content endpoint.
+        queue.redis_client.sismember = AsyncMock(return_value=0)
+        reader: AsyncMock = AsyncMock()
+        reader.lookup.return_value = {CID: {
+            'state': 'scheduled',
+            'successful_scrapes': '1',
+            'last_attempt_at': '1',
+            'subscriber_count': '55',
+        }}
+        settings: RssSettings = _settings(
+            youtube_rescrape_min_subscribers=100000,
+        )
+        request = httpx2.Request('GET', 'https://scrape.exchange/x')
+        response = httpx2.Response(
+            429, request=request, headers={'Retry-After': '1209600'},
+        )
+        error = httpx2.HTTPStatusError(
+            'rate limited', request=request, response=response,
+        )
+        client = MagicMock()
+        client.authenticated_username = 'account'
+        client.exchange_url = 'https://scrape.exchange'
+        watchdog = MagicMock()
+        watchdog.get.return_value = MagicMock()
+        with patch.object(
+            yt_rss_scrape.Watchdog, 'get', return_value=watchdog,
+        ), patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new=AsyncMock(side_effect=error),
+        ), patch.object(
+            yt_rss_scrape, 'process_channel', new_callable=AsyncMock,
+        ) as process, patch.object(
+            yt_rss_scrape, '_record_tier_sla',
+        ) as record_sla, self.assertRaises(asyncio.CancelledError):
+            await yt_rss_scrape._stream_processor(
+                streamer_id=0,
+                creator_queue=queue,
+                client=client,
+                creator_map_backend=MagicMock(),
+                name_map_backend=MagicMock(),
+                channel_validator=MagicMock(),
+                settings=settings,
+                video_queue=MagicMock(),
+                reader=reader,
+            )
+        process.assert_not_awaited()
+        record_sla.assert_not_called()
+        queue.release.assert_awaited_once()
+        assert queue.release.await_args is not None
+        delay: int = queue.release.await_args.kwargs['delay_seconds']
+        self.assertEqual(delay, UNKNOWN_MIGRATION_DELAY_SECONDS)
+        self.assertEqual(delay, 604800)
+        # Deferral must not refresh the RSS-only observation.
+        queue.redis_client.set.assert_not_awaited()
+
+    async def test_expired_observation_allows_remeasurement_poll(
+        self,
+    ) -> None:
+        # With no channel history and an expired (absent) RSS-only
+        # observation there is no measured count, so the floor gate
+        # must not defer: the channel is polled again to
+        # re-measure.
+        queue: MagicMock = self._queue([(CID, 'name', 0.0)])
+        queue.get_tier.side_effect = [1, 1]
+        reader: AsyncMock = AsyncMock()
+        reader.lookup.return_value = {CID: {
+            'state': 'scheduled',
+            'successful_scrapes': '0',
+            'subscriber_count': None,
+        }}
+        queue.redis_client.get.return_value = None
+        settings: RssSettings = _settings(
+            youtube_rescrape_min_subscribers=100000,
+        )
+        migration: AsyncMock = AsyncMock()
+        process: AsyncMock = AsyncMock(return_value=None)
+        with patch.object(
+            yt_rss_scrape, 'check_channel_migration', new=migration,
+        ), patch.object(
+            yt_rss_scrape, 'process_channel', new=process,
+        ):
+            await self._run(queue, reader, settings)
+        migration.assert_not_awaited()
+        process.assert_awaited_once()
+        queue.release.assert_not_awaited()
+        queue.remove.assert_awaited_once_with(CID)
 
     async def test_migrated_processes_with_history(self) -> None:
         queue: MagicMock = self._queue([(CID, 'name', 0.0)])
@@ -526,6 +677,119 @@ class TestUnavailableClaimRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await redis.exists(f'{queue._no_feeds_prefix}{CID}'),
             0,
+        )
+
+
+FROZEN_DT: datetime = datetime(2026, 1, 1, tzinfo=UTC)
+FROZEN_TS: float = FROZEN_DT.timestamp()
+
+
+class TestUnknownDeferralQueueScore(unittest.IsolatedAsyncioTestCase):
+    '''
+    End-to-end deferral on a real RedisCreatorQueue (fakeredis)
+    with a frozen clock: the unknown-migration branch must
+    release at exactly now + UNKNOWN_MIGRATION_DELAY_SECONDS,
+    un-scaled by the tier interval and the eligibility
+    fraction.
+    '''
+
+    async def test_deferral_scores_exact_week_on_real_queue(self) -> None:
+        redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        state = SimpleNamespace(calls=0)
+
+        class OneShotQueue(RedisCreatorQueue):
+            '''Real Redis queue that cancels after one claim.'''
+
+            async def claim_batch(
+                self,
+                batch_size: int,
+                worker_id: str,
+                claim_ttl: int = DEFAULT_CLAIM_TTL,
+                cutoff: float | None = None,
+                claim_identity: str | None = None,
+            ) -> list[tuple[str, str, float]]:
+                state.calls += 1
+                if state.calls > 1:
+                    raise asyncio.CancelledError()
+                return await super().claim_batch(
+                    batch_size, worker_id,
+                    claim_ttl=claim_ttl, cutoff=cutoff,
+                    claim_identity=claim_identity,
+                )
+
+        # Eligibility fraction 0.5 and a 12-hour tier interval
+        # both differ from the one-week deferral, so a mis-wired
+        # release would produce a visibly different score.
+        queue: RedisCreatorQueue = OneShotQueue(
+            redis_dsn='redis://fake',
+            worker_id='w1',
+            platform='test',
+            eligibility_fraction=0.5,
+        )
+        queue._redis = redis
+        tiers: list[TierConfig] = [
+            TierConfig(
+                tier=1, min_subscribers=1_000_000,
+                interval_hours=12.0,
+            ),
+        ]
+        queue._tiers = tiers
+        queue._key_queues = queue._build_queue_keys(tiers)
+        await redis.hset(queue._key_creators, CID, 'name')
+        await redis.hset(queue._key_tiers, CID, '1')
+        await redis.zadd(queue._queue_key(1), {CID: FROZEN_TS - 1})
+
+        reader: AsyncMock = AsyncMock()
+        reader.lookup.return_value = {CID: {
+            'state': 'scheduled',
+            'successful_scrapes': '1',
+            'last_attempt_at': str(int(FROZEN_TS)),
+            'subscriber_count': '55',
+        }}
+        settings: RssSettings = _settings(
+            youtube_rescrape_min_subscribers=100000,
+        )
+        watchdog = MagicMock()
+        watchdog.get.return_value = MagicMock()
+        frozen_clock = SimpleNamespace(now=lambda _tz: FROZEN_DT)
+        with patch.object(
+            yt_rss_scrape.Watchdog, 'get', return_value=watchdog,
+        ), patch(
+            'scrape_exchange.creator_queue.datetime', frozen_clock,
+        ), patch.object(
+            yt_rss_scrape, 'check_channel_migration',
+            new=AsyncMock(return_value=MigrationResult(
+                outcome='unknown',
+            )),
+        ), patch.object(
+            yt_rss_scrape, 'process_channel', new_callable=AsyncMock,
+        ) as process, self.assertRaises(asyncio.CancelledError):
+            await yt_rss_scrape._stream_processor(
+                streamer_id=0,
+                creator_queue=queue,
+                client=MagicMock(),
+                creator_map_backend=MagicMock(),
+                name_map_backend=MagicMock(),
+                channel_validator=MagicMock(),
+                settings=settings,
+                video_queue=MagicMock(),
+                reader=reader,
+            )
+        process.assert_not_awaited()
+        # The deferred claim re-enters the tier queue at exactly
+        # the frozen now + one week — no eligibility scaling, no
+        # tier-interval floor.
+        score: float | None = await redis.zscore(
+            queue._queue_key(1), CID,
+        )
+        self.assertIsNotNone(score)
+        assert score is not None
+        self.assertEqual(score, FROZEN_TS + UNKNOWN_MIGRATION_DELAY_SECONDS)
+        # The claim was released, not preserved.
+        self.assertFalse(await redis.hexists(queue._key_claims, CID))
+        # The deferral wrote no RSS observation.
+        self.assertIsNone(
+            await redis.get(rss_observation_key('v1', CID)),
         )
 
 

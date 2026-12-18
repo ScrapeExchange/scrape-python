@@ -30,7 +30,6 @@ def _settings() -> Any:
     settings: Any = MagicMock()
     settings.channel_queue_idle_poll_seconds = 0.01
     settings.youtube_rescrape_min_subscribers = 0
-    settings.youtube_rescrape_unknown_retry_seconds = 900
     return settings
 
 

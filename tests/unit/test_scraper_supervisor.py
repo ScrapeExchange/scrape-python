@@ -417,10 +417,9 @@ class TestSpawnChildrenEnv(unittest.TestCase):
 
     def test_rescrape_settings_inherited(self) -> None:
         config: SupervisorConfig = self._make_config()
-        pool: list[str] = ['http://a', 'http://b']
+        pool: list[str] = ['http://localhost:8001', 'http://localhost:8002']
         with patch.dict(os.environ, {
             'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS': '100000',
-            'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS': '120',
         }):
             envs: list[dict[str, str]] = self._capture_envs(
                 config, [pool, pool],
@@ -428,9 +427,6 @@ class TestSpawnChildrenEnv(unittest.TestCase):
         for child_env in envs:
             self.assertEqual(
                 child_env['YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS'], '100000',
-            )
-            self.assertEqual(
-                child_env['YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS'], '120',
             )
 
     def test_dev_stdout_log_file_is_not_suffixed(self) -> None:

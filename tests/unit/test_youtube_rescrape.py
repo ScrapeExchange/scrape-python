@@ -37,42 +37,42 @@ class TestRescrapeSettings(unittest.TestCase):
     def test_defaults(self) -> None:
         settings: YouTubeScraperSettings = _settings({})
         self.assertEqual(settings.youtube_rescrape_min_subscribers, 0)
-        self.assertEqual(
-            settings.youtube_rescrape_unknown_retry_seconds, 900,
-        )
 
     def test_env_aliases(self) -> None:
         settings: YouTubeScraperSettings = _settings({
             'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS': '100000',
-            'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS': '120',
         })
         self.assertEqual(settings.youtube_rescrape_min_subscribers, 100000)
-        self.assertEqual(
-            settings.youtube_rescrape_unknown_retry_seconds, 120,
-        )
         field_settings: YouTubeScraperSettings = _settings({
             'youtube_rescrape_min_subscribers': '55',
-            'youtube_rescrape_unknown_retry_seconds': '60',
         })
         self.assertEqual(field_settings.youtube_rescrape_min_subscribers, 55)
-        self.assertEqual(
-            field_settings.youtube_rescrape_unknown_retry_seconds, 60,
-        )
+
+    def test_legacy_unknown_retry_env_is_ignored(self) -> None:
+        # The removed YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS knob must
+        # not break startup or change scheduling when a stale host
+        # still exports it: unknown variables are ignored, and the
+        # remaining gate keeps its configured value.
+        settings: YouTubeScraperSettings = _settings({
+            'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS': '100000',
+            'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS': '120',
+            'youtube_rescrape_unknown_retry_seconds': '60',
+        })
+        self.assertFalse(hasattr(
+            settings, 'youtube_rescrape_unknown_retry_seconds',
+        ))
+        self.assertEqual(settings.youtube_rescrape_min_subscribers, 100000)
 
     def test_zero_and_negative_and_malformed(self) -> None:
         self.assertEqual(
             _settings({
                 'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS': '0',
-                'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS': '1',
             }).youtube_rescrape_min_subscribers,
             0,
         )
         for env in (
             {'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS': '-1'},
             {'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS': 'bad'},
-            {'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS': '0'},
-            {'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS': '-5'},
-            {'YOUTUBE_RESCRAPE_UNKNOWN_RETRY_SECONDS': 'bad'},
         ):
             with self.subTest(env=env):
                 with self.assertRaises(Exception):
@@ -272,12 +272,12 @@ class TestMigrationPathAndKey(unittest.TestCase):
             'https://[::1/data-03/v1/c',
             'https://]/data-03/v1/c',
             'https://[/data-03/v1/c',
-            'https://[not-an-ip]/data-03/v1/c',
+            'https://[localhost]/data-03/v1/c',
             # Invalid ports.
-            'https://host:notaport/data-03/v1/c',
-            'https://host:70000/data-03/v1/c',
-            'https://host:-1/data-03/v1/c',
-            'https://host:0/data-03/v1/c',
+            'https://localhost:notaport/data-03/v1/c',
+            'https://localhost:70000/data-03/v1/c',
+            'https://localhost:-1/data-03/v1/c',
+            'https://localhost:0/data-03/v1/c',
             # Whitespace and control characters.
             ' https://files.scrape.exchange/data-03/v1/c',
             '\thttps://files.scrape.exchange/data-03/v1/c',
@@ -446,8 +446,10 @@ class TestCheckChannelMigration(
         pages: list[SimpleNamespace] = [
             _page(
                 [
-                    _node(username='other',
-                          data_url='https://x/data-03/v2/c'),
+                    _node(
+                        username='other',
+                        data_url='https://files.scrape.exchange/data-03/v2/c',
+                    ),
                     _node(content_id='UCother'),
                 ],
                 has_next=True,
@@ -470,7 +472,7 @@ class TestCheckChannelMigration(
     async def test_account_node_unnumbered_then_numbered_defers(self) -> None:
         pages: list[SimpleNamespace] = [
             _page(
-                [_node(data_url='https://x/data/v1/c')],
+                [_node(data_url='https://files.scrape.exchange/data/v1/c')],
                 has_next=True,
                 cursor='next1',
             ),
@@ -518,12 +520,15 @@ class TestCheckChannelMigration(
         self.assertFalse(result.exchange_exists)
         redis.sadd.assert_not_awaited()
 
-    async def test_429_returns_retry_delay(self) -> None:
+    async def test_429_is_unknown_and_not_cached(self) -> None:
+        # A real httpx2 429 whose Retry-After is longer than the fixed
+        # one-week deferral: the hint no longer exists on the result,
+        # the classification stays unknown, and nothing is cached.
         import httpx2
         client = _client()
         request = httpx2.Request('GET', 'https://scrape.exchange/x')
         response = httpx2.Response(
-            429, request=request, headers={'Retry-After': '120'},
+            429, request=request, headers={'Retry-After': '1209600'},
         )
         client.get = AsyncMock(return_value=response)
         redis: AsyncMock = self._redis()
@@ -531,10 +536,11 @@ class TestCheckChannelMigration(
             client, redis, 'UC1', scraper='channel_scraper',
         )
         self.assertEqual(result.outcome, 'unknown')
-        self.assertEqual(result.retry_delay, 120.0)
+        self.assertEqual(result.reason, 'lookup_error')
+        self.assertFalse(hasattr(result, 'retry_delay'))
         redis.sadd.assert_not_awaited()
 
-    async def test_503_returns_retry_delay(self) -> None:
+    async def test_503_is_unknown_and_not_cached(self) -> None:
         import httpx2
         client = _client()
         request = httpx2.Request('GET', 'https://scrape.exchange/x')
@@ -547,7 +553,8 @@ class TestCheckChannelMigration(
             client, redis, 'UC1', scraper='channel_scraper',
         )
         self.assertEqual(result.outcome, 'unknown')
-        self.assertEqual(result.retry_delay, 45.0)
+        self.assertEqual(result.reason, 'lookup_error')
+        self.assertFalse(hasattr(result, 'retry_delay'))
         redis.sadd.assert_not_awaited()
 
     async def test_later_page_404_is_unknown(self) -> None:
@@ -872,7 +879,7 @@ def _record_payload(**overrides: object) -> dict:
         'entity': 'channel',
         'version': '1.0.0',
         'platform_content_id': 'UC1',
-        'source_url': 'https://www.youtube.com/watch?v=x',
+        'source_url': 'https://localhost/watch?v=x',
         'last_modified_timestamp': '2026-01-01T00:00:00Z',
         'created_timestamp': '2026-01-01T00:00:00Z',
         'data_url': 'https://files.scrape.exchange/data-03/v1/c.json.br',

@@ -8,6 +8,8 @@ Uses fakeredis with Lua scripting so no live Redis is required.
 import asyncio
 import unittest
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import patch
 
 try:
     import fakeredis.aioredis
@@ -18,6 +20,9 @@ except ImportError:
 from scrape_exchange.creator_queue import (
     RedisCreatorQueue,
     TierConfig,
+)
+from scrape_exchange.youtube.rescrape import (
+    UNKNOWN_MIGRATION_DELAY_SECONDS,
 )
 
 TEST_PLATFORM: str = 'test'
@@ -135,6 +140,53 @@ class TestReleaseIdempotency(
         # The tier hash entry is preserved.
         self.assertEqual(
             await q._redis.hget(q._key_tiers, cid), str(tier),
+        )
+
+    async def test_release_unknown_deferral_exact_score_frozen_clock(
+        self,
+    ) -> None:
+        # The RSS unknown-migration deferral releases with
+        # delay_seconds=UNKNOWN_MIGRATION_DELAY_SECONDS. With a
+        # frozen clock, a 24h tier interval and a 0.25
+        # eligibility fraction, the actual Redis zset score must
+        # be exactly now + one week: the explicit delay is not
+        # scaled by the eligibility fraction nor floored by the
+        # tier interval.
+        q: RedisCreatorQueue = await self._queue()
+        tiers: list[TierConfig] = [
+            TierConfig(
+                tier=1, min_subscribers=0, interval_hours=24.0,
+            ),
+        ]
+        q._tiers = tiers
+        q._key_queues = q._build_queue_keys(tiers)
+        q._eligibility_fraction = 0.25
+        cid: str = 'UCtest1234567890abcdef'
+        await q._redis.hset(q._key_tiers, cid, '1')
+        await q._redis.hset(q._key_claims, cid, 'w1')
+        frozen_dt: datetime = datetime(2026, 1, 1, tzinfo=UTC)
+        frozen_ts: float = frozen_dt.timestamp()
+        with patch(
+            'scrape_exchange.creator_queue.datetime',
+            SimpleNamespace(now=lambda _tz: frozen_dt),
+        ):
+            await q.release(
+                cid, delay_seconds=UNKNOWN_MIGRATION_DELAY_SECONDS,
+            )
+        self.assertFalse(
+            await q._redis.hexists(q._key_claims, cid),
+        )
+        score: float | None = await q._redis.zscore(
+            q._queue_key(1), cid,
+        )
+        self.assertIsNotNone(score)
+        assert score is not None
+        self.assertEqual(
+            score, frozen_ts + UNKNOWN_MIGRATION_DELAY_SECONDS,
+        )
+        # The tier hash entry is preserved.
+        self.assertEqual(
+            await q._redis.hget(q._key_tiers, cid), '1',
         )
 
     async def test_release_preserves_existing_tier_hash_entry(

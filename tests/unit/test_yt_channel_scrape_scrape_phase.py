@@ -50,7 +50,6 @@ def _mock_settings() -> MagicMock:
     s.channel_views_per_subscriber = 100
     s.extra_allowed_domains = frozenset()
     s.youtube_rescrape_min_subscribers = 0
-    s.youtube_rescrape_unknown_retry_seconds = 900
     return s
 
 
@@ -847,41 +846,66 @@ class TestRescrapeGate(
         'tools.yt_channel_scrape._do_scrape_channel_to_disk_typed',
         new_callable=AsyncMock,
     )
-    @patch(
-        'tools.yt_channel_scrape.check_channel_migration',
-        new_callable=AsyncMock,
-    )
-    async def test_unknown_uses_short_retry_delay(
+    async def test_unknown_defers_exactly_one_week(
         self,
-        mock_migration: AsyncMock,
         mock_scrape: AsyncMock,
         mock_exists: AsyncMock,
     ) -> None:
-        from scrape_exchange.youtube.rescrape import MigrationResult
+        import httpx2
+
+        from scrape_exchange.youtube.rescrape import (
+            UNKNOWN_MIGRATION_DELAY_SECONDS,
+        )
         from tools.yt_channel_scrape import _scrape_one_queued
 
-        mock_migration.return_value = MigrationResult(
-            outcome='unknown', retry_delay=7200.0,
+        self.assertEqual(UNKNOWN_MIGRATION_DELAY_SECONDS, 604800)
+        # A real httpx2 429 whose Retry-After is longer than a week
+        # (1209600 seconds): the worker boundary runs the real
+        # migration check, classifies the response unknown and
+        # defers exactly once by the fixed one-week delay, skipping
+        # all progress and scrape work.
+        request = httpx2.Request('GET', 'https://scrape.exchange/x')
+        response = httpx2.Response(
+            429, request=request, headers={'Retry-After': '1209600'},
         )
-        queue: AsyncMock = _mock_queue()
-        queue.get_meta.return_value = self._small_meta()
-        queue.defer_scheduled.return_value = True
-        creator_map = AsyncMock()
-        creator_map.get.return_value = 'foo'
-        await _scrape_one_queued(
-            'UCabc00000000000000000000',
-            queue=queue,
-            settings=self._gate_settings(),
-            fm=MagicMock(),
-            creator_map_backend=creator_map,
-            http_client=MagicMock(),
-            exchange_client=MagicMock(
-                authenticated_username='account',
-                exchange_url='https://scrape.exchange',
-            ),
+        error = httpx2.HTTPStatusError(
+            'rate limited', request=request, response=response,
         )
-        delay: int = queue.defer_scheduled.await_args.kwargs['delay_seconds']
-        self.assertGreaterEqual(delay, 7200)
+        with patch(
+            'scrape_exchange.scrape_api.get_data_by_content',
+            new=AsyncMock(side_effect=error),
+        ):
+            queue: AsyncMock = _mock_queue()
+            queue.get_meta.return_value = self._small_meta()
+            queue.defer_scheduled.return_value = True
+            creator_map = AsyncMock()
+            creator_map.get.return_value = 'foo'
+            # Bypass the Dragonfly membership cache so the real
+            # lookup runs against the mocked content endpoint.
+            creator_map.redis_client = None
+            await _scrape_one_queued(
+                'UCabc00000000000000000000',
+                queue=queue,
+                settings=self._gate_settings(),
+                fm=MagicMock(),
+                creator_map_backend=creator_map,
+                http_client=MagicMock(),
+                exchange_client=MagicMock(
+                    authenticated_username='account',
+                    exchange_url='https://scrape.exchange',
+                ),
+            )
+        queue.defer_scheduled.assert_awaited_once()
+        delay: int = (
+            queue.defer_scheduled.await_args.kwargs[
+                'delay_seconds'
+            ]
+        )
+        self.assertEqual(delay, UNKNOWN_MIGRATION_DELAY_SECONDS)
+        queue.get_scrape_progress.assert_not_awaited()
+        queue.set_meta.assert_not_awaited()
+        queue.update_tier.assert_not_awaited()
+        queue.mark.assert_not_awaited()
         mock_exists.assert_not_awaited()
         mock_scrape.assert_not_awaited()
 

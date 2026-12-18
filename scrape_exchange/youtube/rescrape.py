@@ -18,7 +18,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from prometheus_client import Counter
 
@@ -26,6 +26,7 @@ from ..channel_scrape_queue import ChannelState
 from .privacy import parse_count
 
 __all__ = [
+    'UNKNOWN_MIGRATION_DELAY_SECONDS',
     'MigrationResult',
     'below_rescrape_floor',
     'check_channel_migration',
@@ -63,6 +64,7 @@ _INVALID_PERCENT_ESCAPE: re.Pattern[str] = re.compile(
     r'%(?![0-9a-fA-F]{2})',
 )
 _PAGE_SIZE: int = 100
+UNKNOWN_MIGRATION_DELAY_SECONDS: int = 604800
 # Overall deadline for one migration check (Dragonfly lookup + every
 # API page together including rate limiter waits + cache write). The
 # cap is deliberately short relative to the 600s RSS claim and the
@@ -182,7 +184,7 @@ def normalize_exchange_origin(exchange_url: str) -> str:
     Always ``https``, lowercased host, default port 443 removed, and no
     path, query or trailing slash.
     '''
-    parts = urlsplit(exchange_url.strip())
+    parts: SplitResult = urlsplit(exchange_url.strip())
     host: str = (parts.hostname or '').lower()
     port: int | None = parts.port
     if port is not None and port != 443:
@@ -225,7 +227,7 @@ def is_numbered_volume_url(data_url: object) -> bool:
     ):
         return False
     try:
-        parts = urlsplit(data_url)
+        parts: SplitResult = urlsplit(data_url)
         # ``hostname`` and ``port`` raise ValueError on invalid
         # bracketed hosts and out-of-range or non-numeric ports.
         scheme: str = parts.scheme.lower()
@@ -266,23 +268,7 @@ class MigrationResult:
 
     outcome: str
     exchange_exists: bool | None = None
-    retry_delay: float | None = None
     reason: str = 'unknown'
-
-
-def _retry_after(response: Any) -> float | None:
-    '''A positive Retry-After delay from an HTTP response, if any.'''
-    try:
-        raw: str | None = response.headers.get('Retry-After')
-    except Exception:  # noqa: BLE001 - optional header
-        return None
-    if not raw:
-        return None
-    try:
-        delay: float = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return delay if delay > 0 else None
 
 
 def _node_is_channel_record(
@@ -305,13 +291,18 @@ async def _lookup_account_records(
     '''Page the content endpoint and classify the account's records.'''
     import httpx2
 
-    from ..scrape_api import get_data_by_content
+    from ..scrape_api import (
+        GetDataResponseModel,
+        QueryResponseModel,
+        get_data_by_content,
+    )
 
     after: str | None = None
     seen_cursors: set[str] = set()
     account_data_urls: list[object] = []
     any_nodes: bool = False
     first_page: bool = True
+    page: QueryResponseModel[GetDataResponseModel]
     while True:
         try:
             page = await get_data_by_content(
@@ -335,12 +326,11 @@ async def _lookup_account_records(
                     exchange_exists=False,
                     reason='not_migrated',
                 )
+            # 429/503 and any other status stay unknown: the scrapers
+            # always defer by the fixed one-week constant, so a server
+            # Retry-After hint no longer influences scheduling.
             return MigrationResult(
                 outcome='unknown',
-                retry_delay=(
-                    _retry_after(exc.response)
-                    if status in (429, 503) else None
-                ),
                 reason='lookup_error',
             )
         except Exception:  # noqa: BLE001 - any lookup failure is unknown

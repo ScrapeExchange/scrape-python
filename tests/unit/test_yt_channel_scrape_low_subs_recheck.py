@@ -28,7 +28,6 @@ def _settings(**overrides: object) -> MagicMock:
     settings.recheck_after_days = 30.0
     settings.recheck_limit = None
     settings.youtube_rescrape_min_subscribers = 0
-    settings.youtube_rescrape_unknown_retry_seconds = 900
     for name, value in overrides.items():
         setattr(settings, name, value)
     return settings

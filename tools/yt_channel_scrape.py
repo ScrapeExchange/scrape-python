@@ -14,7 +14,6 @@ import asyncio
 import itertools
 import json
 import logging
-import math
 import os
 import random
 import re
@@ -148,6 +147,7 @@ from scrape_exchange.youtube.privacy import (
     parse_count,
 )
 from scrape_exchange.youtube.rescrape import (
+    UNKNOWN_MIGRATION_DELAY_SECONDS,
     MigrationResult,
     below_rescrape_floor,
     check_channel_migration,
@@ -871,8 +871,7 @@ async def _validate_rescrape_server_capability(
         await queue.require_delayed_release()
     except DelayedReleaseUnsupported as exc:
         logging.critical(
-            'Rescrape gate cannot start claiming: %s',
-            exc,
+            f'Rescrape gate cannot start claiming: {exc}',
         )
         raise SystemExit(1) from exc
 
@@ -894,22 +893,6 @@ def _validate_rescrape_startup(
             'configure the API credentials or disable the gate',
         )
         raise SystemExit(1)
-
-
-def _unknown_migration_delay(
-    settings: ChannelSettings,
-    retry_delay: float | None = None,
-) -> int:
-    '''Short jittered retry for an unknown migration result.
-
-    The base setting is jittered by up to 10% and any longer API
-    Retry-After delay is respected.
-    '''
-    base: int = max(1, int(settings.youtube_rescrape_unknown_retry_seconds))
-    delay: float = base + base * 0.1 * random.random()
-    if retry_delay is not None and retry_delay > delay:
-        delay = float(retry_delay)
-    return max(1, int(math.ceil(delay)))
 
 
 async def _defer_small_channel(
@@ -1211,7 +1194,7 @@ async def _run_low_subs_recheck(settings: ChannelSettings) -> int:
         except Exception as exc:  # noqa: BLE001 - startup failure
             logging.error(
                 'Rescrape gate requires an authenticated Exchange '
-                'client: %s', exc,
+                f'client: {exc}',
             )
             return 1
         exchange_client = setup_client
@@ -2084,7 +2067,7 @@ async def _scrape_scheduled_worker(
                 await queue.require_delayed_release()
             except DelayedReleaseUnsupported as exc:
                 logging.critical(
-                    'Rescrape gate stopped claiming: %s', exc,
+                    f'Rescrape gate stopped claiming: {exc}',
                 )
                 record_rescrape_outcome(
                     'channel_scraper', 'unsupported_server',
@@ -2154,7 +2137,7 @@ async def _scrape_scheduled_worker(
         except DelayedReleaseUnsupported as exc:
             logging.critical(
                 'Delayed release rejected by channel-server; '
-                'stopping claims: %s', exc,
+                f'stopping claims: {exc}',
             )
             record_rescrape_outcome(
                 'channel_scraper', 'unsupported_server',
@@ -2791,9 +2774,7 @@ async def _scrape_one_queued(
             if result.outcome == 'not_migrated':
                 delay_seconds: int = random.randint(86400, 95040)
             else:
-                delay_seconds = _unknown_migration_delay(
-                    settings, result.retry_delay,
-                )
+                delay_seconds = UNKNOWN_MIGRATION_DELAY_SECONDS
             await _defer_small_channel(
                 queue,
                 channel_id,

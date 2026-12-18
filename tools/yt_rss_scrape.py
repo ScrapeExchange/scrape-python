@@ -161,6 +161,7 @@ from scrape_exchange.youtube.privacy import (
     parse_count,
 )
 from scrape_exchange.youtube.rescrape import (
+    UNKNOWN_MIGRATION_DELAY_SECONDS,
     MigrationResult,
     below_rescrape_floor,
     check_channel_migration,
@@ -1381,20 +1382,6 @@ class RssHistory:
 def rss_observation_key(rollout: str, channel_id: str) -> str:
     '''Per-channel key holding an RSS-only observed subscriber count.'''
     return f'youtube:rss:rescrape:{rollout}:{channel_id}'
-
-
-def _rss_unknown_delay(
-    settings: RssSettings, retry_delay: float | None = None,
-) -> int:
-    '''Short jittered retry for an unknown migration result.'''
-    import math
-    import random
-
-    base: int = max(1, int(settings.youtube_rescrape_unknown_retry_seconds))
-    delay: float = base + base * 0.1 * random.random()
-    if retry_delay is not None and retry_delay > delay:
-        delay = float(retry_delay)
-    return max(1, int(math.ceil(delay)))
 
 
 async def _load_rss_history(
@@ -3001,8 +2988,8 @@ async def _stream_processor(
                         else:
                             await creator_queue.release(
                                 cid,
-                                delay_seconds=_rss_unknown_delay(
-                                    settings, migration.retry_delay,
+                                delay_seconds=(
+                                    UNKNOWN_MIGRATION_DELAY_SECONDS
                                 ),
                             )
                         record_rescrape_outcome('rss_scraper', 'deferred')
@@ -3239,6 +3226,15 @@ async def _run_worker(
     enters :func:`worker_loop`.
     '''
     settings: RssSettings = ctx.settings
+    if _rescrape_floor(settings) > 0 and (
+        ctx.client is None or not ctx.client.authenticated_username
+    ):
+        logging.critical(
+            'YOUTUBE_RESCRAPE_MIN_SUBSCRIBERS is enabled but the RSS '
+            'worker has no authenticated Exchange account. Configure '
+            'the API credentials or disable the gate.',
+        )
+        raise SystemExit(1)
 
     # Raise the open-file soft limit to the hard limit so
     # _queue_video_for_scrape's path.touch() does not hit
