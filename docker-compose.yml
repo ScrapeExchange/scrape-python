@@ -326,5 +326,6 @@ services:
 
   scrape-upload:
     <<: *scraper-common
+    image: ghcr.io/scrapeexchange/scrape-python-youtube:latest
     command: ["tools/scrape_upload.py"]
     container_name: scrape-upload
