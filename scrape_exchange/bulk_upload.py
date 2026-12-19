@@ -95,6 +95,9 @@ class BulkUploadState:
         default_factory=list,
     )
     created_at: str = ''
+    # Files merged into a submitted record, keyed by the filename in
+    # batch_records they were merged into; they share its fate.
+    companions: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         '''Serialise to a JSON-friendly dict.'''
@@ -110,6 +113,9 @@ class BulkUploadState:
                 list(r) for r in self.batch_records
             ],
             'created_at': self.created_at,
+            'companions': {
+                k: list(v) for k, v in self.companions.items()
+            },
         }
 
     @classmethod
@@ -127,6 +133,10 @@ class BulkUploadState:
                 (r[0], r[1]) for r in data.get('batch_records', [])
             ],
             created_at=data.get('created_at', ''),
+            companions={
+                k: list(v)
+                for k, v in (data.get('companions') or {}).items()
+            },
         )
 
 
@@ -416,6 +426,14 @@ async def _resume_one_bulk_state(
                 },
             )
             return
+    if id_from_filename is not None:
+        # State written by an older uploader may hold a stale key, e.g.
+        # rss-<channel_id> for channel-rss- files; re-derive every key
+        # so failures match the API's platform_content_id.
+        state.batch_records = [
+            (id_from_filename(fname), fname)
+            for _cid, fname in state.batch_records
+        ]
     results: 'BulkResults | None' = await fetch_settled_bulk_results(
         state.job_id, exchange_url, client,
         expected_total=len(state.batch_records),
@@ -427,6 +445,7 @@ async def _resume_one_bulk_state(
         id_from_filename=id_from_filename,
         platform=state.platform,
         entity=state.entity,
+        companions=state.companions,
     )
     await delete_bulk_state(fm, state.job_id)
     _LOGGER.info(
@@ -928,6 +947,7 @@ def _match_failures(
     by_id: dict[str, str],
     by_index: dict[int, str],
     job_id: str,
+    ambiguous_ids: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, dict | None], bool]:
     '''Map each failure entry to a submitted filename by
     ``platform_content_id`` then ``record_index``.
@@ -938,6 +958,8 @@ def _match_failures(
     value (an older server) or ``true`` keeps it for retry. The second
     element says whether any entry was unmatchable, which blocks
     salvage, since an unidentifiable failure cannot be left for retry.
+    A failure whose ``platform_content_id`` is in *ambiguous_ids* (two
+    submitted files share it) counts as unmatchable too.
     '''
     failed_files: dict[str, dict | None] = {}
     unmatched: bool = False
@@ -945,6 +967,13 @@ def _match_failures(
         cid: str | None = entry.get('platform_content_id')
         record_index: int | None = entry.get('record_index')
         filename: str | None = None
+        if cid and cid in ambiguous_ids:
+            logging.warning(
+                'Bulk failure id matches more than one submitted file',
+                extra={'job_id': job_id, 'entry': entry},
+            )
+            unmatched = True
+            continue
         if cid:
             filename = by_id.get(cid)
         if filename is None and record_index is not None:
@@ -974,6 +1003,7 @@ async def apply_bulk_results(
     id_from_filename: Callable[[str], str] | None = None,
     platform: str = 'unknown',
     entity: str = 'unknown',
+    companions: dict[str, list[str]] | None = None,
 ) -> tuple[int, int, int, set[str]]:
     '''
     Reconcile a failures-only results payload against the files we
@@ -1006,6 +1036,10 @@ async def apply_bulk_results(
     channel_ids derived from successful filenames are SADDed into the
     set in a single trailing batch.
 
+    *companions* maps a submitted filename to the other files whose
+    data was merged into its record; they are marked uploaded with
+    it, and otherwise left in place.
+
     Returns ``(success, failed, missing, success_ids)`` where
     ``missing`` is the count of records left unreconciled (0 on the
     salvage path, ``len(batch_records)`` when the batch could not be
@@ -1013,6 +1047,12 @@ async def apply_bulk_results(
     '''
     submitted: int = len(batch_records)
     by_id: dict[str, str] = dict(batch_records)
+    seen_ids: set[str] = set()
+    ambiguous_ids: set[str] = set()
+    for cid, _fname in batch_records:
+        if cid in seen_ids:
+            ambiguous_ids.add(cid)
+        seen_ids.add(cid)
     by_index: dict[int, str] = {
         idx: fname for idx, (_, fname) in enumerate(batch_records)
     }
@@ -1029,6 +1069,7 @@ async def apply_bulk_results(
     unmatched: bool
     failed_files, unmatched = _match_failures(
         results.failures, by_id, by_index, job_id,
+        frozenset(ambiguous_ids),
     )
 
     # Salvage requires the failures list to be COMPLETE, not just the
@@ -1069,6 +1110,7 @@ async def apply_bulk_results(
         batch_records, failed_files, fm, job_id,
         exchange_set, id_from_filename,
         platform=platform, entity=entity,
+        companions=companions,
     )
     failure_count: int = len(failed_files)
 
@@ -1136,6 +1178,7 @@ async def _mark_salvaged(
     id_from_filename: Callable[[str], str] | None,
     platform: str = 'unknown',
     entity: str = 'unknown',
+    companions: dict[str, list[str]] | None = None,
 ) -> tuple[int, set[str]]:
     '''Mark every submitted record not in *failed_files* uploaded
     (success or duplicate), and move a permanently rejected record into
@@ -1173,6 +1216,17 @@ async def _mark_salvaged(
                 extra={'filename': filename, 'job_id': job_id},
             )
             continue
+        companion: str
+        for companion in (companions or {}).get(filename, []):
+            try:
+                await fm.mark_uploaded(companion)
+            except OSError as exc:
+                logging.warning(
+                    'Bulk record succeeded but mark_uploaded of a '
+                    'merged file failed',
+                    exc=exc,
+                    extra={'filename': companion, 'job_id': job_id},
+                )
         success_count += 1
         if content_id:
             success_ids.add(content_id)
@@ -1196,6 +1250,7 @@ async def post_bulk_batch(
     client: ExchangeClient,
     fm: AssetFileManagement,
     filename_prefix: str,
+    companions: dict[str, list[str]] | None = None,
 ) -> tuple[str, str, BulkBatchOutcome | None]:
     '''
     POST one prepared batch to the bulk endpoint, persist the
@@ -1341,6 +1396,7 @@ async def post_bulk_batch(
             upload_filename=upload_filename,
             batch_records=list(batch_records),
             created_at=datetime.now(UTC).isoformat(),
+            companions=dict(companions or {}),
         ),
     )
     return job_id, batch_id, None
@@ -1359,6 +1415,7 @@ async def finalize_bulk_batch(
     id_from_filename: Callable[[str], str] | None = None,
     platform: str = 'unknown',
     entity: str = 'unknown',
+    companions: dict[str, list[str]] | None = None,
 ) -> BulkBatchOutcome:
     '''
     Wait for the job's terminal status, fetch its per-record
@@ -1400,6 +1457,7 @@ async def finalize_bulk_batch(
         id_from_filename=id_from_filename,
         platform=platform,
         entity=entity,
+        companions=companions,
     )
     # Reconciliation done — drop the state file so resume on the
     # next startup doesn't re-process a job we've already handled.

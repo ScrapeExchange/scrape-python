@@ -1422,9 +1422,11 @@ class TestOverlappingBulkUpload(unittest.IsolatedAsyncioTestCase):
             async def post_with_state(
                 batch_buf: bytes, batch_records: list[tuple[str, str]],
                 config: object, client: object, fm: AssetFileManagement,
+                companions: dict[str, list[str]] | None = None,
             ) -> tuple[str, str, BulkBatchOutcome | None]:
                 result = await real_post(
                     batch_buf, batch_records, config, client, fm,
+                    companions,
                 )
                 await write_bulk_state(fm, BulkUploadState(
                     job_id=result[0], batch_id=result[1],
