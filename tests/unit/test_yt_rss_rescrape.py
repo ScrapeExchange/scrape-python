@@ -325,6 +325,30 @@ class TestStreamProcessorGate(unittest.IsolatedAsyncioTestCase):
         queue.release.assert_awaited_once_with(CID)
         queue.remove.assert_not_awaited()
 
+    async def test_missing_count_on_legacy_storage_releases_without_poll(self) -> None:
+        queue: MagicMock = self._queue([(CID, 'name', 0.0)])
+        reader: AsyncMock = AsyncMock()
+        reader.lookup.return_value = {CID: {
+            'state': 'scheduled',
+            'successful_scrapes': '1',
+            'last_attempt_at': '1',
+        }}
+        settings: RssSettings = _settings(
+            youtube_rescrape_min_subscribers=100000,
+        )
+        with patch.object(
+            yt_rss_scrape, 'check_channel_migration',
+            new=AsyncMock(return_value=MigrationResult(
+                outcome='not_migrated', has_legacy_path=True,
+            )),
+        ), patch.object(
+            yt_rss_scrape, 'process_channel', new_callable=AsyncMock,
+        ) as process:
+            await self._run(queue, reader, settings)
+        process.assert_not_awaited()
+        queue.release.assert_awaited_once_with(CID)
+        queue.remove.assert_not_awaited()
+
     async def test_unknown_uses_exact_one_week_delay(self) -> None:
         queue: MagicMock = self._queue([(CID, 'name', 0.0)])
         reader: AsyncMock = AsyncMock()

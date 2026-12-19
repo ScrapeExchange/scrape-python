@@ -167,8 +167,9 @@ class YouTubeScraperSettings(YouTubeVideoAgeSettings, ScraperSettings):
             'Temporarily skip YouTube calls for previously scraped '
             'channels whose last measured subscriber count is below '
             'this value until the scraper account\'s copy has moved to '
-            'a numbered storage volume. 0 disables the gate (for '
-            'example 100000).'
+            'a numbered storage volume. Also skip previously scraped '
+            'channels with no measured count and a confirmed legacy '
+            '/data path. 0 disables the gate (for example 100000).'
         ),
     )
     privacy_allowed_domains: str = Field(

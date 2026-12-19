@@ -165,6 +165,7 @@ from scrape_exchange.youtube.rescrape import (
     MigrationResult,
     below_rescrape_floor,
     check_channel_migration,
+    has_scrape_history,
     historical_subscribers,
     record_rescrape_outcome,
 )
@@ -1377,6 +1378,7 @@ class RssHistory:
     observed_count: int | None
     tier_count: int | None
     unavailable: bool = False
+    previously_scraped: bool = False
 
 
 def rss_observation_key(rollout: str, channel_id: str) -> str:
@@ -1447,6 +1449,7 @@ async def _load_rss_history(
         channel_count=channel_count,
         observed_count=observed_count,
         tier_count=tier_count,
+        previously_scraped=has_scrape_history(meta, allow_parked=True),
         unavailable=False,
     )
 
@@ -2972,7 +2975,11 @@ async def _stream_processor(
                     if history.channel_count is not None
                     else history.observed_count
                 )
-                if below_rescrape_floor(effective_count, floor):
+                count_missing: bool = effective_count is None
+                if (
+                    below_rescrape_floor(effective_count, floor)
+                    or (history.previously_scraped and count_missing)
+                ):
                     migration: MigrationResult = (
                         await check_channel_migration(
                             client,
@@ -2981,7 +2988,7 @@ async def _stream_processor(
                             scraper='rss_scraper',
                         )
                     )
-                    if migration.outcome != 'migrated':
+                    if migration.should_defer(count_missing=count_missing):
                         t_rel: float = monotonic()
                         if migration.outcome == 'not_migrated':
                             await creator_queue.release(cid)

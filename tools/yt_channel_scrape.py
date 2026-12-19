@@ -151,8 +151,9 @@ from scrape_exchange.youtube.rescrape import (
     MigrationResult,
     below_rescrape_floor,
     check_channel_migration,
+    has_scrape_history,
+    historical_subscribers,
     is_numbered_volume_url,
-    needs_migration_check,
     record_rescrape_outcome,
 )
 from scrape_exchange.youtube.settings import (
@@ -1211,7 +1212,8 @@ async def _run_low_subs_recheck(settings: ChannelSettings) -> int:
         async def gate_filter(entry: Any) -> bool:
             floor: int = settings.youtube_rescrape_min_subscribers
             count: int | None = parse_count(entry.subscriber_count)
-            if not below_rescrape_floor(count, floor):
+            count_missing: bool = count is None or count <= 0
+            if not (count_missing or below_rescrape_floor(count, floor)):
                 return True
             result: MigrationResult = await check_channel_migration(
                 setup_client,
@@ -1220,7 +1222,7 @@ async def _run_low_subs_recheck(settings: ChannelSettings) -> int:
                 scraper='channel_scraper',
                 write_cache=bool(settings.recheck_apply),
             )
-            if result.outcome == 'migrated':
+            if not result.should_defer(count_missing=count_missing):
                 return True
             record_rescrape_outcome('channel_scraper', 'deferred')
             return False
@@ -2761,8 +2763,12 @@ async def _scrape_one_queued(
     if force_mode not in ('full', 'metadata'):
         force_mode = None
     migrated_existence: bool | None = None
-    if needs_migration_check(
-        meta, floor=_channel_rescrape_floor(settings),
+    floor: int = _channel_rescrape_floor(settings)
+    count: int | None = historical_subscribers(meta)
+    count_missing: bool = count is None
+    if floor > 0 and (
+        below_rescrape_floor(count, floor)
+        or (count_missing and has_scrape_history(meta))
     ):
         result: MigrationResult = await check_channel_migration(
             exchange_client,
@@ -2770,7 +2776,7 @@ async def _scrape_one_queued(
             channel_id,
             scraper='channel_scraper',
         )
-        if result.outcome != 'migrated':
+        if result.should_defer(count_missing=count_missing):
             if result.outcome == 'not_migrated':
                 delay_seconds: int = random.randint(86400, 95040)
             else:
@@ -4550,10 +4556,9 @@ async def _do_scrape_channel_to_disk_typed(
 
 async def _local_subscribers(
     fm: AssetFileManagement, channel_id: str,
-) -> int | None:
-    '''The subscriber count in the newest readable saved record for
-    *channel_id*, including the ``.low_subs`` variant and uploaded
-    copies. A record whose ``channel_id`` does not match is ignored.'''
+) -> tuple[bool, int | None]:
+    '''Return whether a matching saved record exists and the subscriber
+    count from the newest readable copy, including parked records.'''
     filename: str = get_channel_filename(channel_id)
     names: tuple[str, ...] = (
         filename, f'{filename}{LOW_SUBS_SUFFIX}',
@@ -4582,8 +4587,8 @@ async def _local_subscribers(
             continue
         if data.get('channel_id') != channel_id:
             continue
-        return parse_count(data.get('subscriber_count'))
-    return None
+        return True, parse_count(data.get('subscriber_count'))
+    return False, None
 
 
 async def _local_rescrape_defers(
@@ -4594,12 +4599,15 @@ async def _local_rescrape_defers(
     exchange_client: ExchangeClient | None,
 ) -> bool:
     '''True when the local list worker must skip *channel_id* for this
-    run because its saved record is small and not yet migrated.'''
+    run because its saved record triggers the migration gate.'''
     floor: int = _channel_rescrape_floor(settings)
     if floor <= 0:
         return False
-    count: int | None = await _local_subscribers(fm, channel_id)
-    if not below_rescrape_floor(count, floor):
+    known, count = await _local_subscribers(fm, channel_id)
+    count_missing: bool = count is None or count <= 0
+    if not (
+        below_rescrape_floor(count, floor) or (known and count_missing)
+    ):
         return False
     result: MigrationResult = await check_channel_migration(
         exchange_client,
@@ -4607,11 +4615,11 @@ async def _local_rescrape_defers(
         channel_id,
         scraper='channel_scraper',
     )
-    if result.outcome == 'migrated':
+    if not result.should_defer(count_missing=count_missing):
         return False
     record_rescrape_outcome('channel_scraper', 'deferred')
     logging.info(
-        'Deferred local small channel until its record is migrated',
+        'Deferred local channel until its record is migrated',
         extra={
             'channel_id': channel_id,
             'subscriber_count': str(count),

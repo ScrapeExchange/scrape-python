@@ -846,6 +846,61 @@ class TestRescrapeGate(
         'tools.yt_channel_scrape._do_scrape_channel_to_disk_typed',
         new_callable=AsyncMock,
     )
+    @patch(
+        'tools.yt_channel_scrape.check_channel_migration',
+        new_callable=AsyncMock,
+    )
+    async def test_missing_count_on_legacy_storage_defers(
+        self,
+        mock_migration: AsyncMock,
+        mock_scrape: AsyncMock,
+        mock_exists: AsyncMock,
+    ) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import _scrape_one_queued
+
+        mock_migration.return_value = MigrationResult(
+            outcome='not_migrated', exchange_exists=True,
+            has_legacy_path=True,
+        )
+        queue: AsyncMock = _mock_queue()
+        meta = self._small_meta()
+        del meta['subscriber_count']
+        queue.get_meta.return_value = meta
+        queue.defer_scheduled.return_value = True
+        creator_map = AsyncMock()
+        creator_map.get.return_value = 'foo'
+        await _scrape_one_queued(
+            'UCabc00000000000000000000',
+            queue=queue,
+            settings=self._gate_settings(),
+            fm=MagicMock(),
+            creator_map_backend=creator_map,
+            http_client=MagicMock(),
+            exchange_client=MagicMock(
+                authenticated_username='account',
+                exchange_url='https://scrape.exchange',
+            ),
+        )
+        queue.defer_scheduled.assert_awaited_once()
+        delay: int = queue.defer_scheduled.await_args.kwargs['delay_seconds']
+        self.assertGreaterEqual(delay, 86400)
+        self.assertLessEqual(delay, 95040)
+        queue.get_scrape_progress.assert_not_awaited()
+        queue.set_meta.assert_not_awaited()
+        queue.update_tier.assert_not_awaited()
+        queue.mark.assert_not_awaited()
+        mock_exists.assert_not_awaited()
+        mock_scrape.assert_not_awaited()
+
+    @patch(
+        'tools.yt_channel_scrape._channel_exists_on_exchange',
+        new_callable=AsyncMock,
+    )
+    @patch(
+        'tools.yt_channel_scrape._do_scrape_channel_to_disk_typed',
+        new_callable=AsyncMock,
+    )
     async def test_unknown_defers_exactly_one_week(
         self,
         mock_scrape: AsyncMock,

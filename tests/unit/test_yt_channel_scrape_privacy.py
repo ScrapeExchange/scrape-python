@@ -312,11 +312,11 @@ class TestLocalSubscribers(unittest.IsolatedAsyncioTestCase):
         os.utime(path, (mtime, mtime))
         return path
 
-    async def test_missing_record_returns_none(self) -> None:
+    async def test_missing_record_reports_no_history(self) -> None:
         from tools.yt_channel_scrape import _local_subscribers
 
-        self.assertIsNone(
-            await _local_subscribers(self.fm, CHANNEL_ID),
+        self.assertEqual(
+            await _local_subscribers(self.fm, CHANNEL_ID), (False, None),
         )
 
     async def test_newest_record_wins_across_variants(self) -> None:
@@ -332,7 +332,7 @@ class TestLocalSubscribers(unittest.IsolatedAsyncioTestCase):
             f'{filename}.low_subs', '900', mtime=1500.0,
         )
         self.assertEqual(
-            await _local_subscribers(self.fm, CHANNEL_ID), 300,
+            await _local_subscribers(self.fm, CHANNEL_ID), (True, 300),
         )
 
     async def test_corrupt_and_mismatched_records_are_skipped(self) -> None:
@@ -357,10 +357,10 @@ class TestLocalSubscribers(unittest.IsolatedAsyncioTestCase):
         corrupt.write_bytes(b'not brotli')
         os.utime(corrupt, (4000.0, 4000.0))
         self.assertEqual(
-            await _local_subscribers(self.fm, CHANNEL_ID), 500,
+            await _local_subscribers(self.fm, CHANNEL_ID), (True, 500),
         )
 
-    async def test_newest_record_with_unknown_count_returns_none(
+    async def test_newest_record_with_unknown_count_reports_history(
         self,
     ) -> None:
         from tools.yt_channel_scrape import (
@@ -371,8 +371,8 @@ class TestLocalSubscribers(unittest.IsolatedAsyncioTestCase):
         filename: str = get_channel_filename(CHANNEL_ID)
         await self._write(filename, '500', mtime=1000.0)
         await self._write(filename, None, mtime=2000.0, uploaded=True)
-        self.assertIsNone(
-            await _local_subscribers(self.fm, CHANNEL_ID),
+        self.assertEqual(
+            await _local_subscribers(self.fm, CHANNEL_ID), (True, None),
         )
 
     async def test_local_gate_disabled_does_no_reads(self) -> None:
@@ -426,6 +426,34 @@ class TestLocalSubscribers(unittest.IsolatedAsyncioTestCase):
                     MagicMock(),
                 ),
             )
+
+    async def test_local_missing_count_requires_confirmed_legacy_path(
+        self,
+    ) -> None:
+        from scrape_exchange.youtube.rescrape import MigrationResult
+        from tools.yt_channel_scrape import _local_rescrape_defers
+
+        settings = _mock_settings()
+        settings.youtube_rescrape_min_subscribers = 100000
+        with patch(
+            'tools.yt_channel_scrape._local_subscribers',
+            new_callable=AsyncMock,
+            return_value=(True, None),
+        ), patch(
+            'tools.yt_channel_scrape.check_channel_migration',
+            new_callable=AsyncMock,
+        ) as migration:
+            for legacy in (False, True):
+                migration.return_value = MigrationResult(
+                    outcome='not_migrated', has_legacy_path=legacy,
+                )
+                self.assertEqual(
+                    await _local_rescrape_defers(
+                        settings, self.fm, CHANNEL_ID, AsyncMock(),
+                        MagicMock(),
+                    ),
+                    legacy,
+                )
 
 
 if __name__ == '__main__':

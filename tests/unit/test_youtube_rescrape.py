@@ -440,6 +440,7 @@ class TestCheckChannelMigration(
                 scraper='channel_scraper',
             )
         self.assertEqual(result.outcome, 'not_migrated')
+        self.assertTrue(result.should_defer(count_missing=True))
         self.assertTrue(result.exchange_exists)
 
     async def test_multi_page_mixed_accounts(self) -> None:
@@ -517,6 +518,7 @@ class TestCheckChannelMigration(
             client, redis, 'UC1', scraper='channel_scraper',
         )
         self.assertEqual(result.outcome, 'not_migrated')
+        self.assertFalse(result.should_defer(count_missing=True))
         self.assertFalse(result.exchange_exists)
         redis.sadd.assert_not_awaited()
 

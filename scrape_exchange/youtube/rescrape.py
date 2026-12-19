@@ -30,6 +30,7 @@ __all__ = [
     'MigrationResult',
     'below_rescrape_floor',
     'check_channel_migration',
+    'has_scrape_history',
     'historical_subscribers',
     'is_numbered_volume_url',
     'migration_set_key',
@@ -122,45 +123,37 @@ def _positive_counter(value: str | None) -> bool | None:
         return False
 
 
+def has_scrape_history(
+    meta: Mapping[str, str | None] | None,
+    *,
+    allow_parked: bool = False,
+) -> bool:
+    """Whether channel state records a previous scrape or recheck."""
+    if not meta:
+        return False
+    state: str | None = meta.get('state')
+    if allow_parked and state == ChannelState.LOW_SUBS.value:
+        return True
+    if state != ChannelState.SCHEDULED.value:
+        return False
+    if _valid_timestamp(meta.get('checked_at')):
+        return True
+    counter: bool | None = _positive_counter(meta.get('successful_scrapes'))
+    if counter is not None:
+        return counter
+    return _valid_timestamp(meta.get('last_attempt_at'))
+
+
 def historical_subscribers(
     meta: Mapping[str, str | None] | None,
     *,
     allow_parked: bool = False,
 ) -> int | None:
-    '''The measured subscriber count when history is established.
-
-    Established history requires either a positive
-    ``successful_scrapes`` counter, a legacy record (present state,
-    missing counter and a recorded attempt), or, when *allow_parked* is
-    true, a measured ``low_subs`` parked record. A missing state, an
-    explicit zero or malformed counter, or an invalid count generally
-    yields ``None``. A scheduled record stamped by the parked recheck
-    retains its measured history even without a completed full scrape.
-    '''
-    if not meta:
+    """The measured positive subscriber count from an established history."""
+    if meta is None or not has_scrape_history(meta, allow_parked=allow_parked):
         return None
     count: int | None = parse_count(meta.get('subscriber_count'))
-    if count is None or count <= 0:
-        return None
-    state: str | None = meta.get('state')
-    if not state:
-        return None
-    if allow_parked and state == ChannelState.LOW_SUBS.value:
-        return count
-    if state != ChannelState.SCHEDULED.value:
-        return None
-    if _valid_timestamp(meta.get('checked_at')):
-        return count
-    counter: bool | None = _positive_counter(
-        meta.get('successful_scrapes'),
-    )
-    if counter is not None:
-        return count if counter else None
-    # Missing counter: legacy records with a recorded attempt count as
-    # prior history; a missing attempt does not.
-    if _valid_timestamp(meta.get('last_attempt_at')):
-        return count
-    return None
+    return count if count is not None and count > 0 else None
 
 
 def needs_migration_check(
@@ -262,6 +255,15 @@ def is_numbered_volume_url(data_url: object) -> bool:
     return True
 
 
+def _has_legacy_path(url: object) -> bool:
+    if not isinstance(url, str):
+        return False
+    try:
+        return urlsplit(url).path.startswith(('/data/v1/', '/data/v2/'))
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True)
 class MigrationResult:
     '''Outcome of one migration lookup for a channel.'''
@@ -269,6 +271,13 @@ class MigrationResult:
     outcome: str
     exchange_exists: bool | None = None
     reason: str = 'unknown'
+    has_legacy_path: bool = False
+
+    def should_defer(self, *, count_missing: bool) -> bool:
+        """Missing counts require a confirmed legacy path."""
+        if count_missing:
+            return self.has_legacy_path
+        return self.outcome != 'migrated'
 
 
 def _node_is_channel_record(
@@ -378,6 +387,9 @@ async def _lookup_account_records(
         outcome='not_migrated',
         exchange_exists=True,
         reason='not_migrated',
+        has_legacy_path=any(
+            _has_legacy_path(url) for url in account_data_urls
+        ),
     )
 
 
