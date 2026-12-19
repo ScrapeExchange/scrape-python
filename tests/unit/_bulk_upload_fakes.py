@@ -33,6 +33,7 @@ class FakeBulkExchange:
 
     def __init__(self, *, hold_finalize: bool = False) -> None:
         self.posts: list[tuple[Any, bytes, list[tuple[str, str]]]] = []
+        self.post_companions: list[dict[str, list[str]]] = []
         self.finalized: list[str] = []
         self.hold_finalize: bool = hold_finalize
         self.release: asyncio.Event = asyncio.Event()
@@ -47,8 +48,10 @@ class FakeBulkExchange:
     async def post(
         self, batch_buf: bytes, batch_records: list[tuple[str, str]],
         config: Any, client: Any, fm: AssetFileManagement,
+        companions: dict[str, list[str]] | None = None,
     ) -> tuple[str, str, BulkBatchOutcome | None]:
         del client
+        self.post_companions.append(dict(companions or {}))
         if self.post_error is not None:
             raise self.post_error
         self.posts.append((config, batch_buf, list(batch_records)))
@@ -64,6 +67,7 @@ class FakeBulkExchange:
                 platform=config.platform, entity=config.entity,
                 upload_filename=f'{job_id}.jsonl',
                 batch_records=list(batch_records),
+                companions=dict(companions or {}),
             ))
         return job_id, f'batch{number}', None
 
@@ -71,7 +75,9 @@ class FakeBulkExchange:
         self, job_id: str, batch_id: str,
         err: BulkBatchOutcome | None,
         batch_records: list[tuple[str, str]], config: Any, client: Any,
-        fm: AssetFileManagement, **kwargs: Any,
+        fm: AssetFileManagement,
+        companions: dict[str, list[str]] | None = None,
+        **kwargs: Any,
     ) -> BulkBatchOutcome:
         del batch_id, config, client, kwargs
         if err is not None:
@@ -90,6 +96,8 @@ class FakeBulkExchange:
                 )
             for _content_id, filename in batch_records:
                 await fm.mark_uploaded(filename)
+                for merged in (companions or {}).get(filename, []):
+                    await fm.mark_uploaded(merged)
             await delete_bulk_state(fm, job_id)
             self.finalized.append(job_id)
             return BulkBatchOutcome(
