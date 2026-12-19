@@ -326,6 +326,7 @@ services:
 
   scrape-upload:
     <<: *scraper-common
-    image: ghcr.io/scrapeexchange/scrape-python-youtube:latest
+    # Browserless image: see Dockerfile-upload.
+    image: ghcr.io/scrapeexchange/scrape-python-upload:latest
     command: ["tools/scrape_upload.py"]
     container_name: scrape-upload

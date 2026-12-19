@@ -19,7 +19,6 @@ from urllib.parse import urlsplit
 
 from ..brotli import brotli_write_async
 import orjson
-import country_converter
 
 import httpx2
 from innertube import InnerTube
@@ -1412,6 +1411,10 @@ class YouTubeChannel:
             about_renderer.get('country')
         )
         if country_text:
+            # Imported here: country_converter pulls in pandas and
+            # pyarrow, which scrape_upload's image (Dockerfile-upload)
+            # leaves out; only channel scraping needs it.
+            import country_converter
             self.country = country_converter.convert(
                 country_text, to='ISO2', not_found=None
             )
