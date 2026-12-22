@@ -2444,6 +2444,7 @@ class RedisCreatorQueue(CreatorQueue):
             'last_attempt_at': now,
             'last_success_at': now,
             'failure_count': 0,
+            'unavailable_count': 0,
             'worker_id': worker_id,
             'proxy_ip': proxy_ip,
         })
@@ -2853,6 +2854,7 @@ class RedisCreatorQueue(CreatorQueue):
             'last_attempt_at': now,
             'last_success_at': now,
             'failure_count': 0,
+            'unavailable_count': 0,
             'worker_id': worker_id,
             'proxy_ip': proxy_ip,
         })
