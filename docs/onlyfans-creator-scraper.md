@@ -136,6 +136,9 @@ proxy parser, including proxy authentication and file deduplication.
 | `ONLYFANS_PROFILE_TIMEOUT_SECONDS` | `90` | Profile deadline with waits |
 | `ONLYFANS_BROWSER_TIMEOUT_SECONDS` | `90` | Browser startup deadline |
 | `ONLYFANS_BLOCKED_COOLDOWN_SECONDS` | `300` | Shared cooldown after blocks |
+| `ONLYFANS_CREATOR_UNAVAILABLE_RETRY_INTERVAL_SECONDS` | `86400` | Delay before re-checking a 404 profile |
+| `ONLYFANS_CREATOR_UNAVAILABLE_MAX_ATTEMPTS` | `3` | Consecutive 404s before a creator leaves the queue |
+| `ONLYFANS_CREATOR_RETRY_JITTER_FRACTION` | `0.25` | Random ± fraction applied to retry delays |
 | `ONLYFANS_METRICS_PORT` | unset | Optional Prometheus HTTP port |
 
 Queue settings are `ONLYFANS_CREATOR_PRIORITY_QUEUES` (tiers above),

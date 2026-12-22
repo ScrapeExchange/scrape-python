@@ -16,12 +16,16 @@ from pydantic import ValidationError
 
 from scrape_exchange.creator_queue import RedisCreatorQueue
 from scrape_exchange.file_management import AssetFileManagement
-from scrape_exchange.onlyfans.onlyfans_browser import ProfileBlockedError
+from scrape_exchange.onlyfans.onlyfans_browser import (
+    ProfileBlockedError,
+    ProfileUnavailableError,
+)
 from scrape_exchange.onlyfans.onlyfans_creator import extract_profile
 from scrape_exchange.onlyfans.settings import OnlyFansScraperSettings
 from scrape_exchange.queue_admin import OperatorQueue, get_adapter
 from tests.unit.test_onlyfans_creator import public_profile
 from tools.of_creator_scrape import (
+    _retry_creator,
     build_queue,
     process_queued_creator,
     queue_worker,
@@ -127,8 +131,155 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(outcome, 'rate_limit')
         record: dict[str, Any] = await self.queue.show_member('example')
-        self.assertGreaterEqual(record['score'], before + 300)
+        self.assertGreaterEqual(record['score'], before + 301)
         self.assertEqual(list(Path(self.directory.name).glob('*.json.br')), [])
+
+    async def seed_unavailable_count(self, count: int) -> None:
+        await self.queue.record_scrape_failure(
+            'example', status='unavailable', error='seed',
+            evidence={'unavailable_count': count},
+        )
+
+    async def fail_with(
+        self, exc: BaseException, claim: bool = True,
+        settings: OnlyFansScraperSettings | None = None,
+    ) -> str:
+        if claim:
+            await self.claim()
+        with patch('tools.of_creator_scrape.fetch_profile', AsyncMock(
+            side_effect=exc,
+        )):
+            return await process_queued_creator(
+                'example', self.context, self.queue, self.fm,
+                settings or self.settings, self.limiter, None, self.owner,
+            )
+
+    async def scrape_state(self) -> dict[str, Any]:
+        return await self.queue.get_scrape_state('example')
+
+    async def reclaim(self) -> None:
+        await self.queue.reschedule('example')
+        claimed: list[tuple[str, str, float]] = await self.queue.claim_batch(
+            1, self.owner,
+        )
+        self.assertEqual(claimed[0][0], 'example')
+
+    async def test_first_and_second_404_reschedule_about_a_day_out(
+        self,
+    ) -> None:
+        now: float = time.time()
+        self.assertEqual(
+            await self.fail_with(ProfileUnavailableError('gone')),
+            'unavailable',
+        )
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 1)
+        await self.reclaim()
+        self.assertEqual(
+            await self.fail_with(ProfileUnavailableError('gone'), False),
+            'unavailable',
+        )
+        state: dict[str, Any] = await self.scrape_state()
+        self.assertEqual(state['unavailable_count'], 2)
+        self.assertEqual(state['scrape_status'], 'unavailable')
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertEqual(record['state'], 'queued')
+        self.assertGreaterEqual(record['score'], now + 64800)
+        self.assertLessEqual(record['score'], time.time() + 108000)
+
+    async def test_third_404_excludes_and_resets_count(self) -> None:
+        await self.claim()
+        await self.seed_unavailable_count(2)
+        self.assertEqual(
+            await self.fail_with(ProfileUnavailableError('gone'), False),
+            'unavailable_removed',
+        )
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertEqual(record['state'], 'removed')
+        state: dict[str, Any] = await self.scrape_state()
+        self.assertEqual(state['unavailable_count'], 0)
+        self.assertEqual(state['scrape_status'], 'unavailable')
+
+    async def test_excluded_creator_survives_orphan_recovery(self) -> None:
+        await self.claim()
+        await self.seed_unavailable_count(2)
+        await self.fail_with(ProfileUnavailableError('gone'), False)
+        await self.queue.scan_and_recover_orphans_with_fleet_lock()
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertEqual(record['state'], 'removed')
+        self.assertEqual(await self.queue.claim_batch(1, 'x'), [])
+
+    async def test_rescrape_after_removal_gives_fresh_window(self) -> None:
+        await self.claim()
+        await self.seed_unavailable_count(2)
+        await self.fail_with(ProfileUnavailableError('gone'), False)
+        await self.reclaim()
+        self.assertEqual(
+            await self.fail_with(ProfileUnavailableError('gone'), False),
+            'unavailable',
+        )
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 1)
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertEqual(record['state'], 'queued')
+
+    async def test_removal_blocked_defers(self) -> None:
+        await self.claim()
+        await self.seed_unavailable_count(2)
+        outcome: str = await _retry_creator(
+            'example', self.queue, self.settings, self.owner,
+            ProfileUnavailableError('gone'), removal_allowed=False,
+        )
+        self.assertEqual(outcome, 'unavailable_deferred')
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 3)
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertEqual(record['state'], 'queued')
+
+    async def test_other_failure_resets_streak(self) -> None:
+        await self.claim()
+        await self.seed_unavailable_count(2)
+        now: float = time.time()
+        self.assertEqual(
+            await self.fail_with(RuntimeError('boom'), False), 'failed',
+        )
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 0)
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertGreaterEqual(record['score'], now + 225)
+        self.assertLessEqual(record['score'], time.time() + 375)
+
+    async def test_rate_limit_due_strictly_after_worker_wake(self) -> None:
+        settings: OnlyFansScraperSettings = self.settings.model_copy(
+            update={'creator_retry_jitter_fraction': 0.0},
+        )
+        await self.claim()
+        await self.seed_unavailable_count(1)
+        now: float = time.time()
+        self.assertEqual(
+            await self.fail_with(
+                ProfileBlockedError('blocked'), False, settings,
+            ),
+            'rate_limit',
+        )
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertGreaterEqual(record['score'], now + 301)
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 0)
+
+    async def test_claim_lost_before_retry_leaves_state(self) -> None:
+        await self.claim()
+
+        async def fetch(*args: Any) -> Any:
+            await self.redis.hset(
+                'scrape:onlyfans:claims', 'example', 'replacement',
+            )
+            raise ProfileUnavailableError('gone')
+
+        with patch('tools.of_creator_scrape.fetch_profile', fetch):
+            outcome: str = await process_queued_creator(
+                'example', self.context, self.queue, self.fm, self.settings,
+                self.limiter, None, self.owner,
+            )
+        self.assertEqual(outcome, 'claim_lost')
+        self.assertNotIn('unavailable_count', await self.scrape_state())
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertNotEqual(record['state'], 'removed')
 
     async def test_lost_claim_does_not_write_or_reschedule(self) -> None:
         await self.claim()
@@ -215,7 +366,7 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
             )
         record: dict[str, Any] = await self.queue.show_member('example')
         self.assertEqual(record['state'], 'queued')
-        self.assertGreaterEqual(record['score'], before + 300)
+        self.assertGreaterEqual(record['score'], before + 225)
 
     async def test_expired_claim_can_be_recovered(self) -> None:
         await self.claim()

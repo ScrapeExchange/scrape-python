@@ -108,6 +108,18 @@ class OnlyFansScraperSettings(ScraperSettings):
         default=300, gt=0, allow_inf_nan=False,
         description='Delay before retrying a failed queued creator.',
     )
+    creator_unavailable_retry_interval_seconds: float = Field(
+        default=86400, gt=0, allow_inf_nan=False,
+        description='Delay before re-checking a profile that returned 404.',
+    )
+    creator_unavailable_max_attempts: int = Field(
+        default=3, ge=1,
+        description='Consecutive 404s before a creator leaves the queue.',
+    )
+    creator_retry_jitter_fraction: float = Field(
+        default=0.25, ge=0, lt=1, allow_inf_nan=False,
+        description='Random fraction applied to creator retry delays.',
+    )
 
     @model_validator(mode='after')
     def validate_browser_proxies(self) -> Self:

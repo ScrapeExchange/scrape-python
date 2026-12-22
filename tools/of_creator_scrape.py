@@ -18,6 +18,7 @@ from scrape_exchange.logging import configure_logging
 from scrape_exchange.metrics_server import start_metrics_server
 from scrape_exchange.onlyfans.onlyfans_browser import (
     ProfileBlockedError,
+    ProfileUnavailableError,
     anonymous_browser,
     fetch_profile,
 )
@@ -31,6 +32,7 @@ from scrape_exchange.onlyfans.settings import (
     parse_like_priority_queues,
 )
 from scrape_exchange.proxy_loader import proxy_file_label
+from scrape_exchange.retry_jitter import delay_after, jittered_retry_delay
 from scrape_exchange.scraper_metrics import (
     METRIC_SCRAPE_FAILURES,
     METRIC_SCRAPE_QUEUE_SIZE,
@@ -122,30 +124,85 @@ async def _owns_claim(
 
 async def _retry_creator(
     username: str, queue: RedisCreatorQueue, settings: OnlyFansScraperSettings,
-    owner: str, exc: Exception,
+    owner: str, exc: Exception, *, startup: bool = False,
+    startup_backoff_seconds: float = 0.0, removal_allowed: bool = True,
 ) -> str:
+    '''Reschedule or retire a creator after a failed scrape.
+
+    404/410 profiles are re-checked a day apart and excluded after
+    ``creator_unavailable_max_attempts`` consecutive misses. Exclusion,
+    not ``remove()``: orphan recovery would re-queue a removed member.
+    '''
     if not await _owns_claim(queue, username, owner):
         return 'claim_lost'
-    reason: str = (
-        'rate_limit' if isinstance(exc, ProfileBlockedError) else 'failed'
+    fraction: float = settings.creator_retry_jitter_fraction
+    unavailable: bool = (
+        isinstance(exc, ProfileUnavailableError) and not startup
     )
+    evidence: dict[str, Any] = {}
+    removed: bool = False
+    count: int = 0
+    outcome: str
+    delay: float = 0.0
+    if unavailable:
+        state: dict[str, Any] = await queue.get_scrape_state(username)
+        count = int(state.get('unavailable_count') or 0) + 1
+        status: str = 'unavailable'
+        if count >= settings.creator_unavailable_max_attempts:
+            if removal_allowed:
+                removed = True
+                outcome = 'unavailable_removed'
+            else:
+                outcome = 'unavailable_deferred'
+        else:
+            outcome = 'unavailable'
+        evidence['unavailable_count'] = 0 if removed else count
+        delay = jittered_retry_delay(
+            settings.creator_unavailable_retry_interval_seconds, fraction,
+        )
+    elif isinstance(exc, ProfileBlockedError) and not startup:
+        status = outcome = 'rate_limit'
+        evidence['unavailable_count'] = 0
+        delay = delay_after(
+            max(settings.creator_retry_interval_seconds,
+                settings.blocked_cooldown_seconds),
+            fraction,
+        )
+    elif startup:
+        status = outcome = 'failed'
+        delay = delay_after(startup_backoff_seconds, fraction)
+    else:
+        status = outcome = 'failed'
+        evidence['unavailable_count'] = 0
+        delay = jittered_retry_delay(
+            settings.creator_retry_interval_seconds, fraction,
+        )
     await queue.record_scrape_failure(
-        username, status=reason, error=type(exc).__name__, worker_id=owner,
+        username, status=status, error=type(exc).__name__, worker_id=owner,
+        evidence=evidence or None,
     )
-    delay: float = settings.creator_retry_interval_seconds
-    if reason == 'rate_limit':
-        delay = max(delay, settings.blocked_cooldown_seconds)
     if not await _owns_claim(queue, username, owner):
         return 'claim_lost'
-    await queue.reschedule_in(username, delay)
-    METRIC_SCRAPE_RETRIES.labels(**LABELS, api='browser', reason=reason).inc()
+    if removed:
+        await queue.exclude(username)
+    else:
+        await queue.reschedule_in(username, delay)
+        METRIC_SCRAPE_RETRIES.labels(
+            **LABELS, api='browser', reason=outcome,
+        ).inc()
+    retry_text: str = 'removed from queue' if removed else (
+        f'retry in {delay:.0f}s'
+    )
     _LOGGER.warning(
-        f'Creator @{username}: {reason}; retry in {delay}s',
-        extra={**LABELS, 'username': username, 'reason': reason,
-               'retry_seconds': delay, 'error_type': type(exc).__name__,
+        f'Creator @{username}: {outcome}; {retry_text}',
+        extra={**LABELS, 'username': username, 'reason': outcome,
+               'retry_seconds': None if removed else delay,
+               'removed': removed,
+               'unavailable_count': count if unavailable else None,
+               'error_type': type(exc).__name__,
                'worker_id': str(settings.worker_id)},
     )
-    return reason
+    return outcome
 
 
 async def process_queued_creator(
