@@ -86,6 +86,28 @@ class TestCreatorQueueScrapeState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['last_follower_count'], 282_000_000)
         self.assertEqual(counts, {'scraped': 1})
 
+    async def _seed_unavailable(self, q: RedisCreatorQueue) -> None:
+        await q.add_member('gone', 'gone', 0)
+        await q.record_scrape_failure(
+            'gone', status='unavailable', error='x',
+            evidence={'unavailable_count': 2},
+        )
+
+    async def test_success_resets_unavailable_count(self) -> None:
+        q: RedisCreatorQueue = await self._queue()
+        await self._seed_unavailable(q)
+        await q.record_scrape_success('gone', follower_count=None)
+        state: dict = await q.get_scrape_state('gone')
+        self.assertEqual(state['unavailable_count'], 0)
+        self.assertEqual(state['failure_count'], 0)
+
+    async def test_park_low_subs_resets_unavailable_count(self) -> None:
+        q: RedisCreatorQueue = await self._queue()
+        await self._seed_unavailable(q)
+        await q.park_low_subs('gone', 5)
+        state: dict = await q.get_scrape_state('gone')
+        self.assertEqual(state['unavailable_count'], 0)
+
     async def test_park_low_subs_is_terminal_and_not_recovered(
         self,
     ) -> None:

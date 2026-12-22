@@ -136,6 +136,13 @@ proxy parser, including proxy authentication and file deduplication.
 | `ONLYFANS_PROFILE_TIMEOUT_SECONDS` | `90` | Profile deadline with waits |
 | `ONLYFANS_BROWSER_TIMEOUT_SECONDS` | `90` | Browser startup deadline |
 | `ONLYFANS_BLOCKED_COOLDOWN_SECONDS` | `300` | Shared cooldown after blocks |
+| `ONLYFANS_CREATOR_UNAVAILABLE_RETRY_INTERVAL_SECONDS` | `86400` | Delay before re-checking a 404 profile |
+| `ONLYFANS_CREATOR_UNAVAILABLE_MAX_ATTEMPTS` | `3` | Consecutive 404s before a creator leaves the queue |
+| `ONLYFANS_CREATOR_RETRY_JITTER_FRACTION` | `0.25` | Random ± fraction applied to retry delays |
+| `ONLYFANS_CREATOR_UNAVAILABLE_BREAKER_WINDOW` | `200` | Recent outcomes the 404 breaker looks at |
+| `ONLYFANS_CREATOR_UNAVAILABLE_BREAKER_MIN_SAMPLES` | `50` | Outcomes needed before the breaker can open |
+| `ONLYFANS_CREATOR_UNAVAILABLE_BREAKER_THRESHOLD` | `0.2` | 404 share among previously scraped creators that opens it |
+| `ONLYFANS_CREATOR_UNAVAILABLE_BREAKER_OVERALL_THRESHOLD` | `0.8` | 404 share among all outcomes that opens it |
 | `ONLYFANS_METRICS_PORT` | unset | Optional Prometheus HTTP port |
 
 Queue settings are `ONLYFANS_CREATOR_PRIORITY_QUEUES` (tiers above),
@@ -275,6 +282,26 @@ on stdout. Set `LOG_FORMAT=text` for the shared text format, and use
 `LOG_LEVEL` and `LOG_FILE` for this scraper. Log files support external
 rotation through the shared watched-file handler.
 
+## Failures, missing profiles and retries
+
+- A creator whose profile returns HTTP 404 or 410 is re-checked about a
+  day later (`ONLYFANS_CREATOR_UNAVAILABLE_RETRY_INTERVAL_SECONDS`). After
+  `ONLYFANS_CREATOR_UNAVAILABLE_MAX_ATTEMPTS` consecutive misses it leaves
+  the queue and shows as `removed` in `scrape_queue show`, with
+  `scrape_status=unavailable`. `scrape_queue rescrape <username>` brings
+  it back with a fresh set of attempts.
+- A circuit breaker holds back those removals while 404s look systemic:
+  more than 20% of recent outcomes for creators scraped successfully
+  before, or more than 80% of all recent outcomes (each needs at least 50
+  outcomes). 404s keep being counted and retried; removals resume once
+  the breaker closes. It logs one ERROR when it opens and one WARNING when
+  it closes.
+- Other failures retry the creator in about 5 minutes without pausing the
+  worker, which moves on to the next creator. Rate limits (HTTP 401, 403,
+  429) pause the worker for the cooldown, and the creator is retried after
+  the worker wakes. Browser start-up failures pause the worker for 5, 10,
+  then at most 20 minutes.
+
 Set `ONLYFANS_METRICS_PORT=9920` to expose Prometheus metrics. The shared
 series use `platform="onlyfans"`, `scraper="onlyfans_creator"`,
 `entity="creator"`, and `api="browser"` where applicable:
@@ -284,6 +311,12 @@ series use `platform="onlyfans"`, `scraper="onlyfans_creator"`,
 - `scrape_duration_seconds`: duration of an attempt, including browser
   startup in queue mode.
 - `scrape_retry_total`: retries successfully scheduled in Redis.
+- `scrape_failures_total` and `scrape_retry_total` `reason` values:
+  `failed`, `rate_limit`, `unavailable` (404, will be re-checked),
+  `unavailable_deferred` (removal held back by the breaker) and
+  `unavailable_removed` (failures only: the creator left the queue).
+- `onlyfans_unavailable_breaker_open`: 1 while the 404 breaker holds back
+  removals, else 0.
 - `scrape_records_written_total`: metadata records successfully saved.
 - `scrape_queue_size`: queued creators, refreshed every 60 seconds.
 - `worker_sleep_seconds`: pending sleep per stable task ID; resets to

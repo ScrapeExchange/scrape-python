@@ -25,7 +25,6 @@ import asyncio
 import json
 import logging
 import os
-import random
 import resource
 import sys
 import time
@@ -64,6 +63,7 @@ from scrape_exchange.proxy_phase_metrics import (
     TransferMetricsCurlTransport,
 )
 from scrape_exchange.redis_client import redis_from_url
+from scrape_exchange.retry_jitter import jittered_retry_delay
 from scrape_exchange.scraper_metrics import (
     METRIC_SCRAPE_FAILURES,
     METRIC_SCRAPE_LOW_SUBS,
@@ -589,18 +589,6 @@ def _effective_process_count(
     return max(1, min(requested, capacity))
 
 
-def _jittered_retry_delay(
-    base_seconds: float,
-    jitter_fraction: float,
-) -> float:
-    '''Apply bounded symmetric jitter to a retry/cooldown delay.'''
-    base: float = max(float(base_seconds), 0.0)
-    fraction: float = max(float(jitter_fraction), 0.0)
-    if base == 0.0 or fraction == 0.0:
-        return base
-    spread: float = base * fraction
-    return max(0.0, base + random.uniform(-spread, spread))
-
 
 def _build_creator_identity_maps(
     settings: CreatorSettings,
@@ -715,7 +703,7 @@ async def _handle_failure(
             retry_interval = (
                 settings.creator_rate_limit_retry_interval_seconds
             )
-        retry_interval = _jittered_retry_delay(
+        retry_interval = jittered_retry_delay(
             retry_interval,
             settings.creator_retry_jitter_fraction,
         )
@@ -1687,7 +1675,7 @@ async def _proxy_worker(
             },
         )
         await fetcher.quarantine(proxy)
-        cooldown_seconds: float = _jittered_retry_delay(
+        cooldown_seconds: float = jittered_retry_delay(
             min(
                 settings.creator_bot_cooldown_seconds
                 * (2 ** circuit_events),

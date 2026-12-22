@@ -108,6 +108,37 @@ class OnlyFansScraperSettings(ScraperSettings):
         default=300, gt=0, allow_inf_nan=False,
         description='Delay before retrying a failed queued creator.',
     )
+    creator_unavailable_retry_interval_seconds: float = Field(
+        default=86400, gt=0, allow_inf_nan=False,
+        description='Delay before re-checking a profile that returned 404.',
+    )
+    creator_unavailable_max_attempts: int = Field(
+        default=3, ge=1,
+        description='Consecutive 404s before a creator leaves the queue.',
+    )
+    creator_retry_jitter_fraction: float = Field(
+        default=0.25, ge=0, lt=1, allow_inf_nan=False,
+        description='Random fraction applied to creator retry delays.',
+    )
+    creator_unavailable_breaker_window: int = Field(
+        default=200, ge=1,
+        description='Recent creator outcomes the 404 breaker looks at.',
+    )
+    creator_unavailable_breaker_min_samples: int = Field(
+        default=50, ge=1,
+        description='Outcomes needed before the 404 breaker can open.',
+    )
+    creator_unavailable_breaker_threshold: float = Field(
+        default=0.2, gt=0, lt=1, allow_inf_nan=False,
+        description=(
+            '404 share among previously scraped creators that holds '
+            'back removals.'
+        ),
+    )
+    creator_unavailable_breaker_overall_threshold: float = Field(
+        default=0.8, gt=0, lt=1, allow_inf_nan=False,
+        description='404 share among all outcomes that holds back removals.',
+    )
 
     @model_validator(mode='after')
     def validate_browser_proxies(self) -> Self:
@@ -121,6 +152,11 @@ class OnlyFansScraperSettings(ScraperSettings):
     @model_validator(mode='after')
     def validate_queue(self) -> Self:
         parse_like_priority_queues(self.creator_priority_queues)
+        if (self.creator_unavailable_breaker_min_samples
+                > self.creator_unavailable_breaker_window):
+            raise ValueError(
+                'Breaker minimum samples must not exceed its window',
+            )
         if self.creator_claim_ttl_seconds <= (
             self.browser_timeout_seconds + self.profile_timeout_seconds + 60
         ):

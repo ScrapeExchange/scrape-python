@@ -294,7 +294,7 @@ class TestInstagramCreatorFailureHandling(unittest.IsolatedAsyncioTestCase):
         settings.creator_retry_jitter_fraction = 0.25
 
         with patch.object(
-            tool, '_jittered_retry_delay', return_value=1800.0,
+            tool, 'jittered_retry_delay', return_value=1800.0,
         ):
             reason: str = await tool._handle_failure(
                 tool.InstagramRateLimitError('blocked'),
@@ -341,7 +341,7 @@ class TestInstagramCreatorFailureHandling(unittest.IsolatedAsyncioTestCase):
         )
 
         with patch.object(
-            tool, '_jittered_retry_delay', return_value=1800.0,
+            tool, 'jittered_retry_delay', return_value=1800.0,
         ):
             reason: str = await tool._handle_failure(
                 exc,

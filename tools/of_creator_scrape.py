@@ -6,6 +6,7 @@ import logging
 import signal
 from asyncio import sleep
 from contextlib import AsyncExitStack
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -18,6 +19,7 @@ from scrape_exchange.logging import configure_logging
 from scrape_exchange.metrics_server import start_metrics_server
 from scrape_exchange.onlyfans.onlyfans_browser import (
     ProfileBlockedError,
+    ProfileUnavailableError,
     anonymous_browser,
     fetch_profile,
 )
@@ -30,7 +32,9 @@ from scrape_exchange.onlyfans.settings import (
     OnlyFansScraperSettings,
     parse_like_priority_queues,
 )
+from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.proxy_loader import proxy_file_label
+from scrape_exchange.retry_jitter import delay_after, jittered_retry_delay
 from scrape_exchange.scraper_metrics import (
     METRIC_SCRAPE_FAILURES,
     METRIC_SCRAPE_QUEUE_SIZE,
@@ -122,48 +126,124 @@ async def _owns_claim(
 
 async def _retry_creator(
     username: str, queue: RedisCreatorQueue, settings: OnlyFansScraperSettings,
-    owner: str, exc: Exception,
+    owner: str, exc: Exception, *, startup: bool = False,
+    startup_backoff_seconds: float = 0.0, removal_allowed: bool = True,
+    breaker: UnavailableBreaker | None = None,
+    previously_scraped: bool = False,
 ) -> str:
+    '''Reschedule or retire a creator after a failed scrape.
+
+    404/410 profiles are re-checked a day apart and excluded after
+    ``creator_unavailable_max_attempts`` consecutive misses. Exclusion,
+    not ``remove()``: orphan recovery would re-queue a removed member.
+    The outcome is recorded in *breaker* before the removal decision, so
+    the 404 that opens the breaker cannot itself retire a creator.
+    '''
     if not await _owns_claim(queue, username, owner):
         return 'claim_lost'
-    reason: str = (
-        'rate_limit' if isinstance(exc, ProfileBlockedError) else 'failed'
+    fraction: float = settings.creator_retry_jitter_fraction
+    unavailable: bool = (
+        isinstance(exc, ProfileUnavailableError) and not startup
     )
+    if breaker is not None and not startup:
+        breaker.record(
+            previously_scraped=previously_scraped, unavailable=unavailable,
+        )
+        removal_allowed = removal_allowed and not breaker.is_open
+    evidence: dict[str, Any] = {}
+    removed: bool = False
+    count: int = 0
+    outcome: str
+    delay: float = 0.0
+    if unavailable:
+        state: dict[str, Any] = await queue.get_scrape_state(username)
+        count = int(state.get('unavailable_count') or 0) + 1
+        status: str = 'unavailable'
+        if count >= settings.creator_unavailable_max_attempts:
+            if removal_allowed:
+                removed = True
+                outcome = 'unavailable_removed'
+            else:
+                outcome = 'unavailable_deferred'
+        else:
+            outcome = 'unavailable'
+        evidence['unavailable_count'] = 0 if removed else count
+        delay = jittered_retry_delay(
+            settings.creator_unavailable_retry_interval_seconds, fraction,
+        )
+    elif isinstance(exc, ProfileBlockedError) and not startup:
+        status = outcome = 'rate_limit'
+        evidence['unavailable_count'] = 0
+        delay = delay_after(
+            max(settings.creator_retry_interval_seconds,
+                settings.blocked_cooldown_seconds),
+            fraction,
+        )
+    elif startup:
+        status = outcome = 'failed'
+        delay = delay_after(startup_backoff_seconds, fraction)
+    else:
+        status = outcome = 'failed'
+        evidence['unavailable_count'] = 0
+        delay = jittered_retry_delay(
+            settings.creator_retry_interval_seconds, fraction,
+        )
     await queue.record_scrape_failure(
-        username, status=reason, error=type(exc).__name__, worker_id=owner,
+        username, status=status, error=type(exc).__name__, worker_id=owner,
+        evidence=evidence or None,
     )
-    delay: float = settings.creator_retry_interval_seconds
-    if reason == 'rate_limit':
-        delay = max(delay, settings.blocked_cooldown_seconds)
     if not await _owns_claim(queue, username, owner):
         return 'claim_lost'
-    await queue.reschedule_in(username, delay)
-    METRIC_SCRAPE_RETRIES.labels(**LABELS, api='browser', reason=reason).inc()
+    if removed:
+        await queue.exclude(username)
+    else:
+        await queue.reschedule_in(username, delay)
+        METRIC_SCRAPE_RETRIES.labels(
+            **LABELS, api='browser', reason=outcome,
+        ).inc()
+    retry_text: str = 'removed from queue' if removed else (
+        f'retry in {delay:.0f}s'
+    )
     _LOGGER.warning(
-        f'Creator @{username}: {reason}; retry in {delay}s',
-        extra={**LABELS, 'username': username, 'reason': reason,
-               'retry_seconds': delay, 'error_type': type(exc).__name__,
+        f'Creator @{username}: {outcome}; {retry_text}',
+        extra={**LABELS, 'username': username, 'reason': outcome,
+               'retry_seconds': None if removed else delay,
+               'removed': removed,
+               'unavailable_count': count if unavailable else None,
+               'error_type': type(exc).__name__,
                'worker_id': str(settings.worker_id)},
     )
-    return reason
+    return outcome
+
+
+class CreatorPersistenceError(Exception):
+    '''Saving a scraped creator failed (disk); not the creator's fault.'''
 
 
 async def process_queued_creator(
     username: str, context: BrowserContext, queue: RedisCreatorQueue,
     fm: AssetFileManagement, settings: OnlyFansScraperSettings,
     limiter: OnlyFansRateLimiter, proxy: str | None, owner: str,
+    breaker: UnavailableBreaker | None = None,
 ) -> str:
     if not await _owns_claim(queue, username, owner):
         return 'claim_lost'
+    previously_scraped: bool = False
     try:
         async with asyncio.timeout(settings.profile_timeout_seconds + 30):
+            if breaker is not None:
+                prior: dict[str, Any] = await queue.get_scrape_state(username)
+                previously_scraped = bool(prior.get('last_success_at'))
             await queue.record_scrape_attempt(username, worker_id=owner)
             creator: OnlyFansCreator = await fetch_profile(
                 context, username, limiter, proxy, settings,
             )
             if not await _owns_claim(queue, username, owner):
                 return 'claim_lost'
-            await save_creator(creator, fm)
+            try:
+                await save_creator(creator, fm)
+            except OSError as exc:
+                raise CreatorPersistenceError(type(exc).__name__) from exc
             if not await _owns_claim(queue, username, owner):
                 return 'claim_lost'
             evidence: dict[str, Any] = {'user_id': creator.user_id}
@@ -177,25 +257,71 @@ async def process_queued_creator(
             if not await _owns_claim(queue, username, owner):
                 return 'claim_lost'
             await queue.release(username)
+        if breaker is not None:
+            breaker.record(
+                previously_scraped=previously_scraped, unavailable=False,
+            )
         _LOGGER.info(
             f'Saved and rescheduled creator @{username}',
             extra={**LABELS, 'username': username,
                    'worker_id': str(settings.worker_id)},
         )
         return 'scraped'
+    except CreatorPersistenceError:
+        raise
     except Exception as exc:  # noqa: BLE001 - retain failed queue work
-        return await _retry_creator(username, queue, settings, owner, exc)
+        return await _retry_creator(
+            username, queue, settings, owner, exc, breaker=breaker,
+            previously_scraped=previously_scraped,
+        )
+
+
+STARTUP_BACKOFF_CAP: int = 4
+# Consecutive per-creator failures that suggest a dead proxy or network
+# rather than bad creators; from here on the worker backs off.
+FAILURE_STREAK_BEFORE_BACKOFF: int = 3
+
+
+def startup_backoff_seconds(
+    settings: OnlyFansScraperSettings, failures: int,
+) -> float:
+    '''Worker sleep after *failures* consecutive browser start-ups.'''
+    factor: int = min(2 ** max(failures - 1, 0), STARTUP_BACKOFF_CAP)
+    return settings.creator_retry_interval_seconds * factor
+
+
+async def _sleep_since(
+    started: float, delay: float, settings: OnlyFansScraperSettings,
+    owner: str,
+) -> None:
+    '''Sleep until *delay* seconds after *started* (``monotonic()``).
+
+    The creator's retry was scheduled at *started*; time spent closing
+    the browser since then must not push the wake-up past it.
+    '''
+    await worker_sleep(
+        max(0.0, delay - (monotonic() - started)), settings, owner,
+    )
 
 
 async def queue_worker(
     proxies: list[str | None], queue: RedisCreatorQueue,
     fm: AssetFileManagement, settings: OnlyFansScraperSettings,
     limiter: OnlyFansRateLimiter, owner: str,
+    breaker: UnavailableBreaker | None = None,
 ) -> None:
-    '''Poll due work; keep at most one anonymous browser per async task.'''
+    '''Poll due work; keep at most one anonymous browser per async task.
+
+    A failure that belongs to one creator only reschedules that creator;
+    the worker moves straight on. Only rate limits, worker-level
+    failures (browser start-up, Redis or disk errors) and a streak of
+    per-creator failures (a dead proxy or network) pause the worker.
+    '''
     index: int = 0
     context: BrowserContext | None = None
     current_proxy: str | None = None
+    startup_failures: int = 0
+    failure_streak: int = 0
     async with AsyncExitStack() as stack:
         while True:
             batch: list[tuple[str, str, float]] = await queue.claim_batch(
@@ -208,8 +334,9 @@ async def queue_worker(
             proxy: str | None = proxies[index % len(proxies)]
             index += 1
             timer: ScrapeTimer = ScrapeTimer.start()
-            try:
-                if context is None or current_proxy != proxy:
+            outcome: str
+            if context is None or current_proxy != proxy:
+                try:
                     async with asyncio.timeout(
                         settings.browser_timeout_seconds,
                     ):
@@ -219,22 +346,73 @@ async def queue_worker(
                             anonymous_browser(proxy, settings),
                         )
                     current_proxy = proxy
-                outcome: str = await process_queued_creator(
+                    startup_failures = 0
+                except Exception as exc:  # noqa: BLE001 - browser startup
+                    startup_failures += 1
+                    backoff: float = startup_backoff_seconds(
+                        settings, startup_failures,
+                    )
+                    outcome = await _retry_creator(
+                        username, queue, settings, owner, exc,
+                        startup=True, startup_backoff_seconds=backoff,
+                    )
+                    scheduled: float = monotonic()
+                    record_outcome(outcome, timer, settings, proxy)
+                    await stack.aclose()
+                    context = None
+                    await _sleep_since(scheduled, backoff, settings, owner)
+                    continue
+            try:
+                outcome = await process_queued_creator(
                     username, context, queue, fm, settings, limiter,
-                    proxy, owner,
+                    proxy, owner, breaker=breaker,
                 )
-            except Exception as exc:  # noqa: BLE001 - browser startup failures
-                outcome = await _retry_creator(
-                    username, queue, settings, owner, exc,
+            except Exception as exc:  # noqa: BLE001 - persistence failures
+                # Profile errors are handled inside process_queued_creator;
+                # this is Redis failing or the creator file not saving.
+                # Leave the claim to expire so orphan recovery re-queues
+                # the creator.
+                _LOGGER.error(
+                    f'Creator @{username}: processing failed; '
+                    'leaving claim to expire',
+                    extra={**LABELS, 'username': username,
+                           'error_type': type(exc).__name__,
+                           'worker_id': str(settings.worker_id)},
                 )
-            record_outcome(outcome, timer, settings, proxy)
-            if outcome in ('failed', 'rate_limit'):
+                record_outcome('failed', timer, settings, proxy)
                 await stack.aclose()
                 context = None
-                delay: float = settings.creator_retry_interval_seconds
-                if outcome == 'rate_limit':
-                    delay = max(delay, settings.blocked_cooldown_seconds)
-                await worker_sleep(delay, settings, owner)
+                await worker_sleep(
+                    settings.creator_retry_interval_seconds, settings, owner,
+                )
+                continue
+            scheduled = monotonic()
+            record_outcome(outcome, timer, settings, proxy)
+            if outcome == 'failed':
+                failure_streak += 1
+            elif outcome != 'claim_lost':
+                failure_streak = 0
+            if outcome in ('scraped', 'claim_lost'):
+                continue
+            # A failed page may leave the browser in a bad state.
+            await stack.aclose()
+            context = None
+            if outcome == 'rate_limit':
+                await _sleep_since(
+                    scheduled,
+                    max(settings.creator_retry_interval_seconds,
+                        settings.blocked_cooldown_seconds),
+                    settings, owner,
+                )
+            elif failure_streak >= FAILURE_STREAK_BEFORE_BACKOFF:
+                await _sleep_since(
+                    scheduled,
+                    startup_backoff_seconds(
+                        settings,
+                        failure_streak - FAILURE_STREAK_BEFORE_BACKOFF + 1,
+                    ),
+                    settings, owner,
+                )
 
 
 async def _queue_maintenance(queue: RedisCreatorQueue) -> None:
@@ -265,13 +443,22 @@ async def run_daemon(settings: OnlyFansScraperSettings) -> None:
         )
         proxies: list[str | None] = list(settings.proxies) or [None]
         count: int = min(settings.concurrency, len(proxies))
+        breaker: UnavailableBreaker = UnavailableBreaker(
+            window=settings.creator_unavailable_breaker_window,
+            min_samples=settings.creator_unavailable_breaker_min_samples,
+            threshold=settings.creator_unavailable_breaker_threshold,
+            overall_threshold=(
+                settings.creator_unavailable_breaker_overall_threshold
+            ),
+            worker_id=str(settings.worker_id),
+        )
         async with asyncio.TaskGroup() as group:
             group.create_task(_queue_maintenance(queue))
             index: int
             for index in range(count):
                 group.create_task(queue_worker(
                     proxies[index::count], queue, fm, settings, limiter,
-                    f'{instance}:{index}',
+                    f'{instance}:{index}', breaker=breaker,
                 ))
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
