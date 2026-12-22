@@ -18,7 +18,6 @@ Design: docs/superpowers/specs/
 import asyncio
 import logging
 import os
-import random
 import resource
 import sys
 import time
@@ -54,6 +53,7 @@ from scrape_exchange.instagram.instagram_creator import (
 )
 from scrape_exchange.instagram.settings import InstagramScraperSettings
 from scrape_exchange.proxy_loader import ProxyCatalog, set_active_catalog
+from scrape_exchange.retry_jitter import jittered_retry_delay
 from scrape_exchange.scraper_metrics import (
     METRIC_INSTAGRAM_PROFILE_JSON_TIMEOUTS,
     METRIC_INSTAGRAM_PROFILE_TIMEOUT_HTML_BYTES,
@@ -331,17 +331,6 @@ def _creator_filename(username: str) -> str:
     return f'{CREATOR_FILE_PREFIX}{username}{CREATOR_FILE_POSTFIX}'
 
 
-def _jittered_retry_delay(
-    base_seconds: float,
-    jitter_fraction: float,
-) -> float:
-    base: float = max(float(base_seconds), 0.0)
-    fraction: float = max(float(jitter_fraction), 0.0)
-    if base == 0.0 or fraction == 0.0:
-        return base
-    spread: float = base * fraction
-    return max(0.0, base + random.uniform(-spread, spread))
-
 
 def _auto_creator_concurrency(proxy_count: int) -> int:
     return max(int(proxy_count), 1) if proxy_count > 0 else 1
@@ -588,7 +577,7 @@ async def _handle_failure(
         retry_interval = settings.creator_retry_interval_seconds
 
     if retry_interval is not None:
-        retry_interval = _jittered_retry_delay(
+        retry_interval = jittered_retry_delay(
             retry_interval,
             settings.creator_retry_jitter_fraction,
         )
@@ -808,7 +797,7 @@ async def _proxy_worker(
         )
         await pool.quarantine(proxy)
         await asyncio.sleep(
-            _jittered_retry_delay(
+            jittered_retry_delay(
                 cooldown_seconds, settings.creator_retry_jitter_fraction,
             ),
         )
