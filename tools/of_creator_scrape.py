@@ -6,6 +6,7 @@ import logging
 import signal
 from asyncio import sleep
 from contextlib import AsyncExitStack
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -215,6 +216,10 @@ async def _retry_creator(
     return outcome
 
 
+class CreatorPersistenceError(Exception):
+    '''Saving a scraped creator failed (disk); not the creator's fault.'''
+
+
 async def process_queued_creator(
     username: str, context: BrowserContext, queue: RedisCreatorQueue,
     fm: AssetFileManagement, settings: OnlyFansScraperSettings,
@@ -235,7 +240,10 @@ async def process_queued_creator(
             )
             if not await _owns_claim(queue, username, owner):
                 return 'claim_lost'
-            await save_creator(creator, fm)
+            try:
+                await save_creator(creator, fm)
+            except OSError as exc:
+                raise CreatorPersistenceError(type(exc).__name__) from exc
             if not await _owns_claim(queue, username, owner):
                 return 'claim_lost'
             evidence: dict[str, Any] = {'user_id': creator.user_id}
@@ -259,6 +267,8 @@ async def process_queued_creator(
                    'worker_id': str(settings.worker_id)},
         )
         return 'scraped'
+    except CreatorPersistenceError:
+        raise
     except Exception as exc:  # noqa: BLE001 - retain failed queue work
         return await _retry_creator(
             username, queue, settings, owner, exc, breaker=breaker,
@@ -267,6 +277,9 @@ async def process_queued_creator(
 
 
 STARTUP_BACKOFF_CAP: int = 4
+# Consecutive per-creator failures that suggest a dead proxy or network
+# rather than bad creators; from here on the worker backs off.
+FAILURE_STREAK_BEFORE_BACKOFF: int = 3
 
 
 def startup_backoff_seconds(
@@ -275,6 +288,20 @@ def startup_backoff_seconds(
     '''Worker sleep after *failures* consecutive browser start-ups.'''
     factor: int = min(2 ** max(failures - 1, 0), STARTUP_BACKOFF_CAP)
     return settings.creator_retry_interval_seconds * factor
+
+
+async def _sleep_since(
+    started: float, delay: float, settings: OnlyFansScraperSettings,
+    owner: str,
+) -> None:
+    '''Sleep until *delay* seconds after *started* (``monotonic()``).
+
+    The creator's retry was scheduled at *started*; time spent closing
+    the browser since then must not push the wake-up past it.
+    '''
+    await worker_sleep(
+        max(0.0, delay - (monotonic() - started)), settings, owner,
+    )
 
 
 async def queue_worker(
@@ -286,13 +313,15 @@ async def queue_worker(
     '''Poll due work; keep at most one anonymous browser per async task.
 
     A failure that belongs to one creator only reschedules that creator;
-    the worker moves straight on. Only rate limits and worker-level
-    failures (browser start-up, persistence errors) pause the worker.
+    the worker moves straight on. Only rate limits, worker-level
+    failures (browser start-up, Redis or disk errors) and a streak of
+    per-creator failures (a dead proxy or network) pause the worker.
     '''
     index: int = 0
     context: BrowserContext | None = None
     current_proxy: str | None = None
     startup_failures: int = 0
+    failure_streak: int = 0
     async with AsyncExitStack() as stack:
         while True:
             batch: list[tuple[str, str, float]] = await queue.claim_batch(
@@ -327,10 +356,11 @@ async def queue_worker(
                         username, queue, settings, owner, exc,
                         startup=True, startup_backoff_seconds=backoff,
                     )
+                    scheduled: float = monotonic()
                     record_outcome(outcome, timer, settings, proxy)
                     await stack.aclose()
                     context = None
-                    await worker_sleep(backoff, settings, owner)
+                    await _sleep_since(scheduled, backoff, settings, owner)
                     continue
             try:
                 outcome = await process_queued_creator(
@@ -339,8 +369,9 @@ async def queue_worker(
                 )
             except Exception as exc:  # noqa: BLE001 - persistence failures
                 # Profile errors are handled inside process_queued_creator;
-                # this is Redis or disk failing. Leave the claim to expire
-                # so orphan recovery re-queues the creator.
+                # this is Redis failing or the creator file not saving.
+                # Leave the claim to expire so orphan recovery re-queues
+                # the creator.
                 _LOGGER.error(
                     f'Creator @{username}: processing failed; '
                     'leaving claim to expire',
@@ -355,16 +386,31 @@ async def queue_worker(
                     settings.creator_retry_interval_seconds, settings, owner,
                 )
                 continue
+            scheduled = monotonic()
             record_outcome(outcome, timer, settings, proxy)
+            if outcome == 'failed':
+                failure_streak += 1
+            elif outcome != 'claim_lost':
+                failure_streak = 0
             if outcome in ('scraped', 'claim_lost'):
                 continue
             # A failed page may leave the browser in a bad state.
             await stack.aclose()
             context = None
             if outcome == 'rate_limit':
-                await worker_sleep(
+                await _sleep_since(
+                    scheduled,
                     max(settings.creator_retry_interval_seconds,
                         settings.blocked_cooldown_seconds),
+                    settings, owner,
+                )
+            elif failure_streak >= FAILURE_STREAK_BEFORE_BACKOFF:
+                await _sleep_since(
+                    scheduled,
+                    startup_backoff_seconds(
+                        settings,
+                        failure_streak - FAILURE_STREAK_BEFORE_BACKOFF + 1,
+                    ),
                     settings, owner,
                 )
 

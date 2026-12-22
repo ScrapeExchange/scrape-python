@@ -55,6 +55,13 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         self.context: MagicMock = MagicMock()
         self.limiter: MagicMock = MagicMock()
         self.owner: str = 'test:task-1'
+        # Freeze the worker's monotonic clock so sleep lengths are exact;
+        # individual tests patch it again to simulate elapsed time.
+        clock_patch = patch(
+            'tools.of_creator_scrape.monotonic', return_value=1000.0,
+        )
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
 
     async def asyncTearDown(self) -> None:
         await self.redis.aclose()
@@ -662,6 +669,81 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
             self.stopping_sleep(delays, 1),
         )
         self.assertEqual(delays, [300])
+
+    async def test_rate_limit_sleep_subtracts_browser_close_time(
+        self,
+    ) -> None:
+        await self.queue.add_member('example', 'example', 0)
+        clock: list[float] = [1000.0]
+
+        @asynccontextmanager
+        async def slow_close_browser(
+            proxy: str | None, settings: OnlyFansScraperSettings,
+        ) -> AsyncIterator[MagicMock]:
+            try:
+                yield self.context
+            finally:
+                clock[0] += 5.0
+
+        delays: list[float] = []
+        with patch('tools.of_creator_scrape.monotonic',
+                   lambda: clock[0]):
+            await self.run_worker(
+                [None], slow_close_browser,
+                self.fetch_by_name(
+                    {'example': ProfileBlockedError('blocked')},
+                ),
+                self.stopping_sleep(delays, 1),
+            )
+        self.assertEqual(delays, [295.0])
+
+    async def test_disk_error_pauses_worker_and_keeps_claim(self) -> None:
+        await self.queue.add_member('example', 'example', 0)
+        delays: list[float] = []
+        with patch('tools.of_creator_scrape.save_creator',
+                   AsyncMock(side_effect=OSError('disk full'))):
+            await self.run_worker(
+                [None], self.browser_factory([]), self.fetch_by_name({}),
+                self.stopping_sleep(delays, 1),
+            )
+        self.assertEqual(delays, [300])
+        self.assertEqual(
+            await self.redis.hget('scrape:onlyfans:claims', 'example'),
+            self.owner,
+        )
+        self.assertNotEqual(
+            (await self.scrape_state()).get('scrape_status'), 'failed',
+        )
+
+    async def test_consecutive_failures_back_off_like_startup(self) -> None:
+        name: str
+        for name in ('c1', 'c2', 'c3', 'c4', 'c5'):
+            await self.queue.add_member(name, name, 100)
+        delays: list[float] = []
+        errors: dict[str, BaseException] = {
+            name: RuntimeError('proxy down')
+            for name in ('c1', 'c2', 'c3', 'c4', 'c5')
+        }
+        await self.run_worker(
+            [None], self.browser_factory([]), self.fetch_by_name(errors),
+            self.stopping_sleep(delays, 4),
+        )
+        self.assertEqual(delays, [300, 600, 1200, 60])
+
+    async def test_success_resets_consecutive_failure_backoff(self) -> None:
+        name: str
+        for name in ('c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7'):
+            await self.queue.add_member(name, name, 100)
+        delays: list[float] = []
+        errors: dict[str, BaseException] = {
+            name: RuntimeError('proxy down')
+            for name in ('c1', 'c2', 'c3', 'c5', 'c6', 'c7')
+        }
+        await self.run_worker(
+            [None], self.browser_factory([]), self.fetch_by_name(errors),
+            self.stopping_sleep(delays, 2),
+        )
+        self.assertEqual(delays, [300, 300])
 
     async def test_expired_claim_can_be_recovered(self) -> None:
         await self.claim()
