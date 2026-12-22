@@ -353,20 +353,239 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         await self.queue.add_member('example', 'example', 0)
         before: float = time.time()
+        startup_sleep: AsyncMock = AsyncMock(
+            side_effect=asyncio.CancelledError,
+        )
         with (
             patch('tools.of_creator_scrape.anonymous_browser',
                   side_effect=RuntimeError('browser failed')),
-            patch('tools.of_creator_scrape.sleep',
-                  AsyncMock(side_effect=asyncio.CancelledError)),
+            patch('tools.of_creator_scrape.sleep', startup_sleep),
             self.assertRaises(asyncio.CancelledError),
         ):
             await queue_worker(
                 [None], self.queue, self.fm, self.settings, self.limiter,
                 self.owner,
             )
+        self.assertEqual(startup_sleep.await_args.args, (300,))
         record: dict[str, Any] = await self.queue.show_member('example')
         self.assertEqual(record['state'], 'queued')
-        self.assertGreaterEqual(record['score'], before + 225)
+        self.assertGreaterEqual(record['score'], before + 301)
+
+    async def advance(self, seconds: float) -> None:
+        '''Simulate time passing: move every queued score earlier.'''
+        key: str
+        for key in self.queue._key_queues:
+            members: list[tuple[str, float]] = await self.redis.zrange(
+                key, 0, -1, withscores=True,
+            )
+            if members:
+                await self.redis.zadd(key, {
+                    member: score - seconds for member, score in members
+                })
+
+    def browser_factory(
+        self, failures: list[bool],
+    ) -> Any:
+        '''Browser fake: pops *failures*; True means start-up fails.'''
+        @asynccontextmanager
+        async def browser(
+            proxy: str | None, settings: OnlyFansScraperSettings,
+        ) -> AsyncIterator[MagicMock]:
+            if failures and failures.pop(0):
+                raise RuntimeError('browser failed')
+            yield self.context
+
+        return browser
+
+    def fetch_by_name(self, errors: dict[str, BaseException]) -> Any:
+        async def fetch(
+            context: Any, username: str, *args: Any, **kwargs: Any,
+        ) -> Any:
+            if username in errors:
+                raise errors[username]
+            return extract_profile(
+                public_profile(favoritedCount=100, username=username),
+                username,
+            )
+
+        return fetch
+
+    def stopping_sleep(
+        self, delays: list[float], stop_after: int,
+        advance: bool = False,
+    ) -> Any:
+        async def sleep(delay: float) -> None:
+            delays.append(delay)
+            if advance:
+                await self.advance(delay)
+            if len(delays) >= stop_after:
+                raise asyncio.CancelledError
+
+        return sleep
+
+    async def run_worker(
+        self, proxies: list[str | None], browser: Any, fetch: Any,
+        sleep: Any, settings: OnlyFansScraperSettings | None = None,
+    ) -> None:
+        with (
+            patch('tools.of_creator_scrape.anonymous_browser', browser),
+            patch('tools.of_creator_scrape.fetch_profile', fetch),
+            patch('tools.of_creator_scrape.sleep', sleep),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await queue_worker(
+                proxies, self.queue, self.fm, settings or self.settings,
+                self.limiter, self.owner,
+            )
+
+    def scraped(self, username: str) -> bool:
+        path: Path = self.fm.storage_path(
+            self.fm.base_dir, f'onlyfans-creator-{username}.json.br',
+        )
+        return path.exists()
+
+    async def test_startup_backoff_doubles_and_caps(self) -> None:
+        name: str
+        for name in ('c1', 'c2', 'c3', 'c4', 'c5', 'c6'):
+            await self.queue.add_member(name, name, 100)
+        delays: list[float] = []
+        await self.run_worker(
+            [None], self.browser_factory([True] * 10), self.fetch_by_name({}),
+            self.stopping_sleep(delays, 5),
+        )
+        self.assertEqual(delays, [300, 600, 1200, 1200, 1200])
+
+    async def test_startup_backoff_resets_after_success(self) -> None:
+        name: str
+        for name in ('c1', 'c2', 'c3'):
+            await self.queue.add_member(name, name, 100)
+        delays: list[float] = []
+        await self.run_worker(
+            ['http://localhost:8001', 'http://localhost:8002'],
+            self.browser_factory([True, False, True]),
+            self.fetch_by_name({}), self.stopping_sleep(delays, 3),
+        )
+        self.assertEqual(delays[:2], [300, 300])
+
+    async def test_startup_failure_keeps_unavailable_count(self) -> None:
+        await self.queue.add_member('example', 'example', 0)
+        await self.seed_unavailable_count(2)
+        delays: list[float] = []
+        await self.run_worker(
+            [None], self.browser_factory([True]), self.fetch_by_name({}),
+            self.stopping_sleep(delays, 1),
+        )
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 2)
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertEqual(record['state'], 'queued')
+
+    async def test_startup_retry_is_due_after_backoff(self) -> None:
+        name: str
+        for name in ('c1', 'c2', 'c3', 'c4'):
+            await self.queue.add_member(name, name, 100)
+        checked: list[bool] = []
+
+        async def sleep(delay: float) -> None:
+            states: list[tuple[str, dict[str, Any]]] = [
+                (n, await self.queue.get_scrape_state(n))
+                for n in ('c1', 'c2', 'c3', 'c4')
+            ]
+            latest: str = max(
+                (pair for pair in states
+                 if pair[1].get('last_attempt_at')),
+                key=lambda pair: pair[1]['last_attempt_at'],
+            )[0]
+            record: dict[str, Any] = await self.queue.show_member(latest)
+            checked.append(record['score'] > time.time() + delay)
+            if len(checked) == 4:
+                raise asyncio.CancelledError
+
+        await self.run_worker(
+            [None], self.browser_factory([True] * 10), self.fetch_by_name({}),
+            sleep,
+        )
+        self.assertEqual(checked, [True, True, True, True])
+
+    async def test_other_creator_claimed_first_after_startup_recovers(
+        self,
+    ) -> None:
+        settings: OnlyFansScraperSettings = self.settings.model_copy(
+            update={'creator_retry_jitter_fraction': 0.0},
+        )
+        await self.queue.add_member('first', 'first', 100)
+        await self.queue.add_member('second', 'second', 0)
+        delays: list[float] = []
+        await self.run_worker(
+            [None], self.browser_factory([True, False]),
+            self.fetch_by_name({}),
+            self.stopping_sleep(delays, 2, advance=True), settings,
+        )
+        self.assertTrue(self.scraped('second'))
+        self.assertFalse(self.scraped('first'))
+
+    async def test_processing_exception_does_not_trigger_startup_backoff(
+        self,
+    ) -> None:
+        await self.queue.add_member('example', 'example', 0)
+        delays: list[float] = []
+        with (
+            patch('tools.of_creator_scrape.process_queued_creator',
+                  AsyncMock(side_effect=RuntimeError('redis down'))),
+            patch('tools.of_creator_scrape._retry_creator',
+                  AsyncMock()) as retry,
+        ):
+            await self.run_worker(
+                [None], self.browser_factory([]), self.fetch_by_name({}),
+                self.stopping_sleep(delays, 1),
+            )
+        retry.assert_not_called()
+        self.assertEqual(delays, [300])
+        self.assertEqual(
+            await self.redis.hget('scrape:onlyfans:claims', 'example'),
+            self.owner,
+        )
+
+    async def test_failed_creator_does_not_pause_worker(self) -> None:
+        await self.queue.add_member('bad', 'bad', 100)
+        await self.queue.add_member('good', 'good', 100)
+        delays: list[float] = []
+        await self.run_worker(
+            [None], self.browser_factory([]),
+            self.fetch_by_name({'bad': RuntimeError('boom')}),
+            self.stopping_sleep(delays, 1),
+        )
+        self.assertTrue(self.scraped('good'))
+        self.assertEqual(delays, [60])
+
+    async def test_unavailable_tier1_creator_does_not_block_queue(
+        self,
+    ) -> None:
+        name: str
+        for name in ('gone', 'a', 'b', 'c'):
+            await self.queue.add_member(name, name, 100)
+        delays: list[float] = []
+        now: float = time.time()
+        await self.run_worker(
+            [None], self.browser_factory([]),
+            self.fetch_by_name({'gone': ProfileUnavailableError('gone')}),
+            self.stopping_sleep(delays, 1),
+        )
+        self.assertEqual(delays, [60])
+        for name in ('a', 'b', 'c'):
+            self.assertTrue(self.scraped(name), name)
+        record: dict[str, Any] = await self.queue.show_member('gone')
+        self.assertEqual(record['state'], 'queued')
+        self.assertGreaterEqual(record['score'], now + 64800)
+
+    async def test_rate_limit_still_pauses_worker(self) -> None:
+        await self.queue.add_member('example', 'example', 0)
+        delays: list[float] = []
+        await self.run_worker(
+            [None], self.browser_factory([]),
+            self.fetch_by_name({'example': ProfileBlockedError('blocked')}),
+            self.stopping_sleep(delays, 1),
+        )
+        self.assertEqual(delays, [300])
 
     async def test_expired_claim_can_be_recovered(self) -> None:
         await self.claim()

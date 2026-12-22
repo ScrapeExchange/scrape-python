@@ -244,15 +244,32 @@ async def process_queued_creator(
         return await _retry_creator(username, queue, settings, owner, exc)
 
 
+STARTUP_BACKOFF_CAP: int = 4
+
+
+def startup_backoff_seconds(
+    settings: OnlyFansScraperSettings, failures: int,
+) -> float:
+    '''Worker sleep after *failures* consecutive browser start-ups.'''
+    factor: int = min(2 ** max(failures - 1, 0), STARTUP_BACKOFF_CAP)
+    return settings.creator_retry_interval_seconds * factor
+
+
 async def queue_worker(
     proxies: list[str | None], queue: RedisCreatorQueue,
     fm: AssetFileManagement, settings: OnlyFansScraperSettings,
     limiter: OnlyFansRateLimiter, owner: str,
 ) -> None:
-    '''Poll due work; keep at most one anonymous browser per async task.'''
+    '''Poll due work; keep at most one anonymous browser per async task.
+
+    A failure that belongs to one creator only reschedules that creator;
+    the worker moves straight on. Only rate limits and worker-level
+    failures (browser start-up, persistence errors) pause the worker.
+    '''
     index: int = 0
     context: BrowserContext | None = None
     current_proxy: str | None = None
+    startup_failures: int = 0
     async with AsyncExitStack() as stack:
         while True:
             batch: list[tuple[str, str, float]] = await queue.claim_batch(
@@ -265,8 +282,9 @@ async def queue_worker(
             proxy: str | None = proxies[index % len(proxies)]
             index += 1
             timer: ScrapeTimer = ScrapeTimer.start()
-            try:
-                if context is None or current_proxy != proxy:
+            outcome: str
+            if context is None or current_proxy != proxy:
+                try:
                     async with asyncio.timeout(
                         settings.browser_timeout_seconds,
                     ):
@@ -276,22 +294,56 @@ async def queue_worker(
                             anonymous_browser(proxy, settings),
                         )
                     current_proxy = proxy
-                outcome: str = await process_queued_creator(
+                    startup_failures = 0
+                except Exception as exc:  # noqa: BLE001 - browser startup
+                    startup_failures += 1
+                    backoff: float = startup_backoff_seconds(
+                        settings, startup_failures,
+                    )
+                    outcome = await _retry_creator(
+                        username, queue, settings, owner, exc,
+                        startup=True, startup_backoff_seconds=backoff,
+                    )
+                    record_outcome(outcome, timer, settings, proxy)
+                    await stack.aclose()
+                    context = None
+                    await worker_sleep(backoff, settings, owner)
+                    continue
+            try:
+                outcome = await process_queued_creator(
                     username, context, queue, fm, settings, limiter,
                     proxy, owner,
                 )
-            except Exception as exc:  # noqa: BLE001 - browser startup failures
-                outcome = await _retry_creator(
-                    username, queue, settings, owner, exc,
+            except Exception as exc:  # noqa: BLE001 - persistence failures
+                # Profile errors are handled inside process_queued_creator;
+                # this is Redis or disk failing. Leave the claim to expire
+                # so orphan recovery re-queues the creator.
+                _LOGGER.error(
+                    f'Creator @{username}: processing failed; '
+                    'leaving claim to expire',
+                    extra={**LABELS, 'username': username,
+                           'error_type': type(exc).__name__,
+                           'worker_id': str(settings.worker_id)},
                 )
-            record_outcome(outcome, timer, settings, proxy)
-            if outcome in ('failed', 'rate_limit'):
+                record_outcome('failed', timer, settings, proxy)
                 await stack.aclose()
                 context = None
-                delay: float = settings.creator_retry_interval_seconds
-                if outcome == 'rate_limit':
-                    delay = max(delay, settings.blocked_cooldown_seconds)
-                await worker_sleep(delay, settings, owner)
+                await worker_sleep(
+                    settings.creator_retry_interval_seconds, settings, owner,
+                )
+                continue
+            record_outcome(outcome, timer, settings, proxy)
+            if outcome in ('scraped', 'claim_lost'):
+                continue
+            # A failed page may leave the browser in a bad state.
+            await stack.aclose()
+            context = None
+            if outcome == 'rate_limit':
+                await worker_sleep(
+                    max(settings.creator_retry_interval_seconds,
+                        settings.blocked_cooldown_seconds),
+                    settings, owner,
+                )
 
 
 async def _queue_maintenance(queue: RedisCreatorQueue) -> None:
