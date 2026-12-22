@@ -657,3 +657,11 @@ METRIC_QUEUE_CONNECTION_ERRORS: Counter = Counter(
     'the client exhausted its own retries, by operation.',
     ['platform', 'scraper', 'operation'],
 )
+
+METRIC_ONLYFANS_UNAVAILABLE_BREAKER_OPEN: Gauge = Gauge(
+    'onlyfans_unavailable_breaker_open',
+    '1 while the OnlyFans creator scraper holds back removals of 404 '
+    'profiles because 404s look systemic, else 0.',
+    ['worker_id'],
+    multiprocess_mode='livemostrecent',
+)

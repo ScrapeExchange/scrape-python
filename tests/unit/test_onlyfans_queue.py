@@ -22,6 +22,7 @@ from scrape_exchange.onlyfans.onlyfans_browser import (
 )
 from scrape_exchange.onlyfans.onlyfans_creator import extract_profile
 from scrape_exchange.onlyfans.settings import OnlyFansScraperSettings
+from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.queue_admin import OperatorQueue, get_adapter
 from tests.unit.test_onlyfans_creator import public_profile
 from tools.of_creator_scrape import (
@@ -143,6 +144,7 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
     async def fail_with(
         self, exc: BaseException, claim: bool = True,
         settings: OnlyFansScraperSettings | None = None,
+        breaker: UnavailableBreaker | None = None,
     ) -> str:
         if claim:
             await self.claim()
@@ -152,6 +154,7 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
             return await process_queued_creator(
                 'example', self.context, self.queue, self.fm,
                 settings or self.settings, self.limiter, None, self.owner,
+                breaker=breaker,
             )
 
     async def scrape_state(self) -> dict[str, Any]:
@@ -280,6 +283,79 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('unavailable_count', await self.scrape_state())
         record: dict[str, Any] = await self.queue.show_member('example')
         self.assertNotEqual(record['state'], 'removed')
+
+    def breaker(
+        self, known_ok: int = 0, known_404: int = 0, new_404: int = 0,
+    ) -> UnavailableBreaker:
+        breaker: UnavailableBreaker = UnavailableBreaker(
+            window=200, min_samples=50, threshold=0.2,
+            overall_threshold=0.8, worker_id='test',
+        )
+        for _ in range(known_ok):
+            breaker.record(previously_scraped=True, unavailable=False)
+        for _ in range(known_404):
+            breaker.record(previously_scraped=True, unavailable=True)
+        for _ in range(new_404):
+            breaker.record(previously_scraped=False, unavailable=True)
+        return breaker
+
+    async def test_open_breaker_defers_third_404(self) -> None:
+        breaker: UnavailableBreaker = self.breaker(new_404=50)
+        self.assertTrue(breaker.is_open)
+        await self.claim()
+        await self.seed_unavailable_count(2)
+        self.assertEqual(await self.fail_with(
+            ProfileUnavailableError('gone'), False, breaker=breaker,
+        ), 'unavailable_deferred')
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertEqual(record['state'], 'queued')
+
+    async def test_restore_while_open_counts_from_one(self) -> None:
+        breaker: UnavailableBreaker = self.breaker(new_404=50)
+        self.assertEqual(await self.fail_with(
+            ProfileUnavailableError('gone'), breaker=breaker,
+        ), 'unavailable')
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 1)
+
+    async def test_third_miss_that_opens_breaker_is_deferred(self) -> None:
+        breaker: UnavailableBreaker = self.breaker(known_ok=39, known_404=10)
+        self.assertFalse(breaker.is_open)
+        await self.claim()
+        await self.queue.record_scrape_success('example', follower_count=None)
+        await self.seed_unavailable_count(2)
+        self.assertEqual(await self.fail_with(
+            ProfileUnavailableError('gone'), False, breaker=breaker,
+        ), 'unavailable_deferred')
+        self.assertTrue(breaker.is_open)
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertEqual(record['state'], 'queued')
+
+    async def test_previously_scraped_flag_comes_from_prior_state(
+        self,
+    ) -> None:
+        never: UnavailableBreaker = self.breaker()
+        await self.fail_with(ProfileUnavailableError('gone'), breaker=never)
+        self.assertEqual(len(never._known), 0)
+        self.assertEqual(len(never._all), 1)
+        await self.reclaim()
+        await self.queue.record_scrape_success('example', follower_count=None)
+        before: UnavailableBreaker = self.breaker()
+        await self.fail_with(
+            ProfileUnavailableError('gone'), False, breaker=before,
+        )
+        self.assertEqual(list(before._known), [True])
+
+    async def test_success_is_recorded_in_breaker(self) -> None:
+        breaker: UnavailableBreaker = self.breaker()
+        await self.claim()
+        with patch('tools.of_creator_scrape.fetch_profile', AsyncMock(
+            return_value=extract_profile(public_profile(), 'example'),
+        )):
+            self.assertEqual(await process_queued_creator(
+                'example', self.context, self.queue, self.fm, self.settings,
+                self.limiter, None, self.owner, breaker=breaker,
+            ), 'scraped')
+        self.assertEqual(list(breaker._all), [False])
 
     async def test_lost_claim_does_not_write_or_reschedule(self) -> None:
         await self.claim()
@@ -686,6 +762,10 @@ class TestOnlyFansQueueSettings(unittest.TestCase):
             {'creator_priority_queues': 'nan:100,24:0'},
             {'creator_priority_queues': '1:0,24:100'},
             {'creator_claim_ttl_seconds': 90},
+            {'creator_unavailable_breaker_window': 10,
+             'creator_unavailable_breaker_min_samples': 11},
+            {'creator_unavailable_breaker_threshold': 1.0},
+            {'creator_unavailable_breaker_overall_threshold': 0.0},
         ):
             with self.subTest(changes=changes), self.assertRaises(
                 ValidationError,

@@ -62,6 +62,11 @@ scrape_configs:
 4. Access Grafana at `http://localhost:3000` and log in with the default credentials (username: `admin`, password: `admin`).
 5. Import the provided Grafana dashboard by going to "Create" -> "Import" and uploading the `grafana-youtube.json` file. You should now see the metrics from the scrapers visualized in Grafana.
 
+The OnlyFans creator scraper's metrics, including the
+`onlyfans_unavailable_breaker_open` gauge and the `unavailable*` failure
+reasons, are described in
+[docs/onlyfans-creator-scraper.md](docs/onlyfans-creator-scraper.md).
+
 ## Logs
 The scrapers emit logs in a structured JSON format by default, which can be easily ingested by log management systems such as Elasticsearch or Splunk. If you want to read the logs in a more human-readable format, you can use the following command to de-jsonify the logs:
 

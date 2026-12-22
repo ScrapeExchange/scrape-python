@@ -31,6 +31,7 @@ from scrape_exchange.onlyfans.settings import (
     OnlyFansScraperSettings,
     parse_like_priority_queues,
 )
+from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.proxy_loader import proxy_file_label
 from scrape_exchange.retry_jitter import delay_after, jittered_retry_delay
 from scrape_exchange.scraper_metrics import (
@@ -126,12 +127,16 @@ async def _retry_creator(
     username: str, queue: RedisCreatorQueue, settings: OnlyFansScraperSettings,
     owner: str, exc: Exception, *, startup: bool = False,
     startup_backoff_seconds: float = 0.0, removal_allowed: bool = True,
+    breaker: UnavailableBreaker | None = None,
+    previously_scraped: bool = False,
 ) -> str:
     '''Reschedule or retire a creator after a failed scrape.
 
     404/410 profiles are re-checked a day apart and excluded after
     ``creator_unavailable_max_attempts`` consecutive misses. Exclusion,
     not ``remove()``: orphan recovery would re-queue a removed member.
+    The outcome is recorded in *breaker* before the removal decision, so
+    the 404 that opens the breaker cannot itself retire a creator.
     '''
     if not await _owns_claim(queue, username, owner):
         return 'claim_lost'
@@ -139,6 +144,11 @@ async def _retry_creator(
     unavailable: bool = (
         isinstance(exc, ProfileUnavailableError) and not startup
     )
+    if breaker is not None and not startup:
+        breaker.record(
+            previously_scraped=previously_scraped, unavailable=unavailable,
+        )
+        removal_allowed = removal_allowed and not breaker.is_open
     evidence: dict[str, Any] = {}
     removed: bool = False
     count: int = 0
@@ -209,11 +219,16 @@ async def process_queued_creator(
     username: str, context: BrowserContext, queue: RedisCreatorQueue,
     fm: AssetFileManagement, settings: OnlyFansScraperSettings,
     limiter: OnlyFansRateLimiter, proxy: str | None, owner: str,
+    breaker: UnavailableBreaker | None = None,
 ) -> str:
     if not await _owns_claim(queue, username, owner):
         return 'claim_lost'
+    previously_scraped: bool = False
     try:
         async with asyncio.timeout(settings.profile_timeout_seconds + 30):
+            if breaker is not None:
+                prior: dict[str, Any] = await queue.get_scrape_state(username)
+                previously_scraped = bool(prior.get('last_success_at'))
             await queue.record_scrape_attempt(username, worker_id=owner)
             creator: OnlyFansCreator = await fetch_profile(
                 context, username, limiter, proxy, settings,
@@ -234,6 +249,10 @@ async def process_queued_creator(
             if not await _owns_claim(queue, username, owner):
                 return 'claim_lost'
             await queue.release(username)
+        if breaker is not None:
+            breaker.record(
+                previously_scraped=previously_scraped, unavailable=False,
+            )
         _LOGGER.info(
             f'Saved and rescheduled creator @{username}',
             extra={**LABELS, 'username': username,
@@ -241,7 +260,10 @@ async def process_queued_creator(
         )
         return 'scraped'
     except Exception as exc:  # noqa: BLE001 - retain failed queue work
-        return await _retry_creator(username, queue, settings, owner, exc)
+        return await _retry_creator(
+            username, queue, settings, owner, exc, breaker=breaker,
+            previously_scraped=previously_scraped,
+        )
 
 
 STARTUP_BACKOFF_CAP: int = 4
@@ -259,6 +281,7 @@ async def queue_worker(
     proxies: list[str | None], queue: RedisCreatorQueue,
     fm: AssetFileManagement, settings: OnlyFansScraperSettings,
     limiter: OnlyFansRateLimiter, owner: str,
+    breaker: UnavailableBreaker | None = None,
 ) -> None:
     '''Poll due work; keep at most one anonymous browser per async task.
 
@@ -312,7 +335,7 @@ async def queue_worker(
             try:
                 outcome = await process_queued_creator(
                     username, context, queue, fm, settings, limiter,
-                    proxy, owner,
+                    proxy, owner, breaker=breaker,
                 )
             except Exception as exc:  # noqa: BLE001 - persistence failures
                 # Profile errors are handled inside process_queued_creator;
@@ -374,13 +397,22 @@ async def run_daemon(settings: OnlyFansScraperSettings) -> None:
         )
         proxies: list[str | None] = list(settings.proxies) or [None]
         count: int = min(settings.concurrency, len(proxies))
+        breaker: UnavailableBreaker = UnavailableBreaker(
+            window=settings.creator_unavailable_breaker_window,
+            min_samples=settings.creator_unavailable_breaker_min_samples,
+            threshold=settings.creator_unavailable_breaker_threshold,
+            overall_threshold=(
+                settings.creator_unavailable_breaker_overall_threshold
+            ),
+            worker_id=str(settings.worker_id),
+        )
         async with asyncio.TaskGroup() as group:
             group.create_task(_queue_maintenance(queue))
             index: int
             for index in range(count):
                 group.create_task(queue_worker(
                     proxies[index::count], queue, fm, settings, limiter,
-                    f'{instance}:{index}',
+                    f'{instance}:{index}', breaker=breaker,
                 ))
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
