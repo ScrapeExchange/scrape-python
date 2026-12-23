@@ -57,6 +57,11 @@ from scrape_exchange.tiktok.tiktok_metrics import (
     API_CALL_DURATION_SECONDS,
     API_CALL_TOTAL,
 )
+from scrape_exchange.tiktok.tiktok_response_validation import (
+    ResponseOutcome,
+    http_outcome,
+    raise_for_outcome,
+)
 from scrape_exchange.tiktok.tiktok_types import TikTokCallType
 
 # Firefox raises this when an in-flight navigation is superseded by
@@ -492,14 +497,18 @@ class CamoufoxTikTokApi(TikTokApi):
     def _split_status(res: Any) -> tuple[int | None, Any]:
         '''Split the status prefix the kickoff script puts in front
         of the body; a result without the prefix has no status.'''
-        if not isinstance(res, str):
+        try:
+            if not isinstance(res, str):
+                return None, res
+            match: re.Match[str] | None = _STATUS_PREFIX_RE.match(res)
+            if match is None:
+                return None, res
+            raw: str = match.group(1)
+            status: int | None = int(raw) if raw.isdigit() else None
+            return status, res[match.end():]
+        except Exception:
+            # Never let status parsing break a fetch.
             return None, res
-        match: re.Match[str] | None = _STATUS_PREFIX_RE.match(res)
-        if match is None:
-            return None, res
-        raw: str = match.group(1)
-        status: int | None = int(raw) if raw.isdigit() else None
-        return status, res[match.end():]
 
     async def run_fetch_script(
         self, url: str, headers: dict, **kwargs: Any,
@@ -554,6 +563,14 @@ class CamoufoxTikTokApi(TikTokApi):
                 )
                 if res is not None:
                     self.last_http_status, res = self._split_status(res)
+                    # Unknown status (None) is not an error; a known
+                    # non-2xx one is, before the body is judged.
+                    raise_for_outcome(
+                        http_outcome(self.last_http_status)
+                        or ResponseOutcome.OK,
+                        endpoint,
+                        self.last_http_status,
+                    )
                     _check_bot_detection_response(res)
                     API_CALL_TOTAL.labels(
                         platform='tiktok',

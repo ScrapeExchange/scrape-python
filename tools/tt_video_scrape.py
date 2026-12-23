@@ -388,8 +388,10 @@ async def _scrape_to_disk(
     return video
 
 
+# 'local' (our own disk or queue failed) says nothing about the
+# video, so it is retried in place like a transient failure.
 _TRANSIENT_REASONS: frozenset[str] = frozenset({
-    'transient', 'rate_limit', 'auth',
+    'transient', 'rate_limit', 'auth', 'local',
 })
 _UNAVAILABLE_REASONS: frozenset[str] = frozenset({
     'unavailable',

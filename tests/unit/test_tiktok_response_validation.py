@@ -232,6 +232,7 @@ class TestRaiseAndClassify(unittest.TestCase):
     def test_mapping(self) -> None:
         self.assertEqual(self._reason(SOFT, 200), 'rate_limit')
         self.assertEqual(self._reason(HTTP, 429), 'rate_limit')
+        self.assertEqual(self._reason(HTTP, 403), 'rate_limit')
         self.assertEqual(self._reason(HTTP, 500), 'transient')
         self.assertEqual(self._reason(HTTP, None), 'transient')
         self.assertEqual(self._reason(FINAL, 200), 'unavailable')
@@ -472,6 +473,138 @@ class TestHttpFetcherMetrics(unittest.IsolatedAsyncioTestCase):
             await fetcher.scrape('http://p:1', 'someone', MagicMock())
         self.assertEqual(_count('user_info', 'success'), ok)
         self.assertEqual(_count('user_info', 'rate_limit') - rl, 1)
+
+
+class TestFixes(unittest.IsolatedAsyncioTestCase):
+
+    async def _fetch_counts(
+        self, result: str, endpoint: str = 'user_info',
+    ) -> tuple[Any, dict[str, float]]:
+        api: CamoufoxTikTokApi = _api_with_page([True, None, result])
+        api.set_metrics_context('tiktok_fix', 'w')
+
+        def val(outcome: str) -> float:
+            return API_CALL_TOTAL.labels(
+                platform='tiktok', scraper='tiktok_fix',
+                endpoint=endpoint, outcome=outcome, worker_id='w',
+            )._value.get()
+
+        before: dict[str, float] = {
+            o: val(o) for o in ('success', 'rate_limit', 'transient')
+        }
+        try:
+            await api.run_fetch_script(
+                'https://www.tiktok.com/api/user/detail/',
+                headers={}, session_index=0,
+            )
+        except Exception:
+            pass
+        delta: dict[str, float] = {
+            o: val(o) - before[o] for o in before
+        }
+        return api, delta
+
+    async def test_2xx_body_is_success(self) -> None:
+        _, d = await self._fetch_counts('200\x01{"userInfo": {}}')
+        self.assertEqual(d, {'success': 1, 'rate_limit': 0, 'transient': 0})
+
+    async def test_2xx_empty_body_is_rate_limit(self) -> None:
+        _, d = await self._fetch_counts('200\x01')
+        self.assertEqual(d['rate_limit'], 1)
+        self.assertEqual(d['success'], 0)
+
+    async def test_403_is_rate_limit_500_is_transient(self) -> None:
+        _, d = await self._fetch_counts('403\x01{"a": 1}')
+        self.assertEqual(d['rate_limit'], 1)
+        _, d = await self._fetch_counts('500\x01{"a": 1}')
+        self.assertEqual(d['transient'], 1)
+        self.assertEqual(d['success'], 0)
+
+    async def test_missing_prefix_returned_unchanged(self) -> None:
+        api: CamoufoxTikTokApi = _api_with_page(
+            [True, None, '{"a": "200\x01x"}'],
+        )
+        body: Any = await api.run_fetch_script(
+            'https://www.tiktok.com/api/user/detail/',
+            headers={}, session_index=0,
+        )
+        self.assertEqual(body, '{"a": "200\x01x"}')
+        self.assertIsNone(api.last_http_status)
+
+    def test_split_status_never_raises(self) -> None:
+        self.assertEqual(
+            CamoufoxTikTokApi._split_status(None), (None, None),
+        )
+        self.assertEqual(
+            CamoufoxTikTokApi._split_status(['x']), (None, ['x']),
+        )
+        self.assertEqual(
+            CamoufoxTikTokApi._split_status('null\x01body'),
+            (None, 'body'),
+        )
+
+    async def test_http_fetcher_statuses(self) -> None:
+        import httpx
+        for status, reason in ((403, 'rate_limit'), (500, 'transient')):
+            with self.subTest(status=status):
+                limiter: MagicMock = MagicMock()
+                limiter.acquire = AsyncMock()
+                fetcher: Any = creator_tool.HttpCreatorFetcher(
+                    limiter, '0',
+                )
+                client: MagicMock = MagicMock()
+                client.get = AsyncMock(
+                    return_value=httpx.Response(status, text='x'),
+                )
+                fetcher._clients['http://p:1'] = client
+                with self.assertRaises(
+                    creator_tool.TikTokProfileHttpError,
+                ) as ctx:
+                    await fetcher.scrape(
+                        'http://p:1', 'someone', MagicMock(),
+                    )
+                self.assertEqual(
+                    classify_tiktok_error(ctx.exception), reason,
+                )
+
+    async def test_browser_403_is_rate_limit(self) -> None:
+        api: MagicMock = MagicMock()
+        api.last_http_status = 403
+        with patch.object(
+            creator_tool, '_load_profile_page',
+            AsyncMock(return_value=({}, {})),
+        ), self.assertRaises(
+            creator_tool.TikTokProfileResponseError,
+        ) as ctx:
+            await creator_tool._scrape_one(api, 'someone', MagicMock())
+        self.assertEqual(classify_tiktok_error(ctx.exception), 'rate_limit')
+
+    async def test_local_error_retries_video_in_place(self) -> None:
+        queue: MagicMock = MagicMock()
+        queue.complete = AsyncMock()
+        queue.mark = AsyncMock()
+        queue.bump_attempts = AsyncMock(return_value=1)
+        pool: MagicMock = MagicMock()
+        ctx: MagicMock = MagicMock()
+        ctx.__aenter__ = AsyncMock(return_value=MagicMock())
+        ctx.__aexit__ = AsyncMock(return_value=False)
+        pool.session_for = MagicMock(return_value=ctx)
+        settings: MagicMock = MagicMock()
+        settings.video_transient_max_attempts = 2
+        settings.video_transient_backoff_seconds = 0
+        with patch.object(
+            video_tool, '_scrape_to_disk',
+            AsyncMock(side_effect=TikTokLocalError('x')),
+        ):
+            await video_tool._scrape_one_queued(
+                '7000000000000000001', queue=queue, settings=settings,
+                pool=pool, proxy='http://p:1', fm=MagicMock(),
+            )
+        self.assertEqual(queue.bump_attempts.await_count, 2)
+        for call in queue.mark.await_args_list:
+            self.assertNotEqual(
+                call.kwargs.get('last_error'), 'local',
+            )
 
 
 if __name__ == '__main__':

@@ -87,7 +87,10 @@ def _classify_validation_error(
     if outcome == ResponseOutcome.SOFT_BLOCK:
         return 'rate_limit'
     if outcome == ResponseOutcome.HTTP_ERROR:
-        return 'rate_limit' if exc.http_status == 429 else 'transient'
+        if exc.http_status in (403, 429):
+            # TikTok answers blocks with 403 as well as 429.
+            return 'rate_limit'
+        return 'transient'
     if outcome == ResponseOutcome.FINAL:
         return 'unavailable'
     return 'transient'

@@ -220,13 +220,27 @@ class TikTokProfileIdentityError(RuntimeError):
         )
 
 
-class TikTokProfileHttpError(RuntimeError):
+class TikTokProfileHttpError(TikTokResponseValidationError):
     '''The profile page could not be fetched over plain HTTP.
 
-    The message carries the classifier keyword: 'tiktok bot
-    detection' (rate_limit) for a block, 'tiktok profile http error'
-    (transient) for everything else.
+    Classified by type: 403 and 429 (and a bot-check page, a
+    soft block) are rate_limit; other statuses and transport errors
+    are transient.
     '''
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        outcome: ResponseOutcome = ResponseOutcome.HTTP_ERROR,
+    ) -> None:
+        super().__init__(
+            message,
+            outcome=outcome,
+            endpoint=ENDPOINT_USER_DETAIL,
+            http_status=http_status,
+        )
 
 
 class TikTokVideoListResponseError(RuntimeError):
@@ -1418,11 +1432,13 @@ class HttpCreatorFetcher(CreatorFetcher):
         if response.status_code in _HTTP_BOT_STATUSES:
             raise TikTokProfileHttpError(
                 f'tiktok bot detection: http {response.status_code}',
+                http_status=response.status_code,
             )
         if response.status_code >= 400:
             raise TikTokProfileHttpError(
                 'tiktok profile http error: '
                 f'http {response.status_code}',
+                http_status=response.status_code,
             )
         html: str = response.text
         if _PROFILE_STATE_MARKER not in html and any(
@@ -1431,6 +1447,7 @@ class HttpCreatorFetcher(CreatorFetcher):
         ):
             raise TikTokProfileHttpError(
                 'tiktok bot detection: bot-check page',
+                outcome=ResponseOutcome.SOFT_BLOCK,
             )
         return html
 
