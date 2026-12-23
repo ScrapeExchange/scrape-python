@@ -7,6 +7,7 @@ test.
 '''
 
 import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -493,7 +494,7 @@ class TestScrapeOne(unittest.IsolatedAsyncioTestCase):
         }
         return detail, captured
 
-    async def test_rejected_user_response_is_rate_limit(self) -> None:
+    async def test_unknown_user_status_is_transient(self) -> None:
         detail: dict = {
             'statusCode': 10201,
             'statusMsg': 'user is offline',
@@ -509,7 +510,7 @@ class TestScrapeOne(unittest.IsolatedAsyncioTestCase):
         self.assertIn('status=10201', str(ctx.exception))
         self.assertEqual(
             tool.classify_tiktok_error(ctx.exception),
-            'rate_limit',
+            'transient',
         )
 
     async def test_banned_account_status_is_unavailable(self) -> None:
@@ -1694,6 +1695,19 @@ def _latency_count(endpoint: str) -> float:
     raise AssertionError('histogram count sample not found')
 
 
+def _profile_page_html() -> str:
+    '''A profile page whose rehydration state holds a user.'''
+    state: dict = {
+        '__DEFAULT_SCOPE__': {
+            'webapp.user-detail': _raw_user('someone'),
+        },
+    }
+    return (
+        '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" '
+        f'type="application/json">{json.dumps(state)}</script>'
+    )
+
+
 class _FakeResponse:
     '''Playwright response double with optional resource timings.'''
 
@@ -1797,10 +1811,10 @@ class TestProfilePageMetrics(unittest.IsolatedAsyncioTestCase):
             1,
         )
 
-    async def test_non_json_body_is_counted_as_other(self) -> None:
+    async def test_non_json_body_is_counted_as_transient(self) -> None:
         page: _FakePage = _FakePage()
         api: _FakeProfileApi = self._api(page)
-        before: float = _api_call_value('repost_videos', 'other')
+        before: float = _api_call_value('repost_videos', 'transient')
 
         def on_goto(*args: Any, **kwargs: Any) -> None:
             page.emit(_FakeResponse(
@@ -1817,13 +1831,14 @@ class TestProfilePageMetrics(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.01)
 
         self.assertEqual(
-            _api_call_value('repost_videos', 'other') - before,
+            _api_call_value('repost_videos', 'transient') - before,
             1,
         )
 
     async def test_successful_navigation_counts_user_info(self) -> None:
         page: _FakePage = _FakePage()
         api: _FakeProfileApi = self._api(page)
+        page.content = AsyncMock(return_value=_profile_page_html())
         before: float = _api_call_value('user_info', 'success')
         latency_before: float = _latency_count('user_info')
 

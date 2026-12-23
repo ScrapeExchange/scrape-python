@@ -9,31 +9,39 @@ from scrape_exchange.tiktok.tiktok_error_classification import (
     _ERROR_PATTERNS,
     classify_tiktok_error,
 )
+from tools.tt_creator_scrape import TikTokProfileResponseError
+
+
+def _user_detail_error(status: int | None) -> TikTokProfileResponseError:
+    detail: dict = {'userInfo': {'user': {}}}
+    if status is not None:
+        detail['statusCode'] = status
+    return TikTokProfileResponseError(detail, 'empty userInfo payload')
 
 
 class TestClassifier(unittest.TestCase):
 
     def test_account_statuses_are_unavailable(self) -> None:
-        status: str
-        for status in ('10221', '10202', '209002'):
+        for status in (10221, 10202, 209002):
             with self.subTest(status=status):
                 self.assertEqual(
-                    classify_tiktok_error(Exception(
-                        'invalid TikTok user detail response: '
-                        f"status={status} missing='empty userInfo payload'",
-                    )),
+                    classify_tiktok_error(_user_detail_error(status)),
                     'unavailable',
                 )
 
-    def test_other_user_detail_statuses_stay_rate_limit(self) -> None:
-        status: str
-        for status in ('10201', '102210', '0'):
+    def test_unknown_user_detail_status_is_transient(self) -> None:
+        for status in (10201, 102210):
             with self.subTest(status=status):
                 self.assertEqual(
-                    classify_tiktok_error(Exception(
-                        'invalid TikTok user detail response: '
-                        f"status={status} missing='user'",
-                    )),
+                    classify_tiktok_error(_user_detail_error(status)),
+                    'transient',
+                )
+
+    def test_empty_user_detail_is_rate_limit(self) -> None:
+        for status in (None, 0):
+            with self.subTest(status=status):
+                self.assertEqual(
+                    classify_tiktok_error(_user_detail_error(status)),
                     'rate_limit',
                 )
 
@@ -51,39 +59,6 @@ class TestClassifier(unittest.TestCase):
                 Exception(
                     "TikTok returned an empty response. They are "
                     "detecting you're a bot",
-                ),
-            ),
-            'rate_limit',
-        )
-
-    def test_rate_limit_via_empty_user_info(self) -> None:
-        self.assertEqual(
-            classify_tiktok_error(
-                Exception(
-                    "invalid TikTok user detail response: "
-                    "status=None missing='id'",
-                ),
-            ),
-            'rate_limit',
-        )
-
-    def test_rate_limit_via_missing_user_status_zero(self) -> None:
-        self.assertEqual(
-            classify_tiktok_error(
-                Exception(
-                    "invalid TikTok user detail response: "
-                    "status=0 missing='user'",
-                ),
-            ),
-            'rate_limit',
-        )
-
-    def test_rate_limit_via_status_10201(self) -> None:
-        self.assertEqual(
-            classify_tiktok_error(
-                Exception(
-                    "invalid TikTok user detail response: "
-                    "status=10201 missing='user'",
                 ),
             ),
             'rate_limit',

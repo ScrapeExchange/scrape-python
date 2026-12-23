@@ -18,6 +18,7 @@ Design: docs/superpowers/specs/
 '''
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -60,6 +61,16 @@ from scrape_exchange.tiktok import (
     classify_tiktok_error,
 )
 from scrape_exchange.tiktok.settings import TikTokScraperSettings
+from scrape_exchange.tiktok.tiktok_error_classification import (
+    TikTokLocalError,
+)
+from scrape_exchange.tiktok.tiktok_response_validation import (
+    ENDPOINT_VIDEO_DETAIL,
+    ResponseOutcome,
+    TikTokResponseValidationError,
+    check_response,
+    video_item_from_response,
+)
 from scrape_exchange.tiktok.tiktok_session_pool import DIRECT_SESSION_PROXY
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.video_queue_factory import (
@@ -278,22 +289,16 @@ async def _redis_operation_with_backoff(
 
 def _unwrap_video_payload(resp: dict) -> dict:
     '''Return an item payload from common TikTok response wrappers.'''
-    if isinstance(resp.get('itemInfo'), dict):
-        item_struct: object = resp['itemInfo'].get('itemStruct')
-        if isinstance(item_struct, dict):
-            return item_struct
-    item_struct = resp.get('itemStruct')
-    if isinstance(item_struct, dict):
-        return item_struct
-    item = resp.get('item')
-    if isinstance(item, dict):
-        return item
-    if (
-        'id' in resp
-        and isinstance(resp.get('author'), dict)
-    ):
-        return resp
-    raise RuntimeError('TikTok item detail response has no item')
+    item: dict | None = video_item_from_response(resp)
+    if item is None:
+        raise TikTokResponseValidationError(
+            'tiktok response validation failed: endpoint='
+            f'{ENDPOINT_VIDEO_DETAIL} outcome=malformed '
+            'http_status=None',
+            outcome=ResponseOutcome.MALFORMED,
+            endpoint=ENDPOINT_VIDEO_DETAIL,
+        )
+    return item
 
 
 def _video_id_from_ref(video_ref: str) -> str:
@@ -315,9 +320,20 @@ async def _fetch_video_payload(api: Any, video_ref: str) -> dict:
     # info() reads the page at .url. Setting it directly skips the
     # blocking HEAD request Video(url=...) makes to find the id.
     video_obj.url = VIDEO_PAGE_URL_TEMPLATE.format(video_id=video_id)
-    resp: dict | None = await video_obj.info()
-    if resp is None:
-        raise RuntimeError('TikTok returned an empty video info')
+    try:
+        resp: dict | None = await video_obj.info()
+    except (KeyError, IndexError, json.JSONDecodeError) as exc:
+        # TikTokApi indexing into a page state that lacks the item.
+        raise TikTokResponseValidationError(
+            'tiktok response validation failed: endpoint='
+            f'{ENDPOINT_VIDEO_DETAIL} outcome=malformed '
+            f'cause={type(exc).__name__}',
+            outcome=ResponseOutcome.MALFORMED,
+            endpoint=ENDPOINT_VIDEO_DETAIL,
+        ) from exc
+    # info() reads the page over plain HTTP and raises on non-200,
+    # so there is no status to hand the validator.
+    check_response(ENDPOINT_VIDEO_DETAIL, None, resp)
     return _unwrap_video_payload(resp)
 
 
@@ -356,7 +372,14 @@ async def _scrape_to_disk(
 ) -> TikTokVideo:
     payload: dict = await _fetch_video_payload(api, video_ref)
     video: TikTokVideo = TikTokVideo.from_api(payload)
-    await fm.write_file(_video_filename(video.video_id), video.to_dict())
+    try:
+        await fm.write_file(
+            _video_filename(video.video_id), video.to_dict(),
+        )
+    except OSError as exc:
+        raise TikTokLocalError(
+            f'local file write failed: {type(exc).__name__}',
+        ) from exc
     METRIC_SCRAPE_RECORDS_WRITTEN.labels(
         platform=PLATFORM,
         scraper=SCRAPER_LABEL,

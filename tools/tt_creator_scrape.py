@@ -104,9 +104,22 @@ from scrape_exchange.tiktok.short_url import (
     is_tiktok_short_url,
     resolve_creator_short_url,
 )
+from scrape_exchange.tiktok.tiktok_error_classification import (
+    TikTokLocalError,
+)
 from scrape_exchange.tiktok.tiktok_metrics import (
     API_CALL_DURATION_SECONDS,
     API_CALL_TOTAL,
+)
+from scrape_exchange.tiktok.tiktok_response_validation import (
+    ENDPOINT_ITEM_LIST,
+    ENDPOINT_USER_DETAIL,
+    ResponseOutcome,
+    TikTokResponseValidationError,
+    http_outcome,
+    raise_for_outcome,
+    validate_item_list,
+    validate_user_detail,
 )
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.video_queue_factory import (
@@ -165,10 +178,23 @@ class CreatorIdentityMaps:
     nickname_to_sec_uid: NameMap
 
 
-class TikTokProfileResponseError(RuntimeError):
+class TikTokProfileResponseError(TikTokResponseValidationError):
     '''TikTok returned no usable user object for a profile request.'''
 
-    def __init__(self, response: object, missing: object) -> None:
+    def __init__(
+        self,
+        response: object,
+        missing: object,
+        outcome: ResponseOutcome | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        if outcome is None:
+            outcome = validate_user_detail(
+                http_status,
+                response if isinstance(response, dict) else None,
+            )
+            if outcome == ResponseOutcome.OK:
+                outcome = ResponseOutcome.MALFORMED
         status: object = None
         if isinstance(response, dict):
             status = response.get(
@@ -177,6 +203,9 @@ class TikTokProfileResponseError(RuntimeError):
         super().__init__(
             'invalid TikTok user detail response: '
             f'status={status!r} missing={missing!r}',
+            outcome=outcome,
+            endpoint=ENDPOINT_USER_DETAIL,
+            http_status=http_status,
         )
         self.response: object = response
 
@@ -909,6 +938,27 @@ def _record_api_call(
     ).observe(max(elapsed, 0.0))
 
 
+def _outcome_label(
+    outcome: ResponseOutcome,
+    endpoint: str,
+    http_status: int | None,
+) -> str:
+    '''Metric outcome for a validated response: ``success`` only
+    when usable, else the failure reason the classifier assigns.'''
+    try:
+        raise_for_outcome(outcome, endpoint, http_status)
+    except TikTokResponseValidationError as exc:
+        return classify_tiktok_error(exc)
+    return 'success'
+
+
+def _int_status(value: object) -> int | None:
+    '''*value* when it is a real HTTP status, else None.'''
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _request_latency_seconds(response: Any) -> float | None:
     '''Return a response's page-side round trip, when Playwright has it.
 
@@ -973,17 +1023,49 @@ def _install_page_capture(
         response: Any, bucket: str, started: float,
     ) -> None:
         endpoint: str = _CAPTURE_ENDPOINT_LABELS[bucket]
-        outcome: str = 'success'
+        status: int | None = _int_status(
+            getattr(response, 'status', None),
+        )
+        outcome: str
         try:
-            payload: Any = json.loads(await response.text())
-        except (PlaywrightError, ValueError):
-            # Body already consumed, page closed, or not JSON.
-            payload = None
+            text: str = await response.text()
+        except PlaywrightError:
+            # Body already consumed or page closed.
+            text = ''
             outcome = 'other'
-        if isinstance(payload, dict):
-            captured[bucket].append(payload)
-        elif outcome == 'success':
-            outcome = 'other'
+        else:
+            payload: Any = None
+            parsed: bool = True
+            if text.strip():
+                try:
+                    payload = json.loads(text)
+                except ValueError:
+                    parsed = False
+            verdict: ResponseOutcome
+            if not parsed or (
+                payload is not None and not isinstance(payload, dict)
+            ):
+                verdict = (
+                    http_outcome(status) or ResponseOutcome.MALFORMED
+                )
+            elif bucket == 'playlists':
+                verdict = (
+                    http_outcome(status)
+                    or (
+                        ResponseOutcome.OK if payload
+                        else ResponseOutcome.SOFT_BLOCK
+                    )
+                )
+            else:
+                verdict = validate_item_list(status, payload or None)
+            outcome = _outcome_label(verdict, ENDPOINT_ITEM_LIST, status)
+            if (
+                isinstance(payload, dict)
+                and verdict in (
+                    ResponseOutcome.OK, ResponseOutcome.VALID_EMPTY,
+                )
+            ):
+                captured[bucket].append(payload)
         elapsed: float | None = _request_latency_seconds(response)
         if elapsed is None:
             elapsed = time.monotonic() - started
@@ -1033,9 +1115,10 @@ async def _load_profile_page(
     scraper, worker_id = _metrics_context(api)
     captured, handler = _install_page_capture(page, scraper, worker_id)
     started: float = time.monotonic()
+    api.last_http_status = None
     try:
         try:
-            await page.goto(
+            nav_response: Any = await page.goto(
                 f'https://www.tiktok.com/@{username}',
                 wait_until='domcontentloaded',
             )
@@ -1049,25 +1132,36 @@ async def _load_profile_page(
                 time.monotonic() - started,
             )
             raise
-        _record_api_call(
-            'user_info',
-            'success',
-            scraper,
-            worker_id,
-            time.monotonic() - started,
+        nav_elapsed: float = time.monotonic() - started
+        nav_status: int | None = _int_status(
+            getattr(nav_response, 'status', None),
         )
+        api.last_http_status = nav_status
         deadline: float = time.monotonic() + _PROFILE_SETTLE_SECONDS
         while time.monotonic() < deadline and not captured['videos']:
             await asyncio.sleep(_PROFILE_POLL_SECONDS)
         await asyncio.sleep(_PROFILE_POLL_SECONDS * 4)
         html: str = await page.content()
+        detail: dict = _rehydration_user_detail(html)
+        # Success only once the profile payload validates.
+        _record_api_call(
+            'user_info',
+            _outcome_label(
+                validate_user_detail(nav_status, detail),
+                ENDPOINT_USER_DETAIL,
+                nav_status,
+            ),
+            scraper,
+            worker_id,
+            nav_elapsed,
+        )
     finally:
         try:
             page.remove_listener('response', handler)
         except PlaywrightError:
             # Page already closed by a session quarantine.
             pass
-    return _rehydration_user_detail(html), captured
+    return detail, captured
 
 
 def _refs_from_payloads(
@@ -1156,16 +1250,21 @@ def _playlist_refs_from_payloads(
     return refs
 
 
-def _creator_from_detail(detail: dict, username: str) -> TikTokCreator:
+def _creator_from_detail(
+    detail: dict, username: str, http_status: int | None = None,
+) -> TikTokCreator:
     '''
     Build the creator from a profile's ``webapp.user-detail`` scope,
-    raising when TikTok returned no user or a different one.
+    raising when the response does not validate or TikTok returned a
+    different user.
     '''
-    user_info: Any = detail.get('userInfo') or {}
-    user: Any = user_info.get('user') or {}
-    if not isinstance(user, dict) or not user:
+    outcome: ResponseOutcome = validate_user_detail(http_status, detail)
+    if outcome != ResponseOutcome.OK:
         raise TikTokProfileResponseError(
-            detail, detail.get('statusMsg') or 'empty userInfo payload',
+            detail,
+            detail.get('statusMsg') or 'empty userInfo payload',
+            outcome=outcome,
+            http_status=http_status,
         )
     creator: TikTokCreator = TikTokCreator.from_user_info(detail)
     if creator.username.casefold() != username.casefold():
@@ -1189,7 +1288,11 @@ async def _scrape_one(
     item-list requests carry the video, repost, and playlist payloads.
     '''
     detail, captured = await _load_profile_page(api, username)
-    creator: TikTokCreator = _creator_from_detail(detail, username)
+    creator: TikTokCreator = _creator_from_detail(
+        detail, username, _int_status(
+            getattr(api, 'last_http_status', None),
+        ),
+    )
     if creator.private_account:
         return creator
 
@@ -1340,6 +1443,9 @@ class HttpCreatorFetcher(CreatorFetcher):
         started: float = time.monotonic()
         try:
             html: str = await self._profile_html(proxy, username)
+            creator: TikTokCreator = _creator_from_detail(
+                _rehydration_user_detail(html), username,
+            )
         except Exception as exc:
             _record_api_call(
                 'user_info',
@@ -1349,6 +1455,7 @@ class HttpCreatorFetcher(CreatorFetcher):
                 time.monotonic() - started,
             )
             raise
+        # Success only once the profile payload validated.
         _record_api_call(
             'user_info',
             'success',
@@ -1356,9 +1463,7 @@ class HttpCreatorFetcher(CreatorFetcher):
             self._worker_id,
             time.monotonic() - started,
         )
-        return _creator_from_detail(
-            _rehydration_user_detail(html), username,
-        )
+        return creator
 
     async def gate(self, proxy: str) -> None:
         await self._rate_limiter.acquire(
@@ -1433,10 +1538,15 @@ async def _process_creator(
                 },
             )
         else:
-            await fm.write_file(
-                _creator_filename(creator.username),
-                creator.to_dict(),
-            )
+            try:
+                await fm.write_file(
+                    _creator_filename(creator.username),
+                    creator.to_dict(),
+                )
+            except OSError as exc:
+                raise TikTokLocalError(
+                    f'local file write failed: {type(exc).__name__}',
+                ) from exc
             METRIC_SCRAPE_RECORDS_WRITTEN.labels(
                 platform=PLATFORM,
                 scraper=SCRAPER_LABEL,
