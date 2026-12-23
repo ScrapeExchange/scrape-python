@@ -5,7 +5,13 @@ Runs independent seed cohorts through the creator profile page (http
 and browser fetch modes) and the video detail call, then reports per
 endpoint, mode and proxy country: calls, usable results, valid-empty
 pages, unavailable seeds, duplicates, mean and p95 attempts, p95
-latency, mean bytes and requests per usable item. Later scraper
+latency, mean bytes and requests per usable item.
+
+Endpoints: ``user_detail`` (a parsed creator profile, any video
+count), ``user_videos`` (video refs from the profile; browser mode
+only) and ``video`` (video detail). Bytes are reported separately as
+``mean_body_bytes`` (raw HTTP body) and ``mean_parsed_bytes`` (size of
+the serialized parsed record, where the body size is not exposed). Later scraper
 changes are judged against these numbers.
 
 Configuration comes from environment variables, a .env file or the
@@ -156,12 +162,24 @@ class BenchSettings(TikTokScraperSettings):
 class EmptyBodyError(RuntimeError):
     '''TikTok answered with an empty body (a soft block).'''
 
+    #: True when the profile itself was fetched and parsed.
+    profile_ok: bool = False
+
+
+class MissingVideoListError(EmptyBodyError):
+    '''Profile parsed, but TikTok withheld a non-empty video list.'''
+
+    profile_ok: bool = True
+
 
 @dataclass
 class FetchResult:
     '''What one successful fetch returned.'''
     n_bytes: int
     items: int
+    bytes_kind: str = 'body'
+    reported_videos: int | None = None
+    private: bool = False
 
 
 @dataclass
@@ -172,6 +190,8 @@ class SeedRecord:
     attempts: int
     latencies: list[float] = field(default_factory=list)
     bytes_list: list[int] = field(default_factory=list)
+    bytes_kind: str = 'body'
+    profile_ok: bool = False
     proxy_country: str = UNKNOWN_COUNTRY
 
 
@@ -191,7 +211,8 @@ class Stats:
     mean_attempts: float = 0.0
     p95_attempts: float = 0.0
     p95_latency: float = 0.0
-    mean_bytes: float = 0.0
+    mean_body_bytes: float | None = None
+    mean_parsed_bytes: float | None = None
     requests_per_usable: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
@@ -203,13 +224,20 @@ CloseFn = Callable[[], Awaitable[None]]
 
 
 def classify_attempt(
-    result: FetchResult | None, exc: BaseException | None,
+    result: FetchResult | None,
+    exc: BaseException | None,
+    endpoint: str = 'video',
 ) -> str:
     '''
     Classify one attempt. The single replaceable hook: a later task
     can swap in per-endpoint validators. Returns usable, valid_empty,
     soft_block, or a ``classify_tiktok_error`` reason
     (unavailable, rate_limit, auth, signing, transient, other).
+
+    For ``user_detail`` any parsed profile is usable. For
+    ``user_videos`` a profile with refs is usable, one reporting no
+    videos (or private) is valid_empty, and one that reports videos
+    but yields no refs is a soft block.
     '''
     if exc is not None:
         if isinstance(exc, EmptyBodyError):
@@ -217,7 +245,15 @@ def classify_attempt(
         return classify_tiktok_error(exc)
     if result is None or result.n_bytes <= 0:
         return 'soft_block'
-    return 'usable' if result.items > 0 else 'valid_empty'
+    if endpoint == 'user_detail':
+        return 'usable'
+    if result.items > 0:
+        return 'usable'
+    if endpoint == 'user_videos' and not (
+        result.private or result.reported_videos == 0
+    ):
+        return 'soft_block'
+    return 'valid_empty'
 
 
 def _p95(values: list[float]) -> float:
@@ -276,6 +312,7 @@ async def run_cohort(
                 _label(proxy), UNKNOWN_COUNTRY,
             )
             record.attempts += 1
+            record.profile_ok = False
             started: float = time.monotonic()
             result: FetchResult | None = None
             error: BaseException | None = None
@@ -286,7 +323,13 @@ async def run_cohort(
             record.latencies.append(time.monotonic() - started)
             if result is not None:
                 record.bytes_list.append(result.n_bytes)
-            verdict: str = classify_attempt(result, error)
+                record.bytes_kind = result.bytes_kind
+                record.profile_ok = result.n_bytes > 0
+            elif error is not None:
+                record.profile_ok = bool(
+                    getattr(error, 'profile_ok', False),
+                )
+            verdict: str = classify_attempt(result, error, endpoint)
             if verdict in ('usable', 'valid_empty', 'unavailable'):
                 record.outcome = verdict
                 break
@@ -295,6 +338,23 @@ async def run_cohort(
         first[seed] = record
         records.append(record)
     return records
+
+
+def derive_user_detail(records: list[SeedRecord]) -> list[SeedRecord]:
+    '''
+    Re-read the records of a ``user_videos`` run as ``user_detail``:
+    a seed whose profile was fetched and parsed is usable whatever
+    its video list did; unavailable seeds stay unavailable.
+    '''
+    out: list[SeedRecord] = []
+    for rec in records:
+        copy: SeedRecord = SeedRecord(**asdict(rec))
+        if rec.outcome in ('usable', 'valid_empty') or (
+            rec.outcome == 'failed' and rec.profile_ok
+        ):
+            copy.outcome = 'usable'
+        out.append(copy)
+    return out
 
 
 def summarize(
@@ -329,9 +389,16 @@ def summarize(
         stats.p95_latency = _p95(
             [x for r in fetched for x in r.latencies],
         )
-        sizes: list[int] = [x for r in fetched for x in r.bytes_list]
-        if sizes:
-            stats.mean_bytes = sum(sizes) / len(sizes)
+        for kind in ('body', 'parsed'):
+            sizes: list[int] = [
+                x for r in fetched if r.bytes_kind == kind
+                for x in r.bytes_list
+            ]
+            if sizes:
+                setattr(
+                    stats, f'mean_{kind}_bytes',
+                    sum(sizes) / len(sizes),
+                )
         if stats.usable:
             stats.requests_per_usable = stats.calls / stats.usable
         out.append(stats)
@@ -345,7 +412,8 @@ _COLUMNS: list[tuple[str, str]] = [
     ('unavailable', 'unavail'), ('failed', 'failed'),
     ('duplicates', 'dups'), ('mean_attempts', 'att_mean'),
     ('p95_attempts', 'att_p95'), ('p95_latency', 'lat_p95_s'),
-    ('mean_bytes', 'bytes_mean'),
+    ('mean_body_bytes', 'body_bytes'),
+    ('mean_parsed_bytes', 'parsed_bytes'),
     ('requests_per_usable', 'req/usable'),
 ]
 
@@ -403,7 +471,8 @@ async def _http_fetch_factory(
             cs._rehydration_user_detail(html), seed,
         )
         return FetchResult(
-            len(html.encode()), 1 if creator.video_count > 0 else 0,
+            len(html.encode()), 1,
+            reported_videos=creator.video_count,
         )
 
     return fetch, fetcher.close
@@ -443,13 +512,20 @@ async def _browser_fetch_factory(
     fetcher: cs.BrowserCreatorFetcher = cs.BrowserCreatorFetcher(pool)
 
     async def fetch(proxy: str, seed: str) -> FetchResult:
-        creator: Any = await fetcher.scrape(
-            proxy, seed, settings,  # type: ignore[arg-type]
-        )
+        try:
+            creator: Any = await fetcher.scrape(
+                proxy, seed, settings,  # type: ignore[arg-type]
+            )
+        except cs.TikTokVideoListResponseError as exc:
+            raise MissingVideoListError(str(exc)) from exc
         # Bytes are the size of the parsed record, not of the
         # network transfer; the browser does not expose that.
         size: int = len(json.dumps(creator.to_dict()).encode())
-        return FetchResult(size, len(creator.videos or []))
+        return FetchResult(
+            size, len(creator.videos or []), bytes_kind='parsed',
+            reported_videos=creator.video_count,
+            private=bool(creator.private_account),
+        )
 
     async def close() -> None:
         await fetcher.close()
@@ -471,7 +547,10 @@ async def _video_fetch_factory(
             payload: dict = await vs._fetch_video_payload(api, seed)
         if not payload:
             raise EmptyBodyError('empty response body')
-        return FetchResult(len(json.dumps(payload).encode()), 1)
+        return FetchResult(
+            len(json.dumps(payload).encode()), 1,
+            bytes_kind='parsed',
+        )
 
     async def close() -> None:
         await pool.shutdown()
@@ -487,9 +566,9 @@ async def run_bench(settings: BenchSettings) -> list[Stats]:
     if unknown:
         raise ValueError(f'unknown bench mode(s): {unknown}')
     plan: dict[str, tuple[str, str, Callable[..., Any], list[str]]] = {
-        'http': ('creator', 'http', _http_fetch_factory,
+        'http': ('user_detail', 'http', _http_fetch_factory,
                  settings.creator_seed_list),
-        'browser': ('creator', 'browser', _browser_fetch_factory,
+        'browser': ('user_videos', 'browser', _browser_fetch_factory,
                     settings.creator_seed_list),
         'video': ('video', 'detail', _video_fetch_factory,
                   settings.video_seed_list),
@@ -521,12 +600,28 @@ async def run_bench(settings: BenchSettings) -> list[Stats]:
         finally:
             await close()
         all_stats.extend(summarize(endpoint, mode, records))
+        if endpoint == 'user_videos':
+            all_stats.extend(summarize(
+                'user_detail', mode, derive_user_detail(records),
+            ))
     return all_stats
+
+
+def load_settings() -> BenchSettings:
+    '''Load settings; exit 2 with a one-line error on bad proxies.'''
+    try:
+        return BenchSettings()
+    except (FileNotFoundError, OSError) as exc:
+        print(
+            f'error: cannot load proxies from PROXY_FILES: {exc}',
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
 
 def main() -> None:
     '''Entry point: run the benchmark, print the table, write JSON.'''
-    settings: BenchSettings = BenchSettings()
+    settings: BenchSettings = load_settings()
     try:
         stats: list[Stats] = asyncio.run(run_bench(settings))
     except ValueError as exc:

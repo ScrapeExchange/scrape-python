@@ -16,7 +16,10 @@ from tools.tt_endpoint_bench import (
     BenchSettings,
     EmptyBodyError,
     FetchResult,
+    MissingVideoListError,
     classify_attempt,
+    derive_user_detail,
+    load_settings,
     format_table,
     run_cohort,
     summarize,
@@ -43,7 +46,8 @@ def _run(seeds, script, **kw):
         return step
 
     return asyncio.run(run_cohort(
-        endpoint='creator', mode='http', seeds=seeds,
+        endpoint=kw.get('endpoint', 'creator'), mode='http',
+        seeds=seeds,
         fetch=fetch, proxies=PROXIES, countries=COUNTRIES,
         max_attempts=kw.get('max_attempts', 4),
         min_seeds=kw.get('min_seeds', 1),
@@ -85,6 +89,68 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(
             classify_attempt(None, RuntimeError('zzz')), 'other',
         )
+
+
+class TestCreatorEndpoints(unittest.TestCase):
+
+    def test_zero_video_creator_http_is_usable_user_detail(
+        self,
+    ) -> None:
+        self.assertEqual(
+            classify_attempt(
+                FetchResult(500, 1, reported_videos=0), None,
+                'user_detail',
+            ),
+            'usable',
+        )
+
+    def test_user_videos_classification(self) -> None:
+        self.assertEqual(classify_attempt(
+            FetchResult(5, 3, 'parsed', 3), None, 'user_videos',
+        ), 'usable')
+        self.assertEqual(classify_attempt(
+            FetchResult(5, 0, 'parsed', 0), None, 'user_videos',
+        ), 'valid_empty')
+        self.assertEqual(classify_attempt(
+            FetchResult(5, 0, 'parsed', 9, True), None,
+            'user_videos',
+        ), 'valid_empty')
+        self.assertEqual(classify_attempt(
+            FetchResult(5, 0, 'parsed', 9), None, 'user_videos',
+        ), 'soft_block')
+
+    def test_browser_zero_refs_with_videos_is_failure(self) -> None:
+        records, calls = _run(
+            ['a'],
+            {'a': [FetchResult(5, 0, 'parsed', 9)]},
+            endpoint='user_videos', max_attempts=2,
+        )
+        self.assertEqual(calls['a'], 2)
+        self.assertEqual(records[0].outcome, 'failed')
+        stats = summarize('user_videos', 'browser', records)[0]
+        self.assertEqual(stats.failed, 1)
+        self.assertEqual(stats.valid_empty, 0)
+        # The profile itself parsed, so user_detail is still usable.
+        detail = summarize(
+            'user_detail', 'browser', derive_user_detail(records),
+        )[0]
+        self.assertEqual(detail.usable, 1)
+
+    def test_missing_list_error_keeps_profile_ok(self) -> None:
+        records, _ = _run(
+            ['a'], {'a': [MissingVideoListError('x')]},
+            endpoint='user_videos', max_attempts=1,
+        )
+        self.assertEqual(records[0].outcome, 'failed')
+        self.assertTrue(records[0].profile_ok)
+
+    def test_bytes_kinds_not_mixed(self) -> None:
+        records, _ = _run(
+            ['a'], {'a': [FetchResult(40, 1, 'parsed')]},
+        )
+        stats = summarize('creator', 'http', records)[0]
+        self.assertEqual(stats.mean_parsed_bytes, 40.0)
+        self.assertIsNone(stats.mean_body_bytes)
 
 
 class TestRunCohort(unittest.TestCase):
@@ -183,7 +249,7 @@ class TestRunCohort(unittest.TestCase):
                 countries=COUNTRIES, max_attempts=4, min_seeds=1,
             )
         stats = summarize('video', 'detail', asyncio.run(go()))[0]
-        self.assertEqual(stats.mean_bytes, 250.0)
+        self.assertEqual(stats.mean_body_bytes, 250.0)
         self.assertEqual(stats.p95_attempts, 1.0)
 
 
@@ -205,6 +271,19 @@ class TestSettings(unittest.TestCase):
             s.bench_mode_list, ['http', 'browser', 'video'],
         )
         self.assertEqual(s.creator_seed_list, ['a', 'b'])
+
+    def test_bad_proxy_file_exits_2(self) -> None:
+        env = {'PROXY_FILES': '/nonexistent/none.lst'}
+        with mock.patch.dict('os.environ', env), \
+                mock.patch('sys.stderr') as err:
+            with self.assertRaises(SystemExit) as ctx:
+                load_settings()
+        self.assertEqual(ctx.exception.code, 2)
+        written: str = ''.join(
+            c.args[0] for c in err.write.call_args_list
+        )
+        self.assertIn('PROXY_FILES', written)
+        self.assertNotIn('Traceback', written)
 
     def test_countries_parse(self) -> None:
         s: BenchSettings = BenchSettings(
