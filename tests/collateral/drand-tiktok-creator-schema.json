@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://scrape.exchange/schemas/drand-tiktok-creator-0.0.1",
+  "$id": "https://scrape.exchange/schemas/drand-tiktok-creator-0.0.2",
   "title": "TikTok Creator Metadata",
   "description": "Every field tt_creator_scrape.py writes for a scraped TikTok creator/profile (TikTokCreator.to_dict()). Null-valued optional fields are omitted from the record (exclude_none); the always-present fields are listed in `required`.",
   "type": "object",
@@ -26,6 +26,19 @@
     "signature": {
       "type": ["string", "null"],
       "description": "Profile bio/signature text. Omitted when absent."
+    },
+    "bio_link": {
+      "type": ["string", "null"],
+      "format": "uri",
+      "description": "Link shown in the creator's profile bio."
+    },
+    "commerce_user": {
+      "type": ["boolean", "null"],
+      "description": "Whether TikTok marks the creator as a commerce user."
+    },
+    "tt_seller": {
+      "type": ["boolean", "null"],
+      "description": "Whether TikTok marks the creator as a seller."
     },
     "avatar_thumbnail": {
       "type": "string",

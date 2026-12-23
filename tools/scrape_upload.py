@@ -320,7 +320,7 @@ ASSET_DESCRIPTORS: dict[tuple[str, str], AssetDescriptor] = {
         entity='creator',
         prefixes=(TIKTOK_CREATOR_PREFIX,),
         schema_owner='drand',
-        schema_version='0.0.1',
+        schema_version='0.0.2',
         filename_prefix='tiktok-creators',
         load_record=_tiktok_creator_record,
     ),
