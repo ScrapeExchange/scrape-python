@@ -52,6 +52,7 @@ def _settings(**overrides: object) -> MagicMock:
     settings.video_transient_backoff_seconds = overrides.get(
         'video_transient_backoff_seconds', 0,
     )
+    settings.video_rate_limit_defer_enabled = False
     settings.video_concurrency = overrides.get('video_concurrency', 0)
     settings.video_max_browsers = overrides.get('video_max_browsers', 12)
     settings.video_queue_batch = overrides.get('video_queue_batch', 50)

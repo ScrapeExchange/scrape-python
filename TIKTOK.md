@@ -285,6 +285,16 @@ retried up to `TIKTOK_VIDEO_TRANSIENT_MAX_ATTEMPTS`, with
 `TIKTOK_VIDEO_TRANSIENT_BACKOFF_SECONDS` between attempts. Exhausted
 transients are marked `FAILED`.
 
+With `TIKTOK_VIDEO_RATE_LIMIT_DEFER_ENABLED=true` (default false) a
+`rate_limit` video is not retried on the same proxy. It is never marked
+`FAILED` for rate limiting; the deferrals are counted in
+`tiktok_video_rate_limit_deferrals_total{backend}`. On backlog-server
+the claim is left alone and the video comes back, possibly on another
+worker, when its lease expires. On a Redis queue each worker holds the
+id and returns it to the queue after
+`TIKTOK_VIDEO_RATE_LIMIT_DEFER_SECONDS` (default 1800, randomised by up
+to 20 percent); ids still held at shutdown are returned immediately.
+
 `unavailable` videos are marked `UNAVAILABLE` and are not retried.
 Other non-transient failures are marked `FAILED` immediately.
 

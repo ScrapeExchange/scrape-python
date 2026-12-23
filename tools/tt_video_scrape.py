@@ -24,6 +24,8 @@ import os
 import re
 import resource
 import sys
+import heapq
+import time
 from typing import Annotated, Any, Awaitable, Callable, TypeVar
 
 from pydantic import AliasChoices, Field, field_validator
@@ -40,7 +42,9 @@ from scrape_exchange.scraper_metrics import (
     METRIC_SCRAPE_RECORDS_WRITTEN,
     METRIC_SCRAPE_RETRIES,
     METRIC_SCRAPES_COMPLETED,
+    METRIC_VIDEO_RATE_LIMIT_DEFERRALS,
 )
+from scrape_exchange.retry_jitter import jittered_retry_delay
 from scrape_exchange.wait_tracking import ScrapeTimer
 from scrape_exchange.scraper_runner import (
     ScraperRunContext,
@@ -225,6 +229,35 @@ class VideoSettings(TikTokScraperSettings):
             'TIKTOK_SESSION_PROBE_ENABLED to test each new browser '
             'session by fetching the video page. A video that is gone '
             'is skipped for the next one; list two or three.'
+        ),
+    )
+
+    video_rate_limit_defer_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            'TIKTOK_VIDEO_RATE_LIMIT_DEFER_ENABLED',
+            'video_rate_limit_defer_enabled',
+        ),
+        description=(
+            'When true, a video that TikTok rate-limits is given back '
+            'to the queue so any worker and proxy can retry it later, '
+            'instead of being retried at once on the same proxy. It '
+            'is never marked FAILED for rate limiting. When false, '
+            'rate-limited videos are retried in place like other '
+            'transient failures.'
+        ),
+    )
+    video_rate_limit_defer_seconds: int = Field(
+        default=1800,
+        validation_alias=AliasChoices(
+            'TIKTOK_VIDEO_RATE_LIMIT_DEFER_SECONDS',
+            'video_rate_limit_defer_seconds',
+        ),
+        description=(
+            'With a Redis video queue and deferral enabled, seconds '
+            '(randomised by up to 20 percent) before a rate-limited '
+            'video goes back to the queue. Not used with '
+            'backlog-server, where the lease timeout decides.'
         ),
     )
 
@@ -421,6 +454,64 @@ _UNAVAILABLE_REASONS: frozenset[str] = frozenset({
 })
 
 
+_DEFER_JITTER_FRACTION: float = 0.2
+_DEFER_POLL_SECONDS: float = 30.0
+
+
+class RateLimitDeferrer:
+    '''Per-worker heap of rate-limited video ids on a queue without
+    leases (Redis). Ids go back to the queue once their jittered due
+    time has passed, so another worker can take them. Ids held when
+    the worker stops are returned at once by :meth:`drain`.'''
+
+    def __init__(
+        self,
+        queue: VideoScrapeQueue,
+        defer_seconds: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._queue: VideoScrapeQueue = queue
+        self._defer_seconds: float = defer_seconds
+        self._clock: Callable[[], float] = clock
+        self._heap: list[tuple[float, str]] = []
+
+    def held(self) -> int:
+        return len(self._heap)
+
+    def defer(self, video_ref: str) -> None:
+        delay: float = jittered_retry_delay(
+            self._defer_seconds, _DEFER_JITTER_FRACTION,
+        )
+        heapq.heappush(self._heap, (self._clock() + delay, video_ref))
+
+    async def _return(self, video_ref: str) -> None:
+        try:
+            await self._queue.return_to_queue(video_ref)
+        except Exception:
+            _LOGGER.warning(
+                'Returning deferred video to queue failed',
+                extra={'video_ref': video_ref},
+                exc_info=True,
+            )
+
+    async def release_due(self) -> None:
+        now: float = self._clock()
+        while self._heap and self._heap[0][0] <= now:
+            _, video_ref = heapq.heappop(self._heap)
+            await self._return(video_ref)
+
+    async def run(self) -> None:
+        while True:
+            await self.release_due()
+            await asyncio.sleep(_DEFER_POLL_SECONDS)
+
+    async def drain(self) -> None:
+        while self._heap:
+            _, video_ref = heapq.heappop(self._heap)
+            await self._return(video_ref)
+
+
 async def _scrape_one_queued(
     video_ref: str,
     *,
@@ -429,6 +520,7 @@ async def _scrape_one_queued(
     pool: TikTokSessionPool,
     proxy: str,
     fm: AssetFileManagement,
+    deferrer: RateLimitDeferrer | None = None,
 ) -> None:
     attempts_left: int = settings.video_transient_max_attempts
     last_reason: str = 'other'
@@ -475,6 +567,24 @@ async def _scrape_one_queued(
                     state=VideoState.UNAVAILABLE,
                     last_error=reason,
                 )
+                return
+            if (
+                reason == 'rate_limit'
+                and settings.video_rate_limit_defer_enabled is True
+            ):
+                # Do not retry on this blocked proxy. With leases the
+                # claim just expires; otherwise hold the id for later.
+                if queue.has_leases:
+                    backend: str = 'backlog'
+                elif deferrer is not None:
+                    backend = 'redis'
+                    deferrer.defer(video_ref)
+                else:
+                    await queue.return_to_queue(video_ref)
+                    backend = 'redis'
+                METRIC_VIDEO_RATE_LIMIT_DEFERRALS.labels(
+                    backend=backend,
+                ).inc()
                 return
             if reason in _TRANSIENT_REASONS:
                 attempts_left -= 1
@@ -549,6 +659,14 @@ async def _queue_driven_loop(
 ) -> None:
     if concurrency < 1:
         raise ValueError('concurrency must be >= 1')
+    deferrer: RateLimitDeferrer | None = None
+    if (
+        settings.video_rate_limit_defer_enabled is True
+        and not queue.has_leases
+    ):
+        deferrer = RateLimitDeferrer(
+            queue, settings.video_rate_limit_defer_seconds,
+        )
     inflight: asyncio.Queue[str] = asyncio.Queue(
         maxsize=max(settings.video_queue_batch, concurrency),
     )
@@ -581,6 +699,7 @@ async def _queue_driven_loop(
                     pool=pool,
                     proxy=proxy,
                     fm=fm,
+                    deferrer=deferrer,
                 )
             except Exception:
                 _LOGGER.exception(
@@ -602,12 +721,20 @@ async def _queue_driven_loop(
             for i in range(concurrency)
         ],
     ]
+    if deferrer is not None:
+        tasks.append(
+            asyncio.create_task(
+                deferrer.run(), name='tiktok-video-deferred-returns',
+            ),
+        )
     try:
         await asyncio.gather(*tasks)
     finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if deferrer is not None:
+            await deferrer.drain()
 
 
 async def _publish_video_queue_sizes(
