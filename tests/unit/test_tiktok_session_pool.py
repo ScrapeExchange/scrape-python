@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import tempfile
 import unittest
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from scrape_exchange.tiktok.tiktok_rate_limiter import (
@@ -21,7 +22,10 @@ from scrape_exchange.browser_memory import BrowserMemory
 from scrape_exchange.tiktok.tiktok_metrics import (
     BROWSER_MEMORY_BYTES,
     BROWSER_PROCESSES,
+    SESSION_PROBE_ALL_FAILED,
+    SESSION_PROBE_TOTAL,
 )
+from scrape_exchange.tiktok.tiktok_session_probe import ProbeOutcome
 from scrape_exchange.tiktok.tiktok_session_pool import (
     DIRECT_SESSION_PROXY,
     FIREFOX_MEMORY_PREFS,
@@ -179,6 +183,19 @@ class TestAwaitWithWatchdog(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(
             watchdog.touch_work.call_count, 2,
         )
+
+    async def test_awaitable_timeout_error_propagates(self) -> None:
+        '''A TimeoutError raised by the awaited operation itself is
+        not mistaken for the polling interval expiring.'''
+
+        async def _times_out() -> None:
+            raise TimeoutError('operation timed out')
+
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(
+                _await_with_watchdog(_times_out(), interval_seconds=0.01),
+                timeout=2,
+            )
 
 
 class TestBootstrap(unittest.IsolatedAsyncioTestCase):
@@ -922,6 +939,402 @@ class TestRefresh(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         apis[0].get_session_cookies.assert_awaited()
+
+
+def _probe_count(phase: str, outcome: str) -> float:
+    return SESSION_PROBE_TOTAL.labels(
+        scraper='test', phase=phase, outcome=outcome,
+    )._value.get()
+
+
+def _all_failed_gauge() -> float:
+    return SESSION_PROBE_ALL_FAILED.labels(
+        scraper='test', worker_id='0',
+    )._value.get()
+
+
+def _probe_by_api(
+    outcomes: dict[int, ProbeOutcome],
+) -> AsyncMock:
+    '''A probe that answers per api object (keyed by ``id(api)``);
+    apis not listed pass.'''
+
+    async def _probe(api: Any) -> ProbeOutcome:
+        return outcomes.get(id(api), ProbeOutcome.OK)
+
+    return AsyncMock(side_effect=_probe)
+
+
+class TestSessionProbe(unittest.IsolatedAsyncioTestCase):
+    '''The pool probes each new session before it serves work.'''
+
+    _P1: str = 'http://p1.example:8080'
+    _P2: str = 'http://p2.example:8080'
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_dir: str = self._tmp.name
+        TikTokRateLimiter.reset()
+        self.rl: TikTokRateLimiter = TikTokRateLimiter()
+        self.rl.acquire = AsyncMock()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+        TikTokRateLimiter.reset()
+
+    def _pool(
+        self,
+        proxies: list[str],
+        probe: Any,
+        timeout: float = 60.0,
+        max_age: float = 0.0,
+    ) -> TikTokSessionPool:
+        return TikTokSessionPool(
+            proxies=proxies,
+            state_dir=self.state_dir,
+            ms_token_ttl_seconds=3600,
+            rate_limiter=self.rl,
+            scraper_label='test',
+            api_call_type=TikTokCallType.CREATOR_API,
+            browser_max_age_seconds=max_age,
+            probe=probe,
+            probe_timeout_seconds=timeout,
+        )
+
+    async def test_probe_ok_adds_session(self) -> None:
+        api: MagicMock = _make_api(token='GOOD')
+        probe: AsyncMock = _probe_by_api({})
+        before: float = _probe_count('bootstrap', 'ok')
+        with _patch_camoufox([api]):
+            pool = self._pool([self._P1], probe)
+            await pool.bootstrap()
+        self.assertEqual(pool.ready_proxies(), [self._P1])
+        probe.assert_awaited_once_with(api)
+        self.assertEqual(_probe_count('bootstrap', 'ok'), before + 1)
+        self.assertEqual(pool._jar.get(_proxy_key(self._P1)).ms_token,
+                         'GOOD')
+        self.assertEqual(_all_failed_gauge(), 0)
+
+    async def test_probe_uses_probe_metrics_label(self) -> None:
+        api: MagicMock = _make_api()
+        seen: list[str] = []
+
+        async def _probe(probed: Any) -> ProbeOutcome:
+            seen.append(probed.set_metrics_context.call_args.args[0])
+            return ProbeOutcome.OK
+
+        with _patch_camoufox([api]):
+            pool = self._pool([self._P1], AsyncMock(side_effect=_probe))
+            await pool.bootstrap()
+        self.assertEqual(seen, ['test_probe'])
+        self.assertEqual(
+            api.set_metrics_context.call_args.args, ('test', '0'),
+        )
+
+    async def test_probe_failure_excludes_proxy(self) -> None:
+        good: MagicMock = _make_api(token='GOOD')
+        bad: MagicMock = _make_api(token='BURNED')
+        probe: AsyncMock = _probe_by_api({id(bad): ProbeOutcome.FAILED})
+        before: float = _probe_count('bootstrap', 'failed')
+        with _patch_camoufox([good, bad]):
+            pool = self._pool([self._P1, self._P2], probe)
+            await pool.bootstrap()
+        self.assertEqual(pool.ready_proxies(), [self._P1])
+        self.assertEqual(pool.failed_proxies(), [self._P2])
+        bad.close_sessions.assert_awaited()
+        good.close_sessions.assert_not_awaited()
+        self.assertIsNone(pool._jar.get(_proxy_key(self._P2)))
+        reopened = TikTokSessionJar(self.state_dir, ttl_seconds=3600)
+        self.assertIsNone(reopened.get(_proxy_key(self._P2)))
+        self.assertEqual(
+            _probe_count('bootstrap', 'failed'), before + 1,
+        )
+        self.assertEqual(_all_failed_gauge(), 0)
+
+    async def test_failed_probe_keeps_previous_stored_token(self) -> None:
+        jar = TikTokSessionJar(self.state_dir, ttl_seconds=3600)
+        jar.set_token(_proxy_key(self._P2), 'STORED')
+        jar.flush()
+        good: MagicMock = _make_api()
+        bad: MagicMock = _make_api(token='ROTATED')
+        probe: AsyncMock = _probe_by_api({id(bad): ProbeOutcome.FAILED})
+        with _patch_camoufox([good, bad]):
+            pool = self._pool([self._P1, self._P2], probe)
+            await pool.bootstrap()
+        reopened = TikTokSessionJar(self.state_dir, ttl_seconds=3600)
+        self.assertEqual(
+            reopened.get(_proxy_key(self._P2)).ms_token, 'STORED',
+        )
+
+    async def test_failed_sessions_held_until_every_proxy_tried(
+        self,
+    ) -> None:
+        bad: MagicMock = _make_api()
+        good: MagicMock = _make_api()
+        closed_before_second: list[bool] = []
+
+        async def _probe(api: Any) -> ProbeOutcome:
+            if api is bad:
+                return ProbeOutcome.FAILED
+            closed_before_second.append(bad.close_sessions.await_count > 0)
+            return ProbeOutcome.OK
+
+        with _patch_camoufox([bad, good]):
+            pool = self._pool(
+                [self._P1, self._P2], AsyncMock(side_effect=_probe),
+            )
+            await pool.bootstrap()
+        self.assertEqual(closed_before_second, [False])
+        bad.close_sessions.assert_awaited()
+        self.assertEqual(pool.ready_proxies(), [self._P2])
+
+    async def test_held_session_keeps_shared_driver(self) -> None:
+        '''A held session still uses the worker's Playwright driver, so
+        the next launch must not restart it.'''
+        first: MagicMock = _make_api()
+        second: MagicMock = _make_api()
+        with _patch_camoufox([first, second]):
+            pool = self._pool(
+                [self._P1, self._P2],
+                AsyncMock(return_value=ProbeOutcome.FAILED),
+            )
+            await pool.bootstrap()
+        driver = first.create_sessions.call_args.kwargs['playwright']
+        self.assertIs(
+            second.create_sessions.call_args.kwargs['playwright'], driver,
+        )
+        driver.stop.assert_not_awaited()
+        self.assertEqual(
+            sorted(pool.ready_proxies()), [self._P1, self._P2],
+        )
+
+    async def test_all_proxies_failed_admits_all_and_sets_gauge(
+        self,
+    ) -> None:
+        apis: list = [_make_api(token='A'), _make_api(token='B')]
+        probe: AsyncMock = AsyncMock(return_value=ProbeOutcome.FAILED)
+        with _patch_camoufox(apis), patch(
+            'scrape_exchange.tiktok.tiktok_session_pool._LOGGER',
+        ) as logger:
+            pool = self._pool([self._P1, self._P2], probe)
+            await pool.bootstrap()
+        self.assertEqual(
+            sorted(pool.ready_proxies()), [self._P1, self._P2],
+        )
+        self.assertEqual(pool.failed_proxies(), [])
+        for api in apis:
+            api.close_sessions.assert_not_awaited()
+        self.assertEqual(_all_failed_gauge(), 1)
+        logger.error.assert_called()
+        self.assertEqual(pool._jar.get(_proxy_key(self._P1)).ms_token, 'A')
+
+    async def test_all_failed_gauge_resets_on_next_bootstrap(
+        self,
+    ) -> None:
+        with _patch_camoufox([_make_api()]):
+            await self._pool(
+                [self._P1], AsyncMock(return_value=ProbeOutcome.FAILED),
+            ).bootstrap()
+        self.assertEqual(_all_failed_gauge(), 1)
+        with _patch_camoufox([_make_api()]):
+            await self._pool(
+                [self._P1], AsyncMock(return_value=ProbeOutcome.OK),
+            ).bootstrap()
+        self.assertEqual(_all_failed_gauge(), 0)
+
+    async def test_all_targets_gone_admits_and_logs(self) -> None:
+        api: MagicMock = _make_api()
+        probe: AsyncMock = AsyncMock(
+            return_value=ProbeOutcome.TARGET_GONE,
+        )
+        before: float = _probe_count('bootstrap', 'target_gone')
+        with _patch_camoufox([api]), patch(
+            'scrape_exchange.tiktok.tiktok_session_pool._LOGGER',
+        ) as logger:
+            pool = self._pool([self._P1], probe)
+            await pool.bootstrap()
+        self.assertEqual(pool.ready_proxies(), [self._P1])
+        logger.error.assert_called_once()
+        self.assertIn('probe', logger.error.call_args.args[0])
+        self.assertEqual(
+            _probe_count('bootstrap', 'target_gone'), before + 1,
+        )
+        self.assertEqual(_all_failed_gauge(), 0)
+
+    async def test_probe_timeout_bounded(self) -> None:
+        good: MagicMock = _make_api()
+        hung: MagicMock = _make_api()
+
+        async def _probe(api: Any) -> ProbeOutcome:
+            if api is hung:
+                await asyncio.Event().wait()
+            return ProbeOutcome.OK
+
+        with _patch_camoufox([good, hung]):
+            pool = self._pool(
+                [self._P1, self._P2],
+                AsyncMock(side_effect=_probe),
+                timeout=0.05,
+            )
+            await asyncio.wait_for(pool.bootstrap(), timeout=5)
+        self.assertEqual(pool.ready_proxies(), [self._P1])
+        self.assertEqual(pool.failed_proxies(), [self._P2])
+        hung.close_sessions.assert_awaited()
+
+    async def test_probe_exception_counts_as_failed(self) -> None:
+        good: MagicMock = _make_api()
+        broken: MagicMock = _make_api()
+
+        async def _probe(api: Any) -> ProbeOutcome:
+            if api is broken:
+                raise RuntimeError('probe bug')
+            return ProbeOutcome.OK
+
+        with _patch_camoufox([good, broken]):
+            pool = self._pool(
+                [self._P1, self._P2], AsyncMock(side_effect=_probe),
+            )
+            await pool.bootstrap()
+        self.assertEqual(pool.failed_proxies(), [self._P2])
+
+    async def test_cancel_during_probe_closes_browser(self) -> None:
+        held: MagicMock = _make_api()
+        probing: MagicMock = _make_api()
+        started: asyncio.Event = asyncio.Event()
+
+        async def _probe(api: Any) -> ProbeOutcome:
+            if api is held:
+                return ProbeOutcome.FAILED
+            started.set()
+            await asyncio.Event().wait()
+            return ProbeOutcome.OK
+
+        with _patch_camoufox([held, probing]):
+            pool = self._pool(
+                [self._P1, self._P2], AsyncMock(side_effect=_probe),
+            )
+            task: asyncio.Task = asyncio.create_task(pool.bootstrap())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        probing.close_sessions.assert_awaited()
+        held.close_sessions.assert_awaited()
+        self.assertEqual(pool.ready_proxies(), [])
+        self.assertIsNone(pool._jar.get(_proxy_key(self._P2)))
+
+    async def test_disabled_skips_probe(self) -> None:
+        api: MagicMock = _make_api()
+        with _patch_camoufox([api]):
+            pool = self._pool([self._P1], None)
+            await pool.bootstrap()
+        self.assertEqual(pool.ready_proxies(), [self._P1])
+        self.assertEqual(_all_failed_gauge(), 0)
+
+    async def test_rebuild_probes_via_bootstrap_one(self) -> None:
+        first: MagicMock = _make_api(token='OLD')
+        second: MagicMock = _make_api(token='NEW')
+        other: MagicMock = _make_api()
+        probe: AsyncMock = _probe_by_api(
+            {id(second): ProbeOutcome.FAILED},
+        )
+        with _patch_camoufox([first, other, second]):
+            pool = self._pool([self._P1, self._P2], probe)
+            await pool.bootstrap()
+            rebuilt: bool = await pool.rebuild(self._P1)
+        self.assertFalse(rebuilt)
+        probe.assert_any_await(second)
+        self.assertNotIn(self._P1, pool.ready_proxies())
+        self.assertIn(self._P1, pool.failed_proxies())
+        second.close_sessions.assert_awaited()
+        self.assertIsNone(pool._jar.get(_proxy_key(self._P1)))
+
+    async def test_rebuild_failure_excludes_even_when_alone(
+        self,
+    ) -> None:
+        first: MagicMock = _make_api()
+        second: MagicMock = _make_api()
+        probe: AsyncMock = _probe_by_api(
+            {id(second): ProbeOutcome.FAILED},
+        )
+        with _patch_camoufox([first, second]):
+            pool = self._pool([self._P1], probe)
+            await pool.bootstrap()
+            self.assertFalse(await pool.rebuild(self._P1))
+        self.assertEqual(pool.ready_proxies(), [])
+        self.assertEqual(pool.failed_proxies(), [self._P1])
+
+    async def test_recycle_probes_new_browser(self) -> None:
+        old: MagicMock = _make_api(token='tok')
+        new: MagicMock = _make_api(token='tok2')
+        probe: AsyncMock = _probe_by_api({})
+        before: float = _probe_count('recycle', 'ok')
+        with _patch_camoufox([old, new]):
+            pool = self._pool([self._P1], probe, max_age=100)
+            await pool.bootstrap()
+            self.assertTrue(await pool._recycle(self._P1, 'age'))
+        probe.assert_any_await(new)
+        self.assertIs(pool._sessions[self._P1].api, new)
+        self.assertEqual(_probe_count('recycle', 'ok'), before + 1)
+        self.assertEqual(
+            pool._jar.get(_proxy_key(self._P1)).ms_token, 'tok2',
+        )
+
+    async def test_failed_recycle_keeps_old_browser_and_token(
+        self,
+    ) -> None:
+        old: MagicMock = _make_api(token='OLDTOK')
+        new: MagicMock = _make_api(token='NEWTOK')
+        probe: AsyncMock = _probe_by_api({id(new): ProbeOutcome.FAILED})
+        before: float = _probe_count('recycle', 'failed')
+        with _patch_camoufox([old, new]):
+            pool = self._pool([self._P1], probe, max_age=100)
+            await pool.bootstrap()
+            self.assertFalse(await pool._recycle(self._P1, 'age'))
+            # A later flush must not persist the failed session's token.
+            await pool.shutdown()
+        self.assertIs(pool._sessions[self._P1].api, old)
+        new.close_sessions.assert_awaited()
+        self.assertEqual(
+            pool._jar.get(_proxy_key(self._P1)).ms_token, 'OLDTOK',
+        )
+        reopened = TikTokSessionJar(self.state_dir, ttl_seconds=3600)
+        self.assertEqual(
+            reopened.get(_proxy_key(self._P1)).ms_token, 'OLDTOK',
+        )
+        self.assertEqual(pool.failed_proxies(), [])
+        self.assertEqual(_probe_count('recycle', 'failed'), before + 1)
+
+    async def test_cancel_during_recycle_probe_closes_new_browser(
+        self,
+    ) -> None:
+        old: MagicMock = _make_api(token='OLDTOK')
+        new: MagicMock = _make_api(token='NEWTOK')
+        started: asyncio.Event = asyncio.Event()
+
+        async def _probe(api: Any) -> ProbeOutcome:
+            if api is new:
+                started.set()
+                await asyncio.Event().wait()
+            return ProbeOutcome.OK
+
+        with _patch_camoufox([old, new]):
+            pool = self._pool(
+                [self._P1], AsyncMock(side_effect=_probe), max_age=100,
+            )
+            await pool.bootstrap()
+            task: asyncio.Task = asyncio.create_task(
+                pool._recycle(self._P1, 'age'),
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        new.close_sessions.assert_awaited()
+        self.assertIs(pool._sessions[self._P1].api, old)
+        self.assertEqual(
+            pool._jar.get(_proxy_key(self._P1)).ms_token, 'OLDTOK',
+        )
 
 
 class TestToPlaywrightProxy(unittest.TestCase):

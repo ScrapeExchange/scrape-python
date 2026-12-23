@@ -78,6 +78,34 @@ the resource types in `TIKTOK_SUPPRESS_RESOURCE_TYPES` (default
 process counts as `tiktok_browser_processes`, after bootstrap and on
 every `ms_token` refresh pass (Linux only).
 
+A browser that launched is not proof that TikTok will serve it: a
+soft-blocked session would join the pool and fail quietly. With
+`TIKTOK_SESSION_PROBE_ENABLED=true` (default off) the pool makes one
+real request with each new session before it serves work, at startup,
+on a rebuild and on a recycle. The creator scraper loads the profile
+page of the first username in `TIKTOK_CREATOR_SESSION_PROBE_USERNAMES`,
+the video scraper fetches the first id in
+`TIKTOK_VIDEO_SESSION_PROBE_IDS`, each with its normal fetch path.
+List two or three public creators or videos expected to stay online:
+a target that is gone is skipped for the next, and when every target
+is gone the session is admitted and an error asks for the list to be
+updated. A probe that has not answered within
+`TIKTOK_SESSION_PROBE_TIMEOUT_SECONDS` (default 60) fails.
+
+At startup a session that fails its probe stays open until every
+proxy has been tried. If any session passed, the failed ones are
+closed and their proxies excluded; if none passed, all are admitted
+and `tiktok_session_probe_all_failed` is set to 1, since the probe
+itself is then the likelier fault. A failed probe on a rebuild
+excludes that proxy; on a recycle the old browser and its `ms_token`
+stay in service. The token of a session that failed its probe is
+never stored. Probes are counted in
+`tiktok_session_probe_total{phase="bootstrap"|"recycle",
+outcome="ok"|"failed"|"target_gone"}`. Probe requests use rate-limit
+tokens but are not counted as scrapes, and their
+`tiktok_api_call_total` series carry the scraper label with a
+`_probe` suffix (for example `tiktok_creator_probe`).
+
 Session startup and token refresh are rate-limited separately from
 creator and video API calls. `TikTokRateLimiter` has per-proxy
 buckets for:

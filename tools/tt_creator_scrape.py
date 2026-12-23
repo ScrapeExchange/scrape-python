@@ -30,13 +30,14 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator, Literal
+from typing import Annotated, Any, Iterator, Literal
 from urllib.parse import urlparse
 
 # Stays on httpx (0.23): httpx_curl_cffi's transport is built on it.
 import httpx
 from playwright.async_api import Error as PlaywrightError
 from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import NoDecode
 from redis import exceptions as redis_exceptions
 
 from scrape_exchange.creator_map import (
@@ -122,6 +123,10 @@ from scrape_exchange.tiktok.tiktok_response_validation import (
     raise_for_outcome,
     validate_item_list,
     validate_user_detail,
+)
+from scrape_exchange.tiktok.tiktok_session_probe import (
+    SessionProbe,
+    make_creator_session_probe,
 )
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.video_queue_factory import (
@@ -532,6 +537,31 @@ class CreatorSettings(TikTokScraperSettings):
         ),
         description='User-Agent for short-URL resolution requests.',
     )
+    creator_session_probe_usernames: Annotated[
+        list[str], NoDecode,
+    ] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            'TIKTOK_CREATOR_SESSION_PROBE_USERNAMES',
+            'creator_session_probe_usernames',
+        ),
+        description=(
+            'Comma-separated TikTok usernames (without @) of public '
+            'creators that are expected to stay online, used by '
+            'TIKTOK_SESSION_PROBE_ENABLED to test each new browser '
+            'session by loading the profile page. A username whose '
+            'account is gone is skipped for the next one; list two '
+            'or three. Only used in browser fetch mode.'
+        ),
+    )
+
+    @field_validator('creator_session_probe_usernames', mode='before')
+    @classmethod
+    def _split_probe_usernames(cls, value: Any) -> Any:
+        value = TikTokScraperSettings.split_comma_list(value)
+        if isinstance(value, list):
+            return [str(item).strip().lstrip('@') for item in value]
+        return value
 
     @field_validator('creator_log_level', mode='before')
     @classmethod
@@ -1970,6 +2000,16 @@ def _raise_fd_limit() -> None:
     resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
 
+def _session_probe(settings: CreatorSettings) -> SessionProbe | None:
+    '''The pool's session probe: load a known creator's profile page
+    the way the scraper does. None when probing is off.'''
+    return make_creator_session_probe(
+        settings.session_probe_enabled,
+        list(settings.creator_session_probe_usernames),
+        _load_profile_page,
+    )
+
+
 async def _start_browser_fetcher(
     ctx: ScraperRunContext,
     settings: CreatorSettings,
@@ -1997,6 +2037,8 @@ async def _start_browser_fetcher(
         suppress_resource_types=settings.suppress_resource_type_list,
         browser_webgl=settings.browser_webgl,
         browser_max_age_seconds=settings.browser_max_age_seconds,
+        probe=_session_probe(settings),
+        probe_timeout_seconds=settings.session_probe_timeout_seconds,
     )
     await pool.bootstrap()
     ready: list[str] = pool.ready_proxies()

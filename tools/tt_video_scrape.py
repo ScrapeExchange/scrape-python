@@ -24,9 +24,10 @@ import os
 import re
 import resource
 import sys
-from typing import Any, Awaitable, Callable, TypeVar
+from typing import Annotated, Any, Awaitable, Callable, TypeVar
 
 from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import NoDecode
 from redis import exceptions as redis_exceptions
 
 from scrape_exchange.file_management import AssetFileManagement
@@ -72,6 +73,10 @@ from scrape_exchange.tiktok.tiktok_response_validation import (
     video_item_from_response,
 )
 from scrape_exchange.tiktok.tiktok_session_pool import DIRECT_SESSION_PROXY
+from scrape_exchange.tiktok.tiktok_session_probe import (
+    SessionProbe,
+    make_video_session_probe,
+)
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.video_queue_factory import (
     close_backlog_clients,
@@ -209,6 +214,24 @@ class VideoSettings(TikTokScraperSettings):
         ),
         description='Backoff between transient attempts.',
     )
+    video_session_probe_ids: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            'TIKTOK_VIDEO_SESSION_PROBE_IDS', 'video_session_probe_ids',
+        ),
+        description=(
+            'Comma-separated ids of public TikTok videos that are '
+            'expected to stay online, used by '
+            'TIKTOK_SESSION_PROBE_ENABLED to test each new browser '
+            'session by fetching the video page. A video that is gone '
+            'is skipped for the next one; list two or three.'
+        ),
+    )
+
+    @field_validator('video_session_probe_ids', mode='before')
+    @classmethod
+    def _split_probe_ids(cls, value: Any) -> Any:
+        return TikTokScraperSettings.split_comma_list(value)
 
     @field_validator('video_log_level', mode='before')
     @classmethod
@@ -622,6 +645,16 @@ def _raise_fd_limit() -> None:
     resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
 
+def _session_probe(settings: VideoSettings) -> SessionProbe | None:
+    '''The pool's session probe: fetch a known video the way the
+    scraper does. None when probing is off.'''
+    return make_video_session_probe(
+        settings.session_probe_enabled,
+        list(settings.video_session_probe_ids),
+        _fetch_video_payload,
+    )
+
+
 async def _run_worker(ctx: ScraperRunContext) -> None:
     _raise_fd_limit()
     settings: VideoSettings = ctx.settings  # type: ignore[assignment]
@@ -651,6 +684,8 @@ async def _run_worker(ctx: ScraperRunContext) -> None:
         suppress_resource_types=settings.suppress_resource_type_list,
         browser_webgl=settings.browser_webgl,
         browser_max_age_seconds=settings.browser_max_age_seconds,
+        probe=_session_probe(settings),
+        probe_timeout_seconds=settings.session_probe_timeout_seconds,
     )
     await pool.bootstrap()
     ready: list[str] = pool.ready_proxies()

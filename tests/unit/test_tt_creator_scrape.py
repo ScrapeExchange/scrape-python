@@ -1461,6 +1461,51 @@ class TestRunWorkerTopology(unittest.IsolatedAsyncioTestCase):
 # _maintenance_loop
 # ---------------------------------------------------------------
 
+class TestCreatorSessionProbe(unittest.IsolatedAsyncioTestCase):
+    '''The creator probe reuses the profile-page navigation.'''
+
+    async def test_probe_uses_profile_page_navigation(self) -> None:
+        settings: MagicMock = MagicMock()
+        settings.session_probe_enabled = True
+        settings.creator_session_probe_usernames = ['probe_user_a']
+        detail: dict[str, Any] = {
+            'statusCode': 0,
+            'userInfo': {'user': {'uniqueId': 'probe_user_a'}},
+        }
+        loader: AsyncMock = AsyncMock(return_value=(detail, {}))
+        api: MagicMock = MagicMock()
+        api.last_http_status = 200
+        with patch.object(tool, '_load_profile_page', loader):
+            probe = tool._session_probe(settings)
+        self.assertIsNotNone(probe)
+        self.assertEqual(await probe(api), 'ok')
+        loader.assert_awaited_once_with(api, 'probe_user_a')
+
+    def test_probe_off_by_default(self) -> None:
+        settings: MagicMock = MagicMock()
+        settings.session_probe_enabled = False
+        settings.creator_session_probe_usernames = ['probe_user_a']
+        self.assertIsNone(tool._session_probe(settings))
+
+    async def test_pool_gets_probe_and_timeout(self) -> None:
+        pool: MagicMock = MagicMock()
+        pool.bootstrap = AsyncMock()
+        pool.ready_proxies = MagicMock(return_value=[])
+        settings: MagicMock = _settings()
+        settings.session_probe_enabled = True
+        settings.session_probe_timeout_seconds = 12.5
+        settings.creator_session_probe_usernames = ['probe_user_a']
+        ctx: MagicMock = MagicMock()
+        ctx.proxies = ['http://p1:8080']
+        with patch.object(
+            tool, 'TikTokSessionPool', return_value=pool,
+        ) as pool_cls:
+            await tool._start_browser_fetcher(ctx, settings, '0')
+        kwargs: dict[str, Any] = pool_cls.call_args.kwargs
+        self.assertTrue(callable(kwargs['probe']))
+        self.assertEqual(kwargs['probe_timeout_seconds'], 12.5)
+
+
 class TestMaintenanceLoop(unittest.IsolatedAsyncioTestCase):
 
     async def test_recovers_claims_and_publishes_sizes(

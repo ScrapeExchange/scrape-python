@@ -26,6 +26,7 @@ import logging
 import platform
 import random
 import time
+from dataclasses import dataclass
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
@@ -39,12 +40,20 @@ from scrape_exchange.tiktok.tiktok_metrics import (
     SESSION_ACQUIRE_ACTIVE,
     SESSION_ACQUIRE_WAIT_SECONDS,
     SESSION_POOL_SIZE,
+    SESSION_PROBE_ALL_FAILED,
+    SESSION_PROBE_TOTAL,
 )
 from scrape_exchange.tiktok.tiktok_rate_limiter import (
     TikTokRateLimiter,
 )
 from scrape_exchange.tiktok.tiktok_session_jar import (
     TikTokSessionJar,
+)
+from scrape_exchange.tiktok.tiktok_session_probe import (
+    PHASE_BOOTSTRAP,
+    PHASE_RECYCLE,
+    ProbeOutcome,
+    SessionProbe,
 )
 from scrape_exchange.tiktok.tiktok_types import TikTokCallType
 from scrape_exchange.util import extract_proxy_port
@@ -152,6 +161,9 @@ async def _await_with_watchdog(
                     timeout=interval_seconds,
                 )
             except TimeoutError:
+                if task.done():
+                    # The operation raised TimeoutError itself.
+                    return task.result()
                 continue
     except BaseException:
         if not task.done():
@@ -251,6 +263,18 @@ class _BoundSession:
         return bool(browser.is_connected())
 
 
+@dataclass
+class _HeldSession:
+    '''A launched session that failed its bootstrap probe, kept open
+    until every proxy has been tried.'''
+
+    proxy: str
+    api: Any
+    session: object
+    reused: bool
+    token: str | None
+
+
 class TikTokSessionPool:
     '''
     Owns one Camoufox browser + ``CamoufoxTikTokApi`` per proxy.
@@ -273,6 +297,8 @@ class TikTokSessionPool:
         suppress_resource_types: list[str] | None = None,
         browser_webgl: bool = False,
         browser_max_age_seconds: float = 0.0,
+        probe: SessionProbe | None = None,
+        probe_timeout_seconds: float = 60.0,
     ) -> None:
         self._configured_proxy_count: int = len(proxies)
         self._proxies: list[str] = (
@@ -308,6 +334,13 @@ class TikTokSessionPool:
         # One Playwright driver (a ~75 MiB Node.js process) shared by
         # every browser of this worker instead of one per proxy.
         self._playwright: Any | None = None
+        # Proves each new session can do the scraper's real work
+        # before it serves; None skips probing.
+        self._probe: SessionProbe | None = probe
+        self._probe_timeout_seconds: float = probe_timeout_seconds
+        # Sessions that failed their bootstrap probe, still open until
+        # bootstrap() has tried every proxy. They use the driver too.
+        self._held: list[_HeldSession] = []
 
     def _set_pool_gauge(self, state: str, value: int) -> None:
         SESSION_POOL_SIZE.labels(
@@ -320,8 +353,12 @@ class TikTokSessionPool:
     async def _driver(self) -> Any:
         '''The worker's shared Playwright driver. Restarted when no
         session is alive, so a crashed driver cannot fail every later
-        bootstrap and rebuild.'''
-        if self._playwright is not None and not self._sessions:
+        bootstrap and rebuild. Held sessions count as alive.'''
+        if (
+            self._playwright is not None
+            and not self._sessions
+            and not self._held
+        ):
             await self._stop_driver()
         if self._playwright is None:
             self._playwright = await _start_playwright()
@@ -375,6 +412,12 @@ class TikTokSessionPool:
         Launch one Camoufox browser per proxy, serially. A proxy that
         fails to bootstrap is excluded; the rest still come up
         (partial success).
+
+        With a probe, a session that fails it is held open until
+        every proxy has been tried. If no session passed, all held
+        sessions are admitted and ``tiktok_session_probe_all_failed``
+        is set: the probe, not the sessions, is then suspect.
+        Otherwise the held sessions are closed and excluded.
         '''
         _ensure_camoufox_runtime_libs()
         camoufox = _load_camoufox()
@@ -383,10 +426,39 @@ class TikTokSessionPool:
             extra={'requested': self._configured_proxy_count},
         )
         self._set_pool_gauge('bootstrapping', len(self._proxies))
-        for proxy in self._proxies:
-            Watchdog.get().touch_work()
-            await self._bootstrap_one(proxy, camoufox)
-            Watchdog.get().touch_work()
+        self._set_all_failed_gauge(0)
+        self._held = []
+        try:
+            for proxy in self._proxies:
+                Watchdog.get().touch_work()
+                failed: _HeldSession | None = await self._bootstrap_one(
+                    proxy, camoufox, hold_failed=True,
+                )
+                if failed is not None:
+                    self._held.append(failed)
+                Watchdog.get().touch_work()
+        except BaseException:
+            for entry in self._held:
+                await self._close_api(entry.api)
+            self._held = []
+            raise
+        held: list[_HeldSession] = self._held
+        self._held = []
+        if held and not self._sessions:
+            _LOGGER.error(
+                'Every TikTok session failed its probe; admitting all, '
+                'check the probe targets and the probe itself',
+                extra={'held': len(held)},
+            )
+            for entry in held:
+                self._admit(
+                    entry.proxy, entry.api, entry.session,
+                    entry.reused, entry.token,
+                )
+            self._set_all_failed_gauge(1)
+        else:
+            for entry in held:
+                await self._reject(entry.proxy, entry.api)
         self._jar.flush()
         self._set_pool_gauge('ready', len(self._sessions))
         self._set_pool_gauge('failed', len(self._failed))
@@ -401,13 +473,21 @@ class TikTokSessionPool:
             },
         )
 
+    def _set_all_failed_gauge(self, value: int) -> None:
+        SESSION_PROBE_ALL_FAILED.labels(
+            scraper=self._scraper_label,
+            worker_id=self._worker_id,
+        ).set(value)
+
     async def _launch(
         self, proxy: str, camoufox: tuple,
-    ) -> tuple[Any, object, bool]:
+    ) -> tuple[Any, object, bool, str | None]:
         '''Launch one browser + session for *proxy*, reusing the
         proxy's stored ms_token when it has not expired. Returns the
-        api, its session and whether the token was reused; on failure
-        closes what it started and raises.'''
+        api, its session, whether the token was reused and the
+        session's ms_token; on failure closes what it started and
+        raises. The token is not stored: the caller stores it once
+        the session has passed its probe.'''
         (
             CamoufoxTikTokApi, apply_camoufox_env, camoufox_launch_options,
         ) = camoufox
@@ -466,11 +546,116 @@ class TikTokSessionPool:
             raise
         session: object = sessions[0]
         token: Any = getattr(session, 'ms_token', None)
-        if token:
-            self._jar.set_token(proxy_key, token)
-        return api, session, bool(ms_tokens)
+        return api, session, bool(ms_tokens), token or None
 
-    async def _bootstrap_one(self, proxy: str, camoufox: tuple) -> None:
+    async def _probe_session(
+        self, proxy: str, api: Any, phase: str,
+    ) -> ProbeOutcome:
+        '''Run the scraper's probe on a new, not yet serving session.
+
+        A timeout or an exception counts as ``failed``; cancellation
+        propagates. While probing, the api's metrics carry the label
+        ``<scraper>_probe`` so probe requests are not counted as the
+        scraper's work.
+        '''
+        if self._probe is None:
+            return ProbeOutcome.OK
+        proxy_key: str = _proxy_key(proxy)
+        probe_label: str = f'{self._scraper_label}_probe'
+        has_context: bool = hasattr(api, 'set_metrics_context')
+        if has_context:
+            api.set_metrics_context(probe_label, self._worker_id)
+        outcome: ProbeOutcome
+        try:
+            outcome = await _await_with_watchdog(
+                asyncio.wait_for(
+                    self._probe(api),
+                    timeout=self._probe_timeout_seconds,
+                ),
+            )
+        except TimeoutError:
+            _LOGGER.warning(
+                'TikTok session probe timed out',
+                extra={
+                    'proxy_endpoint': proxy_key,
+                    'phase': phase,
+                    'timeout_seconds': self._probe_timeout_seconds,
+                },
+            )
+            outcome = ProbeOutcome.FAILED
+        except Exception as exc:
+            _LOGGER.warning(
+                'TikTok session probe raised',
+                extra={
+                    'proxy_endpoint': proxy_key,
+                    'phase': phase,
+                    'error': str(exc),
+                },
+            )
+            outcome = ProbeOutcome.FAILED
+        finally:
+            if has_context:
+                api.set_metrics_context(
+                    self._scraper_label, self._worker_id,
+                )
+        SESSION_PROBE_TOTAL.labels(
+            scraper=self._scraper_label,
+            phase=phase,
+            outcome=outcome.value,
+        ).inc()
+        if outcome == ProbeOutcome.TARGET_GONE:
+            _LOGGER.error(
+                'Every TikTok session probe target is gone; admitting '
+                'the session, update the probe target list',
+                extra={'proxy_endpoint': proxy_key, 'phase': phase},
+            )
+        elif outcome == ProbeOutcome.FAILED:
+            _LOGGER.warning(
+                'TikTok session failed its probe',
+                extra={'proxy_endpoint': proxy_key, 'phase': phase},
+            )
+        return outcome
+
+    def _admit(
+        self,
+        proxy: str,
+        api: Any,
+        session: object,
+        reused: bool,
+        token: str | None,
+    ) -> None:
+        '''Store the session's token and let the session serve.'''
+        if token:
+            self._jar.set_token(_proxy_key(proxy), token)
+        self._sessions[proxy] = _BoundSession(
+            proxy=proxy, api=api, session=session,
+        )
+        _LOGGER.info(
+            'TikTok proxy bootstrap succeeded',
+            extra={
+                'proxy_endpoint': _proxy_key(proxy),
+                'has_ms_token': bool(getattr(session, 'ms_token', None)),
+                'reused_ms_token': reused,
+            },
+        )
+
+    async def _reject(self, proxy: str, api: Any) -> None:
+        '''Close a session that failed its probe and exclude its
+        proxy. Its token was never stored.'''
+        await self._close_api(api)
+        self._failed.add(proxy)
+        _LOGGER.warning(
+            'TikTok session probe failed; excluding proxy',
+            extra={'proxy_endpoint': _proxy_key(proxy)},
+        )
+
+    async def _bootstrap_one(
+        self, proxy: str, camoufox: tuple, hold_failed: bool = False,
+    ) -> _HeldSession | None:
+        '''Launch and probe one proxy's session. A session that fails
+        its probe is returned still open when *hold_failed* (bootstrap
+        decides later), else closed and its proxy excluded (rebuild).
+        '''
         proxy_key: str = _proxy_key(proxy)
         _LOGGER.info(
             'TikTok proxy bootstrap starting',
@@ -480,7 +665,10 @@ class TikTokSessionPool:
             api: Any
             session: object
             reused: bool
-            api, session, reused = await self._launch(proxy, camoufox)
+            token: str | None
+            api, session, reused, token = await self._launch(
+                proxy, camoufox,
+            )
         except Exception as exc:
             _LOGGER.exception(
                 'TikTok session bootstrap failed; excluding proxy',
@@ -490,25 +678,29 @@ class TikTokSessionPool:
                 },
             )
             self._failed.add(proxy)
-            return
-        self._sessions[proxy] = _BoundSession(
-            proxy=proxy, api=api, session=session,
-        )
-        _LOGGER.info(
-            'TikTok proxy bootstrap succeeded',
-            extra={
-                'proxy_endpoint': proxy_key,
-                'has_ms_token': bool(getattr(session, 'ms_token', None)),
-                'reused_ms_token': reused,
-            },
-        )
+            return None
+        try:
+            outcome: ProbeOutcome = await self._probe_session(
+                proxy, api, PHASE_BOOTSTRAP,
+            )
+        except BaseException:
+            await self._close_api(api)
+            raise
+        if outcome == ProbeOutcome.FAILED:
+            if hold_failed:
+                return _HeldSession(proxy, api, session, reused, token)
+            await self._reject(proxy, api)
+            return None
+        self._admit(proxy, api, session, reused, token)
+        return None
 
     async def _recycle(self, proxy: str, reason: str) -> bool:
         '''Replace *proxy*'s browser without a gap: launch the new
-        browser while the old one keeps serving, swap it in under the
-        session lock (a worker mid-scrape finishes first), then close
-        the old one. The ms_token is kept: this is a healthy identity.
-        If the launch fails the old browser stays in service.'''
+        browser while the old one keeps serving, probe it, swap it in
+        under the session lock (a worker mid-scrape finishes first),
+        then close the old one. The ms_token is kept: this is a
+        healthy identity. If the launch or the probe fails the old
+        browser and its stored token stay in service.'''
         bound: _BoundSession | None = self._sessions.get(proxy)
         if bound is None:
             return False
@@ -519,7 +711,10 @@ class TikTokSessionPool:
         try:
             api: Any
             session: object
-            api, session, _ = await self._launch(proxy, _load_camoufox())
+            token: str | None
+            api, session, _, token = await self._launch(
+                proxy, _load_camoufox(),
+            )
         except Exception as exc:
             _LOGGER.warning(
                 'TikTok browser recycle failed; keeping old browser',
@@ -531,10 +726,28 @@ class TikTokSessionPool:
             )
             self._record_recycle(reason, 'failure')
             return False
+        try:
+            outcome: ProbeOutcome = await self._probe_session(
+                proxy, api, PHASE_RECYCLE,
+            )
+        except BaseException:
+            await self._close_api(api)
+            raise
+        if outcome == ProbeOutcome.FAILED:
+            await self._close_api(api)
+            _LOGGER.warning(
+                'TikTok browser recycle probe failed; keeping old '
+                'browser',
+                extra={'proxy_endpoint': bound.proxy_key, 'reason': reason},
+            )
+            self._record_recycle(reason, 'failure')
+            return False
         if self._sessions.get(proxy) is not bound:
             # Quarantined while the new browser launched.
             await self._close_api(api)
             return False
+        if token:
+            self._jar.set_token(bound.proxy_key, token)
         async with bound.lock:
             old_api: Any = bound.api
             bound.replace(api, session)

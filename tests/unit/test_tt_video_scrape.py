@@ -310,6 +310,28 @@ class TestRunWorkerTopology(unittest.IsolatedAsyncioTestCase):
         close_backlog.assert_awaited_once()
 
 
+class TestVideoSessionProbe(unittest.IsolatedAsyncioTestCase):
+    '''The video probe reuses the video page fetch.'''
+
+    async def test_probe_uses_video_fetch(self) -> None:
+        settings: MagicMock = MagicMock()
+        settings.session_probe_enabled = True
+        settings.video_session_probe_ids = ['7000000000000000001']
+        fetch: AsyncMock = AsyncMock(return_value={'id': '1'})
+        api: MagicMock = MagicMock()
+        with patch.object(tool, '_fetch_video_payload', fetch):
+            probe = tool._session_probe(settings)
+        self.assertIsNotNone(probe)
+        self.assertEqual(await probe(api), 'ok')
+        fetch.assert_awaited_once_with(api, '7000000000000000001')
+
+    def test_probe_off_by_default(self) -> None:
+        settings: MagicMock = MagicMock()
+        settings.session_probe_enabled = False
+        settings.video_session_probe_ids = ['7000000000000000001']
+        self.assertIsNone(tool._session_probe(settings))
+
+
 class TestRedisRetry(unittest.IsolatedAsyncioTestCase):
 
     async def test_backoff_retries_connection_errors_and_caps_sleep(
