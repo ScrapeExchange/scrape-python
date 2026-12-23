@@ -1,0 +1,221 @@
+'''
+Unit tests for tools/tt_endpoint_bench.py using a fake fetcher.
+
+:maintainer : Boinko <boinko@scrape.exchange>
+:copyright  : Copyright 2026
+:license    : GPLv3
+'''
+
+import asyncio
+import json
+import sys
+import unittest
+from unittest import mock
+
+from tools.tt_endpoint_bench import (
+    BenchSettings,
+    EmptyBodyError,
+    FetchResult,
+    classify_attempt,
+    format_table,
+    run_cohort,
+    summarize,
+)
+
+PROXIES: list[str] = [
+    'http://user:secret@127.0.0.1:8001',
+    'http://user:secret@127.0.0.2:8002',
+]
+COUNTRIES: dict[str, str] = {'127.0.0.1': 'NL'}
+
+
+def _run(seeds, script, **kw):
+    '''Run a cohort where script[seed] is a list of outcomes
+    (FetchResult or Exception), consumed one per attempt.'''
+    calls: dict[str, int] = {}
+
+    async def fetch(proxy: str, seed: str) -> FetchResult:
+        idx: int = calls.get(seed, 0)
+        calls[seed] = idx + 1
+        step = script[seed][min(idx, len(script[seed]) - 1)]
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    return asyncio.run(run_cohort(
+        endpoint='creator', mode='http', seeds=seeds,
+        fetch=fetch, proxies=PROXIES, countries=COUNTRIES,
+        max_attempts=kw.get('max_attempts', 4),
+        min_seeds=kw.get('min_seeds', 1),
+    )), calls
+
+
+class TestClassify(unittest.TestCase):
+
+    def test_usable(self) -> None:
+        self.assertEqual(
+            classify_attempt(FetchResult(100, 5), None), 'usable',
+        )
+
+    def test_valid_empty(self) -> None:
+        self.assertEqual(
+            classify_attempt(FetchResult(100, 0), None),
+            'valid_empty',
+        )
+
+    def test_empty_body_is_soft_block(self) -> None:
+        self.assertEqual(
+            classify_attempt(FetchResult(0, 0), None), 'soft_block',
+        )
+        self.assertEqual(
+            classify_attempt(None, EmptyBodyError('x')), 'soft_block',
+        )
+
+    def test_unavailable(self) -> None:
+        self.assertEqual(
+            classify_attempt(None, RuntimeError('user not found')),
+            'unavailable',
+        )
+
+    def test_rate_limit_and_other(self) -> None:
+        self.assertEqual(
+            classify_attempt(None, RuntimeError('http 429')),
+            'rate_limit',
+        )
+        self.assertEqual(
+            classify_attempt(None, RuntimeError('zzz')), 'other',
+        )
+
+
+class TestRunCohort(unittest.TestCase):
+
+    def test_unavailable_not_failure_no_retry(self) -> None:
+        records, calls = _run(
+            ['a'], {'a': [RuntimeError('user not found')]},
+        )
+        self.assertEqual(calls['a'], 1)
+        self.assertEqual(records[0].outcome, 'unavailable')
+        stats = summarize('creator', 'http', records)[0]
+        self.assertEqual(stats.unavailable, 1)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(stats.usable, 0)
+
+    def test_valid_empty_is_not_failure(self) -> None:
+        records, _ = _run(['a'], {'a': [FetchResult(500, 0)]})
+        stats = summarize('creator', 'http', records)[0]
+        self.assertEqual(stats.valid_empty, 1)
+        self.assertEqual(stats.failed, 0)
+
+    def test_duplicates_counted_once(self) -> None:
+        records, calls = _run(
+            ['a', 'b', 'a'],
+            {'a': [FetchResult(10, 1)], 'b': [FetchResult(10, 1)]},
+        )
+        self.assertEqual(calls['a'], 1)
+        stats = summarize('creator', 'http', records)
+        self.assertEqual(sum(x.usable for x in stats), 2)
+        self.assertEqual(sum(x.duplicates for x in stats), 1)
+        self.assertEqual(sum(x.calls for x in stats), 2)
+
+    def test_retry_then_success(self) -> None:
+        records, calls = _run(
+            ['a'],
+            {'a': [RuntimeError('http 429'), EmptyBodyError('e'),
+                   FetchResult(200, 3)]},
+        )
+        self.assertEqual(calls['a'], 3)
+        self.assertEqual(records[0].outcome, 'usable')
+        stats = summarize('creator', 'http', records)[0]
+        self.assertEqual(stats.mean_attempts, 3.0)
+        self.assertEqual(stats.calls, 3)
+        self.assertEqual(stats.requests_per_usable, 3.0)
+
+    def test_exhausted_attempts_is_failure(self) -> None:
+        records, calls = _run(
+            ['a'], {'a': [RuntimeError('http 429')]},
+            max_attempts=2,
+        )
+        self.assertEqual(calls['a'], 2)
+        self.assertEqual(records[0].outcome, 'failed')
+
+    def test_other_error_not_retried(self) -> None:
+        records, calls = _run(['a'], {'a': [RuntimeError('zzz')]})
+        self.assertEqual(calls['a'], 1)
+        self.assertEqual(records[0].outcome, 'failed')
+
+    def test_min_seeds_enforced(self) -> None:
+        with self.assertRaises(ValueError):
+            _run(['a'], {'a': [FetchResult(1, 1)]}, min_seeds=2)
+
+    def test_min_seeds_counts_unique(self) -> None:
+        with self.assertRaises(ValueError):
+            _run(
+                ['a', 'a'], {'a': [FetchResult(1, 1)]}, min_seeds=2,
+            )
+
+    def test_country_grouping_and_no_proxy_leak(self) -> None:
+        records, _ = _run(
+            ['a', 'b'],
+            {'a': [FetchResult(10, 1)], 'b': [FetchResult(30, 1)]},
+        )
+        stats = summarize('creator', 'http', records)
+        self.assertEqual(
+            sorted(s.proxy_country for s in stats),
+            ['NL', 'unknown'],
+        )
+        text: str = format_table(stats) + json.dumps(
+            [s.as_dict() for s in stats],
+        )
+        self.assertNotIn('secret', text)
+        self.assertNotIn('8001', text)
+
+    def test_p95_and_mean_bytes(self) -> None:
+        seeds: list[str] = [f's{i}' for i in range(4)]
+        script = {s: [FetchResult(100 * (i + 1), 1)]
+                  for i, s in enumerate(seeds)}
+        # all on one country: use a single proxy
+        async def go():
+            async def fetch(proxy, seed):
+                return script[seed][0]
+            return await run_cohort(
+                endpoint='video', mode='detail', seeds=seeds,
+                fetch=fetch, proxies=PROXIES[:1],
+                countries=COUNTRIES, max_attempts=4, min_seeds=1,
+            )
+        stats = summarize('video', 'detail', asyncio.run(go()))[0]
+        self.assertEqual(stats.mean_bytes, 250.0)
+        self.assertEqual(stats.p95_attempts, 1.0)
+
+
+class TestSettings(unittest.TestCase):
+
+    def setUp(self) -> None:
+        # The settings CLI source would parse unittest's argv.
+        patcher = mock.patch.object(sys, 'argv', ['tt_endpoint_bench'])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_defaults(self) -> None:
+        s: BenchSettings = BenchSettings(
+            _env_file=None, bench_creator_seeds='a,b',
+        )
+        self.assertEqual(s.bench_min_seeds, 20)
+        self.assertEqual(s.bench_max_attempts, 4)
+        self.assertEqual(
+            s.bench_mode_list, ['http', 'browser', 'video'],
+        )
+        self.assertEqual(s.creator_seed_list, ['a', 'b'])
+
+    def test_countries_parse(self) -> None:
+        s: BenchSettings = BenchSettings(
+            _env_file=None,
+            bench_proxy_countries='127.0.0.1=NL, 127.0.0.2=DE',
+        )
+        self.assertEqual(
+            s.proxy_country_map,
+            {'127.0.0.1': 'NL', '127.0.0.2': 'DE'},
+        )
+
+
+if __name__ == '__main__':
+    unittest.main()
