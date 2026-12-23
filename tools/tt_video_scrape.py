@@ -523,6 +523,7 @@ async def _scrape_one_queued(
     deferrer: RateLimitDeferrer | None = None,
 ) -> None:
     attempts_left: int = settings.video_transient_max_attempts
+    attempt_failures: list[tuple[int, str, str]] = []
     last_reason: str = 'other'
     worker_id: str = get_worker_id()
     proxy_ip: str = _proxy_label(proxy)
@@ -532,6 +533,21 @@ async def _scrape_one_queued(
         else 'none'
     )
     proxy_file: str = _proxy_file_label(proxy)
+
+    def log_attempt_failures(message: str) -> None:
+        video_id: str | None
+        try:
+            video_id = _video_id_from_ref(video_ref)
+        except ValueError:
+            video_id = None
+        _LOGGER.warning(
+            message,
+            extra={
+                'video_id': video_id,
+                'attempt_failures': [list(entry) for entry in attempt_failures],
+            },
+        )
+
     while attempts_left > 0:
         timer: ScrapeTimer = ScrapeTimer.start()
         try:
@@ -539,6 +555,8 @@ async def _scrape_one_queued(
                 await _scrape_to_disk(video_ref, api=api, fm=fm)
         except Exception as exc:
             reason: str = classify_tiktok_error(exc)
+            attempt_number: int = len(attempt_failures) + 1
+            attempt_failures.append((attempt_number, proxy_ip, reason))
             last_reason = reason
             METRIC_SCRAPE_FAILURES.labels(
                 platform=PLATFORM,
@@ -585,6 +603,7 @@ async def _scrape_one_queued(
                 METRIC_VIDEO_RATE_LIMIT_DEFERRALS.labels(
                     backend=backend,
                 ).inc()
+                log_attempt_failures('TikTok video deferred after rate limit')
                 return
             if reason in _TRANSIENT_REASONS:
                 attempts_left -= 1
@@ -609,6 +628,7 @@ async def _scrape_one_queued(
                 state=VideoState.FAILED,
                 last_error=reason,
             )
+            log_attempt_failures('TikTok video attempts exhausted')
             return
         else:
             await queue.complete(video_ref)
@@ -636,17 +656,15 @@ async def _scrape_one_queued(
             return
     if last_reason == 'local':
         # Our disk or queue failed, not the video: hand it back.
-        _LOGGER.warning(
-            'Local failure exhausted retries; returning video to queue',
-            extra={'video_ref': video_ref},
-        )
         await queue.return_to_queue(video_ref)
+        log_attempt_failures('TikTok video returned after local failures')
         return
     await queue.mark(
         video_ref,
         state=VideoState.FAILED,
         last_error=f'transient retries exhausted: {last_reason}',
     )
+    log_attempt_failures('TikTok video attempts exhausted')
 
 
 async def _queue_driven_loop(
