@@ -501,6 +501,14 @@ async def _scrape_one_queued(
                 innertube_calls='none',
             )
             return
+    if last_reason == 'local':
+        # Our disk or queue failed, not the video: hand it back.
+        _LOGGER.warning(
+            'Local failure exhausted retries; returning video to queue',
+            extra={'video_ref': video_ref},
+        )
+        await queue.return_to_queue(video_ref)
+        return
     await queue.mark(
         video_ref,
         state=VideoState.FAILED,

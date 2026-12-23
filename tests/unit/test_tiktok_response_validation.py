@@ -6,6 +6,7 @@ are synthetic.
 
 import asyncio
 import unittest
+from redis import exceptions as redis_exceptions
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -583,6 +584,7 @@ class TestFixes(unittest.IsolatedAsyncioTestCase):
         queue: MagicMock = MagicMock()
         queue.complete = AsyncMock()
         queue.mark = AsyncMock()
+        queue.return_to_queue = AsyncMock()
         queue.bump_attempts = AsyncMock(return_value=1)
         pool: MagicMock = MagicMock()
         ctx: MagicMock = MagicMock()
@@ -601,10 +603,42 @@ class TestFixes(unittest.IsolatedAsyncioTestCase):
                 pool=pool, proxy='http://p:1', fm=MagicMock(),
             )
         self.assertEqual(queue.bump_attempts.await_count, 2)
-        for call in queue.mark.await_args_list:
-            self.assertNotEqual(
-                call.kwargs.get('last_error'), 'local',
+        queue.mark.assert_not_awaited()
+        queue.return_to_queue.assert_awaited_once_with(
+            '7000000000000000001',
+        )
+
+    async def test_redis_error_from_queue_is_local(self) -> None:
+        creator: Any = MagicMock()
+        creator.follower_count = 1
+        creator.username = 'someone'
+        queue: MagicMock = MagicMock()
+        queue.release = AsyncMock(
+            side_effect=redis_exceptions.ConnectionError('redis down'),
+        )
+        queue.update_tier = AsyncMock()
+        queue.remove = AsyncMock()
+        fetcher: MagicMock = MagicMock()
+        fetcher.scrape = AsyncMock(return_value=creator)
+        fm: MagicMock = MagicMock()
+        fm.write_file = AsyncMock()
+        creator.to_dict = lambda: {}
+        creator.videos = []
+        settings: MagicMock = MagicMock()
+        settings.min_subs = 0
+        with patch.object(
+            creator_tool, '_persist_creator_identity', AsyncMock(),
+        ), patch.object(
+            creator_tool, '_handle_failure', AsyncMock(),
+        ) as handle:
+            await creator_tool._process_creator(
+                'someone', 'http://p:1', fetcher, queue, None, fm,
+                settings, '0', 'ip', MagicMock(),
             )
+        exc: BaseException = handle.await_args.args[0]
+        self.assertIsInstance(exc, TikTokLocalError)
+        self.assertEqual(classify_tiktok_error(exc), 'local')
+        self.assertNotIn('redis down', str(exc))
 
 
 if __name__ == '__main__':

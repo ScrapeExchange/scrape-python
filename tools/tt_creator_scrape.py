@@ -28,14 +28,16 @@ import os
 import resource
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 from urllib.parse import urlparse
 
 # Stays on httpx (0.23): httpx_curl_cffi's transport is built on it.
 import httpx
 from playwright.async_api import Error as PlaywrightError
 from pydantic import AliasChoices, Field, field_validator
+from redis import exceptions as redis_exceptions
 
 from scrape_exchange.creator_map import (
     CreatorMap,
@@ -1508,6 +1510,18 @@ class HttpCreatorFetcher(CreatorFetcher):
                 pass
 
 
+@contextmanager
+def _local_failures(what: str) -> Iterator[None]:
+    '''Re-raise Redis and OS errors from our own storage and queue
+    calls as TikTokLocalError (message carries the type only).'''
+    try:
+        yield
+    except (redis_exceptions.RedisError, OSError) as exc:
+        raise TikTokLocalError(
+            f'local {what} failed: {type(exc).__name__}',
+        ) from exc
+
+
 async def _process_creator(
     username: str,
     proxy: str,
@@ -1535,12 +1549,13 @@ async def _process_creator(
             proxy, username, settings,
         )
         if _below_min_subs(creator, settings):
-            await queue.park_low_subs(
-                username,
-                creator.follower_count,
-                worker_id=worker_id,
-                proxy_ip=proxy_ip,
-            )
+            with _local_failures('queue'):
+                await queue.park_low_subs(
+                    username,
+                    creator.follower_count,
+                    worker_id=worker_id,
+                    proxy_ip=proxy_ip,
+                )
             METRIC_SCRAPE_LOW_SUBS.labels(
                 platform=PLATFORM,
                 scraper=SCRAPER_LABEL,
@@ -1555,21 +1570,20 @@ async def _process_creator(
                 },
             )
         else:
-            try:
+            with _local_failures('file write'):
                 await fm.write_file(
                     _creator_filename(creator.username),
                     creator.to_dict(),
                 )
-            except OSError as exc:
-                raise TikTokLocalError(
-                    f'local file write failed: {type(exc).__name__}',
-                ) from exc
             METRIC_SCRAPE_RECORDS_WRITTEN.labels(
                 platform=PLATFORM,
                 scraper=SCRAPER_LABEL,
                 entity=ENTITY,
             ).inc()
-            await _persist_creator_identity(creator, identity_maps)
+            with _local_failures('identity maps'):
+                await _persist_creator_identity(
+                    creator, identity_maps,
+                )
             enqueued_videos: int = 0
             if video_queue is not None:
                 enqueued_videos = await _enqueue_creator_videos(
@@ -1583,10 +1597,11 @@ async def _process_creator(
                         'video_count': enqueued_videos,
                     },
                 )
-            await queue.update_tier(
-                username, creator.follower_count,
-            )
-            await queue.release(username)
+            with _local_failures('queue'):
+                await queue.update_tier(
+                    username, creator.follower_count,
+                )
+                await queue.release(username)
         METRIC_SCRAPES_COMPLETED.labels(
             platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
             api=API_LABEL, worker_id=worker_id, proxy_ip=proxy_ip,
