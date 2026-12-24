@@ -2297,6 +2297,11 @@ async def drain_bulk_target_once(
             if entry is None:
                 continue
             content_id, filename, line, record = entry
+            # The API reports failures by the id in the record, which
+            # for creators is not the username in the file name.
+            content_id = (
+                target.validator.content_id(record) or content_id
+            )
             if len(line) > settings.bulk_max_batch_bytes:
                 logging.warning(
                     'Asset record exceeds bulk-batch byte cap',

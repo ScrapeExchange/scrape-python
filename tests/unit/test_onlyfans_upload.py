@@ -92,10 +92,79 @@ class TestOnlyFansUpload(unittest.IsolatedAsyncioTestCase):
         config: uploader.BulkUploadConfig
         config, payload, records = fake.posts[0]
         self.assertEqual(json.loads(payload), self.record)
-        self.assertEqual(records, [('example', self.filename)])
+        self.assertEqual(records, [
+            (self.record['user_id'], self.filename),
+        ])
         self.assertEqual((config.platform, config.entity),
                          ('onlyfans', 'creator'))
         self.assertEqual(config.filename_prefix, 'onlyfans-creators')
+
+    async def _post_files(
+        self, files: dict[str, dict[str, Any]],
+    ) -> tuple[
+        uploader.AssetUploadTarget, bytes, list[tuple[str, str]],
+        dict[str, list[str]],
+    ]:
+        '''POST *files* as one batch and leave them unreconciled.'''
+        target: uploader.AssetUploadTarget = await self.target()
+        name: str
+        record: dict[str, Any]
+        for name, record in files.items():
+            await target.fm.write_file(name, record)
+        fake: FakeBulkExchange = FakeBulkExchange()
+        fake.finalize_status = 'progress_failed'
+        with fake.patched():
+            await uploader.drain_bulk_target_once(
+                settings=self.settings, target=target, client=self.client,
+            )
+            await asyncio.gather(*target.upload.in_flight_jobs)
+        self.assertEqual(len(fake.posts), 1)
+        _config, payload, records = fake.posts[0]
+        return target, payload, records, fake.post_companions[0]
+
+    def _creator(self, username: str, user_id: str) -> dict[str, Any]:
+        return self.record | {
+            'username': username, 'handle': f'@{username}',
+            'user_id': user_id, 'url': f'https://onlyfans.com/{username}',
+        }
+
+    async def test_rejected_record_does_not_block_its_batch(self) -> None:
+        '''The API names a failure by user_id, the file by username.'''
+        good: str = 'onlyfans-creator-good.json.br'
+        bad: str = 'onlyfans-creator-bad.json.br'
+        target, _payload, records, _companions = await self._post_files({
+            good: self._creator('good', '111'),
+            bad: self._creator('bad', '222'),
+        })
+        results: BulkResults = BulkResults(
+            total=2, succeeded=1, failed=1, duplicate=0,
+            failures=[{
+                'platform_content_id': '222', 'record_index': None,
+                'status': 'failed', 'retryable': False,
+                'reason': 'Data does not conform to schema',
+                'error_class': 'DATA_VALIDATION_FAILED',
+            }],
+        )
+        success, failed, missing, _ids = await apply_bulk_results(
+            records, results, target.fm, 'batch', 'job',
+        )
+        self.assertEqual((success, failed, missing), (1, 1, 0))
+        self.assertFalse((target.fm.base_dir / good).exists())
+        self.assertFalse((target.fm.base_dir / bad).exists())
+        self.assertTrue((target.fm.base_dir / 'rejected' / bad).exists())
+
+    async def test_renamed_creator_is_sent_as_one_record(self) -> None:
+        '''Two usernames with one user_id would be ambiguous.'''
+        old: str = 'onlyfans-creator-old.json.br'
+        new: str = 'onlyfans-creator-new.json.br'
+        _target, payload, records, companions = await self._post_files({
+            old: self._creator('old', '333'),
+            new: self._creator('new', '333'),
+        })
+        self.assertEqual(len(payload.splitlines()), 1)
+        self.assertEqual([cid for cid, _name in records], ['333'])
+        primary: str = records[0][1]
+        self.assertEqual({primary, *companions[primary]}, {old, new})
 
     async def test_background_routes_and_preserves_public_fields(self) -> None:
         target: uploader.AssetUploadTarget = await self.target()
