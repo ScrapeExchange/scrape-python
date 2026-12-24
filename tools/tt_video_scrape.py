@@ -204,6 +204,7 @@ class VideoSettings(TikTokScraperSettings):
     )
     video_transient_max_attempts: int = Field(
         default=3,
+        ge=1,
         validation_alias=AliasChoices(
             'TIKTOK_VIDEO_TRANSIENT_MAX_ATTEMPTS',
             'VIDEO_TRANSIENT_MAX_ATTEMPTS',
@@ -251,6 +252,7 @@ class VideoSettings(TikTokScraperSettings):
     )
     video_rate_limit_defer_seconds: int = Field(
         default=1800,
+        ge=0,
         validation_alias=AliasChoices(
             'TIKTOK_VIDEO_RATE_LIMIT_DEFER_SECONDS',
             'video_rate_limit_defer_seconds',

@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from pydantic import ValidationError
 from redis import exceptions as redis_exceptions
 
 from scrape_exchange.file_management import AssetFileManagement
@@ -86,6 +87,34 @@ class TestVideoSettings(unittest.TestCase):
                 _cli_parse_args=[],
             )
         self.assertEqual(settings.video_concurrency, 4)
+
+    def test_retry_settings_are_bounded(self) -> None:
+        bad: dict[str, str] = {
+            'TIKTOK_VIDEO_TRANSIENT_MAX_ATTEMPTS': '0',
+            'TIKTOK_VIDEO_RATE_LIMIT_DEFER_SECONDS': '-1',
+        }
+        name: str
+        value: str
+        for name, value in bad.items():
+            with self.subTest(name=name), patch.dict(
+                os.environ, {name: value}, clear=True,
+            ), self.assertRaises(ValidationError):
+                tool.VideoSettings(_env_file=None, _cli_parse_args=[])
+
+    def test_retry_settings_accept_lower_bounds(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                'TIKTOK_VIDEO_TRANSIENT_MAX_ATTEMPTS': '1',
+                'TIKTOK_VIDEO_RATE_LIMIT_DEFER_SECONDS': '0',
+            },
+            clear=True,
+        ):
+            settings = tool.VideoSettings(
+                _env_file=None, _cli_parse_args=[],
+            )
+        self.assertEqual(settings.video_transient_max_attempts, 1)
+        self.assertEqual(settings.video_rate_limit_defer_seconds, 0)
 
 
 class TestVideoBrowserCap(unittest.TestCase):
