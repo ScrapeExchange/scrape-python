@@ -339,8 +339,11 @@ async def queue_worker(
             outcome: str
             if context is None or current_proxy != proxy:
                 try:
+                    # anonymous_browser bounds launch with Playwright's
+                    # own timeout; this is a safety net with a margin so
+                    # it does not cancel a Playwright call mid-flight.
                     async with asyncio.timeout(
-                        settings.browser_timeout_seconds,
+                        settings.browser_timeout_seconds + 30,
                     ):
                         await stack.aclose()
                         context = None

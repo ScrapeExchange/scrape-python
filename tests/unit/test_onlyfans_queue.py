@@ -477,6 +477,42 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record['state'], 'queued')
         self.assertGreaterEqual(record['score'], before + 301)
 
+    async def test_browser_startup_is_not_cancelled_at_its_deadline(
+        self,
+    ) -> None:
+        '''anonymous_browser enforces browser_timeout_seconds through
+        Playwright; the worker's own timeout is only a safety net with
+        a margin, so it does not cancel launch mid-flight.'''
+        await self.queue.add_member('example', 'example', 0)
+        cancelled: list[bool] = []
+        settings: OnlyFansScraperSettings = self.settings.model_copy(
+            update={'browser_timeout_seconds': 0.05},
+        )
+
+        @asynccontextmanager
+        async def slow_browser(
+            proxy: str | None, settings: OnlyFansScraperSettings,
+        ) -> AsyncIterator[MagicMock]:
+            try:
+                await asyncio.sleep(0.1)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            raise TimeoutError('Playwright launch timeout')
+            yield self.context
+
+        with (
+            patch('tools.of_creator_scrape.anonymous_browser', slow_browser),
+            patch('tools.of_creator_scrape.sleep',
+                  AsyncMock(side_effect=asyncio.CancelledError)),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await queue_worker(
+                [None], self.queue, self.fm, settings, self.limiter,
+                self.owner,
+            )
+        self.assertEqual(cancelled, [])
+
     async def advance(self, seconds: float) -> None:
         '''Simulate time passing: move every queued score earlier.'''
         key: str

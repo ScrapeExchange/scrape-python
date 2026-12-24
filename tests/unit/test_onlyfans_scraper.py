@@ -112,6 +112,47 @@ class TestOnlyFansBrowser(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('storage_state', browser.new_context.await_args.kwargs)
         self.assertTrue(browser.close.await_count)
 
+    async def test_slow_browser_launch_times_out_inside_playwright(
+        self,
+    ) -> None:
+        '''firefox.launch gets the start-up deadline as its Playwright
+        timeout and is never cancelled by an asyncio timeout.'''
+        cancelled: list[bool] = []
+
+        async def slow_launch(**kwargs: Any) -> None:
+            try:
+                await asyncio.sleep(kwargs['timeout'] / 1000)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            raise PlaywrightTimeoutError('Timeout exceeded')
+
+        driver: MagicMock = MagicMock()
+        driver.firefox.launch = AsyncMock(side_effect=slow_launch)
+        manager: MagicMock = MagicMock()
+        manager.__aenter__ = AsyncMock(return_value=driver)
+        manager.__aexit__ = AsyncMock(return_value=False)
+        with (
+            patch(
+                'scrape_exchange.onlyfans.onlyfans_browser.async_playwright',
+                return_value=manager,
+            ),
+            patch(
+                'scrape_exchange.onlyfans.onlyfans_browser.'
+                'camoufox_launch_options',
+                return_value={'executable_path': '/tmp/test-browser'},
+            ),
+            self.assertRaises(PlaywrightTimeoutError),
+        ):
+            async with anonymous_browser(
+                None, settings(browser_timeout_seconds=0.05),
+            ):
+                pass
+        self.assertEqual(cancelled, [])
+        self.assertLessEqual(
+            driver.firefox.launch.await_args.kwargs['timeout'], 50,
+        )
+
     def setUp(self) -> None:
         self.proxy: str = 'http://localhost:8888'
         self.limiter: MagicMock = MagicMock()

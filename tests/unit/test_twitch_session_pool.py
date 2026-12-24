@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from camoufox.exceptions import InvalidIP
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from scrape_exchange.twitch.settings import TwitchScraperSettings
 from scrape_exchange.twitch.twitch_session_pool import TwitchSessionPool
@@ -62,6 +63,40 @@ class TestTwitchSessionPool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(options.call_count, 3)
         self.assertEqual(sleep.await_count, 2)
         launch.assert_not_awaited()
+
+    async def test_slow_launch_times_out_inside_playwright(self) -> None:
+        '''firefox.launch gets the bootstrap deadline as its Playwright
+        timeout and is never cancelled by an asyncio timeout.'''
+        cancelled: list[bool] = []
+
+        async def slow_launch(**kwargs: object) -> None:
+            try:
+                await asyncio.sleep(float(kwargs['timeout']) / 1000)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            raise PlaywrightTimeoutError('Timeout exceeded')
+
+        settings: TwitchScraperSettings = TwitchScraperSettings(
+            _env_file=None, _cli_parse_args=[],
+            session_bootstrap_timeout_seconds=0.05,
+        )
+        pool: TwitchSessionPool = TwitchSessionPool(
+            [], settings, MagicMock(acquire=AsyncMock()), 'test',
+        )
+        pool._playwright = MagicMock()
+        pool._playwright.firefox.launch = AsyncMock(side_effect=slow_launch)
+        with patch(
+            'scrape_exchange.twitch.twitch_session_pool.'
+            'camoufox_launch_options',
+            return_value={'executable_path': '/tmp/browser'},
+        ):
+            self.assertFalse(await pool._bootstrap_one('direct'))
+        self.assertEqual(cancelled, [])
+        self.assertLessEqual(
+            pool._playwright.firefox.launch.await_args.kwargs['timeout'],
+            50,
+        )
 
     async def test_connectivity_startup_failure_logs_at_debug(self) -> None:
         settings: TwitchScraperSettings = TwitchScraperSettings(
