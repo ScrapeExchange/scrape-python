@@ -152,13 +152,26 @@ class TestOnlyFansCreator(unittest.TestCase):
         with self.assertRaises(ValidationError):
             OnlyFansCreator.model_validate({**record, 'photo_count': -1})
         for changes in (
-            {'fan_count_visible': False},
             {'subscription_price': 0},
             {'subscription_price': None},
             {'subscription_status': 'free'},
         ):
             with self.subTest(changes=changes):
                 self.assertFalse(validator.is_valid({**record, **changes}))
+
+    def test_schema_accepts_a_fan_count_that_became_hidden(self) -> None:
+        '''The API keeps a stored value when an update sends null, so a
+        creator who hides the fan count is stored with the old count.'''
+        schema: dict[str, Any] = json.loads(Path(
+            'tests/collateral/drand-onlyfans-creator-schema.json',
+        ).read_text())
+        record: dict[str, Any] = extract_profile(
+            public_profile(), 'example',
+        ).to_dict()
+        self.assertIsNotNone(record['fan_count'])
+        Draft202012Validator(schema).validate(
+            {**record, 'fan_count_visible': False},
+        )
 
     def test_nullable_annotations_use_api_compatible_property_types(
         self,

@@ -240,22 +240,6 @@
     {
       "if": {
         "properties": {
-          "fan_count": {
-            "type": "integer"
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "fan_count_visible": {
-            "const": true
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
           "subscription_price": {
             "type": "null"
           }
