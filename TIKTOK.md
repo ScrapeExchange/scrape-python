@@ -101,7 +101,9 @@ probe on a rebuild or a recycle admits the new session too, so a
 broken probe cannot drain the pool; the first probe that passes
 clears it. Otherwise a failed probe on a rebuild excludes that proxy;
 on a recycle the old browser and its `ms_token` stay in service. The
-token of a session that failed its probe is never stored. Probes are counted in
+token of a session that failed its probe is stored only when that
+session is admitted anyway, as above while the gauge is 1. Probes are
+counted in
 `tiktok_session_probe_total{phase="bootstrap"|"recycle",
 outcome="ok"|"failed"|"target_gone"}`. Probe requests use rate-limit
 tokens but are not counted as scrapes, and their
