@@ -31,6 +31,7 @@ from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
 from scrape_exchange.browser_memory import BrowserMemory, browser_memory
+from scrape_exchange.connectivity import connectivity_log_level
 from scrape_exchange.tiktok.tiktok_metrics import (
     BROWSER_MEMORY_BYTES,
     BROWSER_PROCESSES,
@@ -594,7 +595,7 @@ class TikTokSessionPool:
                 ),
             )
         except TimeoutError:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 'TikTok session probe timed out',
                 extra={
                     'proxy_endpoint': proxy_key,
@@ -604,7 +605,8 @@ class TikTokSessionPool:
             )
             outcome = ProbeOutcome.FAILED
         except Exception as exc:
-            _LOGGER.warning(
+            _LOGGER.log(
+                connectivity_log_level(exc),
                 'TikTok session probe raised',
                 extra={
                     'proxy_endpoint': proxy_key,
@@ -696,8 +698,10 @@ class TikTokSessionPool:
                 proxy, camoufox,
             )
         except Exception as exc:
-            _LOGGER.exception(
+            _LOGGER.log(
+                connectivity_log_level(exc, logging.ERROR),
                 'TikTok session bootstrap failed; excluding proxy',
+                exc_info=True,
                 extra={
                     'proxy_endpoint': proxy_key,
                     'error': str(exc),
@@ -743,7 +747,8 @@ class TikTokSessionPool:
                 proxy, _load_camoufox(),
             )
         except Exception as exc:
-            _LOGGER.warning(
+            _LOGGER.log(
+                connectivity_log_level(exc),
                 'TikTok browser recycle failed; keeping old browser',
                 extra={
                     'proxy_endpoint': bound.proxy_key,
@@ -1041,7 +1046,8 @@ class TikTokSessionPool:
                     bound.session.ms_token = token
             self._record_refresh('success')
         except Exception as exc:
-            _LOGGER.warning(
+            _LOGGER.log(
+                connectivity_log_level(exc),
                 'TikTok ms_token refresh failed',
                 extra={
                     'proxy_endpoint': proxy_key, 'error': str(exc),

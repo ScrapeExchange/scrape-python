@@ -7,6 +7,7 @@ test.
 
 import asyncio
 import contextlib
+import logging
 import tempfile
 import unittest
 from typing import Any
@@ -653,6 +654,25 @@ class TestBootstrap(unittest.IsolatedAsyncioTestCase):
         bad.close_sessions.assert_awaited()
         self.assertEqual(pool.failed_proxies(), [])
 
+    async def test_connectivity_recycle_failure_logs_at_debug(self) -> None:
+        proxy: str = 'http://p1.example:8080'
+        old: MagicMock = _make_api()
+        bad: MagicMock = _make_api()
+        bad.create_sessions = AsyncMock(
+            side_effect=ConnectionResetError('reset'),
+        )
+        with _patch_camoufox([old, bad]):
+            pool = self._aging_pool([proxy], max_age=100)
+            await pool.bootstrap()
+            self._age(pool, proxy, 1000)
+            with self.assertLogs('scrape_exchange.tiktok.tiktok_session_pool', 'DEBUG') as logs:
+                await pool.refresh_tokens()
+        levels: list[int] = [
+            record.levelno for record in logs.records
+            if record.getMessage().startswith('TikTok browser recycle failed')
+        ]
+        self.assertEqual(levels, [logging.DEBUG])
+
     async def test_quarantine_during_recycle_drops_new_browser(self) -> None:
         proxy: str = 'http://p1.example:8080'
         old: MagicMock = _make_api()
@@ -904,6 +924,22 @@ class TestRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             _refresh_count('failure'), before_fail + 1,
         )
+
+    async def test_connectivity_refresh_failure_logs_at_debug(
+        self,
+    ) -> None:
+        apis: list = [_make_api(token='BOOT')]
+        with _patch_camoufox(apis):
+            pool = self._pool()
+            await pool.bootstrap()
+        apis[0].get_session_cookies = AsyncMock(side_effect=TimeoutError())
+        with self.assertLogs('scrape_exchange.tiktok.tiktok_session_pool', 'DEBUG') as logs:
+            await pool.refresh_tokens()
+        levels: list[int] = [
+            record.levelno for record in logs.records
+            if record.getMessage() == 'TikTok ms_token refresh failed'
+        ]
+        self.assertEqual(levels, [logging.DEBUG])
 
     async def test_refresh_skips_when_no_sessions(
         self,
@@ -1230,6 +1266,26 @@ class TestSessionProbe(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pool.ready_proxies(), [self._P1])
         self.assertEqual(pool.failed_proxies(), [self._P2])
         hung.close_sessions.assert_awaited()
+
+    async def test_probe_timeout_logs_at_debug(self) -> None:
+        hung: MagicMock = _make_api()
+
+        async def _probe(api: Any) -> ProbeOutcome:
+            await asyncio.Event().wait()
+            return ProbeOutcome.OK
+
+        with _patch_camoufox([hung]), self.assertLogs(
+            'scrape_exchange.tiktok.tiktok_session_pool', 'DEBUG',
+        ) as logs:
+            pool = self._pool(
+                [self._P1], AsyncMock(side_effect=_probe), timeout=0.05,
+            )
+            await asyncio.wait_for(pool.bootstrap(), timeout=5)
+        levels: list[int] = [
+            record.levelno for record in logs.records
+            if record.getMessage() == 'TikTok session probe timed out'
+        ]
+        self.assertEqual(levels, [logging.DEBUG])
 
     async def test_probe_exception_counts_as_failed(self) -> None:
         good: MagicMock = _make_api()
