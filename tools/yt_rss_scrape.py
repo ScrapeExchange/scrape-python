@@ -43,6 +43,7 @@ from pydantic import (
     AliasChoices, Field, field_validator, model_validator,
 )
 
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.file_management import (
     CHANNEL_RSS_FILE_PREFIX,
@@ -1040,7 +1041,7 @@ async def fetch_rss(
             _record_rss_failure(
                 timeout_kind, proxy_ip, proxy_port, pfl,
             )
-            logging.warning(
+            logging.debug(
                 'Timeout fetching RSS feed',
                 exc=exc,
                 extra=extra | {
@@ -1071,7 +1072,7 @@ async def fetch_rss(
                 _record_rss_failure(
                     'network', proxy_ip, proxy_port, pfl,
                 )
-                logging.warning(
+                logging.debug(
                     'Network error fetching RSS feed',
                     exc=exc, extra=extra | {'duration': duration},
                 )
@@ -2047,7 +2048,8 @@ async def process_channel(
         new_videos, queue_results,
     ):
         if isinstance(result, Exception):
-            logging.warning(
+            log_failure(
+                logging.getLogger(), result,
                 'Failed to process video',
                 exc=result, extra=extra
             )
@@ -2471,7 +2473,8 @@ def _log_channel_result(
         )
     elif (isinstance(result, BaseException)
             and not isinstance(result, FileExistsError)):
-        logging.warning(
+        log_failure(
+            logging.getLogger(), result,
             'Channel failed',
             exc_info=result,
             extra={

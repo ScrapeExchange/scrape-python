@@ -19,6 +19,7 @@ from playwright.async_api import (
     async_playwright,
 )
 
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.tiktok.tiktok_camoufox_api import camoufox_launch_options
 from scrape_exchange.twitch.settings import TwitchScraperSettings
 from scrape_exchange.twitch.twitch_metrics import (
@@ -74,13 +75,38 @@ class TwitchSessionPool:
         self._playwright: Playwright | None = None
         self._launch_lock: asyncio.Lock = asyncio.Lock()
 
-    async def _launch(self, proxy: str) -> Browser:
+    async def _launch(
+        self, proxy: str, deadline: float | None = None,
+    ) -> Browser:
+        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        if deadline is None:
+            deadline = (
+                loop.time() + self.settings.session_bootstrap_timeout_seconds
+            )
         if self._playwright is None:
             self._playwright = await async_playwright().start()
         browser_proxy: dict[str, str] | None = _browser_proxy(proxy)
-        options: dict = {}
+        options: dict
         # IP discovery uses external services and can fail transiently.
-        # The bootstrap deadline still bounds all attempts and sleeps.
+        # The bootstrap deadline still bounds all attempts and sleeps;
+        # they run in a thread or sleep, so an asyncio deadline is safe.
+        async with asyncio.timeout_at(deadline):
+            options = await self._launch_options(browser_proxy)
+        # Pass per-browser environment directly, avoiding process-wide
+        # CAMOU_CONFIG changes while other proxy sessions are running.
+        # Playwright enforces the rest of the deadline: cancelling a
+        # Playwright call orphans its reply future.
+        return await self._playwright.firefox.launch(
+            headless=True, executable_path=str(options['executable_path']),
+            args=options.get('args'), env=options.get('env'),
+            proxy=cast(ProxySettings | None, browser_proxy),
+            timeout=max(deadline - loop.time(), 0.001) * 1000,
+        )
+
+    async def _launch_options(
+        self, browser_proxy: dict[str, str] | None,
+    ) -> dict:
+        options: dict = {}
         for attempt in range(3):
             try:
                 options = await asyncio.to_thread(
@@ -91,27 +117,25 @@ class TwitchSessionPool:
                 if attempt == 2:
                     raise
                 delay: int = 2 ** (attempt + 1)
-                _LOGGER.warning(
+                # The lookup runs through the proxy: a connectivity issue.
+                _LOGGER.debug(
                     'Twitch public-IP lookup failed; '
                     f'retrying in {delay}s (attempt {attempt + 2}/3)',
                 )
                 await asyncio.sleep(delay)
-        # Pass per-browser environment directly, avoiding process-wide
-        # CAMOU_CONFIG changes while other proxy sessions are running.
-        return await self._playwright.firefox.launch(
-            headless=True, executable_path=str(options['executable_path']),
-            args=options.get('args'), env=options.get('env'),
-            proxy=cast(ProxySettings | None, browser_proxy),
-        )
+        return options
 
     async def _bootstrap_one(self, proxy: str) -> bool:
         browser: Browser | None = None
         try:
             await self.limiter.acquire(TwitchCallType.BOOTSTRAP, proxy=proxy)
-            async with self._launch_lock, asyncio.timeout(
-                self.settings.session_bootstrap_timeout_seconds,
-            ):
-                browser = await self._launch(proxy)
+            async with self._launch_lock:
+                loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+                browser = await self._launch(
+                    proxy,
+                    loop.time()
+                    + self.settings.session_bootstrap_timeout_seconds,
+                )
                 context: BrowserContext = await browser.new_context(
                     locale='en-US', service_workers='block',
                 )
@@ -124,7 +148,8 @@ class TwitchSessionPool:
             raise
         except Exception as exc:  # noqa: BLE001 - close partial browser startup
             # Browser errors can include proxy credentials. Log type only.
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 f'Twitch browser startup failed: {type(exc).__name__}',
             )
             return False

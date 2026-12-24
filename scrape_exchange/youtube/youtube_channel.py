@@ -30,6 +30,7 @@ from ..datatypes import SocialNetworks
 import random
 
 from prometheus_client import Counter
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.scraper_metrics import METRIC_CHANNEL_ABOUT_FAILURES
 
 from scrape_exchange.worker_id import get_worker_id
@@ -1121,7 +1122,8 @@ class YouTubeChannel:
         self.content_partial = True
         self.video_ids_complete = False
         self.video_listing_complete = False
-        _LOGGER.warning(
+        log_failure(
+            _LOGGER, exc,
             'Channel content fetch failed; keeping the partial result',
             extra={
                 'channel_handle': self.channel_handle,
@@ -1165,7 +1167,8 @@ class YouTubeChannel:
             _LOGGER.warning('About page not found for channel', extra=extra)
             raise
         except Exception as exc:
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 'Error fetching about page for channel', exc=exc, extra=extra
             )
             raise RuntimeError(
@@ -1845,7 +1848,8 @@ class YouTubeChannel:
                 status_class='error', worker_id=worker_id,
                 proxy_file=proxy_file,
             ).observe(duration)
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 'InnerTube channel_id resolver failed',
                 exc=exc,
                 extra=extra | {

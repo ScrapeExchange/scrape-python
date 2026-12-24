@@ -163,6 +163,24 @@ class TestAttemptTrail(unittest.IsolatedAsyncioTestCase):
         queue.return_to_queue.assert_awaited_once_with(VIDEO_ID)
         queue.mark.assert_not_awaited()
 
+    async def test_connectivity_only_exhaustion_logs_at_debug(self) -> None:
+        queue: MagicMock = _queue(False)
+        fm: MagicMock = MagicMock(write_file=AsyncMock())
+        with patch.object(
+            tool, '_fetch_video_payload',
+            side_effect=[ConnectionResetError('reset')] * 3,
+        ), self.assertLogs(_LOGGER_NAME, level='DEBUG') as logs:
+            await tool._scrape_one_queued(
+                VIDEO_ID, queue=queue, settings=_settings(enabled=False),
+                pool=_pool(), proxy=_PROXY, fm=fm,
+            )
+        exhausted: list[logging.LogRecord] = [
+            record for record in logs.records
+            if record.getMessage() == _EXHAUSTED
+        ]
+        self.assertEqual(len(exhausted), 1)
+        self.assertEqual(exhausted[0].levelno, logging.DEBUG)
+
     async def test_trail_has_no_proxy_url(self) -> None:
         queue: MagicMock = _queue(False)
         with self.assertLogs(_LOGGER_NAME, level='WARNING') as logs:

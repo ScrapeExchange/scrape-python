@@ -47,6 +47,7 @@ from scrape_exchange.channel_scrape_queue import (
     ChannelScrapeQueueSettings,
     RedisChannelScrapeQueue,
 )
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_map import CreatorMap, RedisCreatorMap
 from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.logging import configure_logging
@@ -814,7 +815,8 @@ async def choose_random_search_terms(
             random.choice(_OFFLINE_RANDOM_TERMS)
             for _ in range(count)
         ]
-        _LOGGER.warning(
+        log_failure(
+            _LOGGER, exc,
             'Random-word lookup failed; using offline fallback',
             exc=exc,
             extra={'fallback': fallback, 'language': lang},
@@ -1070,7 +1072,8 @@ async def _fetch_page_with_retry(
                 retry_available = False
             else:
                 action = 'giving up on term'
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 f'InnerTube search page failed; {action}',
                 exc=exc,
                 extra={

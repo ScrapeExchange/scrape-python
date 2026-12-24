@@ -10,6 +10,7 @@ the video IDs, playlist data, course data, post data, and product data.
 
 import asyncio
 import functools
+import logging
 import random
 import ssl
 import threading
@@ -27,6 +28,7 @@ from innertube.errors import RequestError as InnerTubeRequestError
 from innertube.locale import Locale
 
 from scrape_exchange._lazy_async_pool import _LazyAsyncPool
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.proxy_loader import _POOLED_HTTPX_LIMITS
 from scrape_exchange.youtube.youtube_types import YouTubeChannelPageType
 from scrape_exchange.youtube.channel_errors import (
@@ -520,7 +522,8 @@ class YouTubeChannelTabs:
                 # the other tabs' content and record the failure.
                 self.failed_tabs.add(title)
                 self.enumeration_complete = False
-                _LOGGER.warning(
+                log_failure(
+                    _LOGGER, result,
                     'Channel tab raised; the other tabs keep their '
                     'content',
                     exc=result,
@@ -751,7 +754,8 @@ class YouTubeChannelTabs:
                     outcome='failure',
                 ).inc()
             self._mark_tab_failed(metric_base, title)
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 'Channel tab failed; the other tabs keep their content',
                 exc=exc,
                 extra=extra | {'tab': title},
@@ -826,7 +830,8 @@ class YouTubeChannelTabs:
         except Exception as exc:
             outcome = 'failure'
             self._mark_tab_failed(metric_base, HOME_TAB)
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 'Home tab playlists failed; keeping what was collected',
                 exc=exc,
                 extra=extra,
@@ -863,7 +868,8 @@ class YouTubeChannelTabs:
                     outcome='failure',
                 ).inc()
                 self._mark_tab_failed(metric_base, HOME_TAB)
-                _LOGGER.warning(
+                log_failure(
+                    _LOGGER, exc,
                     'Album panel page failed; keeping the albums '
                     'collected before it',
                     exc=exc,
@@ -1040,7 +1046,8 @@ class YouTubeChannelTabs:
                 **metric_base, page_type='initial', outcome='failure',
             ).inc()
             self._mark_tab_failed(metric_base, UPLOADS_TAB)
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 'Uploads playlist listing failed; the other tabs keep '
                 'their content',
                 exc=exc,
@@ -1143,7 +1150,8 @@ class YouTubeChannelTabs:
                 if listing:
                     self.listing_state[title] = continuation_token
                 self._mark_tab_failed(metric_base, title)
-                _LOGGER.warning(
+                log_failure(
+                    _LOGGER, exc,
                     'Channel tab page failed; keeping the IDs collected '
                     'before it',
                     exc=exc,
@@ -1549,7 +1557,8 @@ class YouTubeChannelTabs:
                     outcome='failure',
                 ).inc()
                 self._mark_tab_failed(metric_base, title)
-                _LOGGER.warning(
+                log_failure(
+                    _LOGGER, exc,
                     'Channel playlists page failed; keeping the '
                     'playlists collected before it',
                     exc=exc,
@@ -1789,13 +1798,15 @@ class YouTubeChannelTabs:
                     if attempt < max_retries:
                         await AsyncYouTubeClient._delay(penalty, penalty)
                 else:
-                    _LOGGER.error(
+                    log_failure(
+                        _LOGGER, exc,
                         'InnerTube BROWSE error',
                         exc=exc,
                         extra=extra | {
                             'attempt': attempt, 'max_retries': max_retries,
                             'penalty_seconds': penalty,
                         },
+                        level=logging.ERROR,
                     )
                     if attempt < max_retries:
                         await AsyncYouTubeClient._delay(
@@ -1839,13 +1850,15 @@ class YouTubeChannelTabs:
                         'status_class': 'error',
                     },
                 )
-                _LOGGER.error(
+                log_failure(
+                    _LOGGER, exc,
                     'InnerTube BROWSE error',
                     exc=exc,
                     extra=extra | {
                         'attempt': attempt,
                         'max_retries': max_retries,
                     },
+                    level=logging.ERROR,
                 )
                 if attempt < max_retries:
                     await AsyncYouTubeClient._delay(penalty - 1, penalty)

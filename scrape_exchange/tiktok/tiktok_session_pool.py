@@ -31,6 +31,7 @@ from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
 from scrape_exchange.browser_memory import BrowserMemory, browser_memory
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.tiktok.tiktok_metrics import (
     BROWSER_MEMORY_BYTES,
     BROWSER_PROCESSES,
@@ -169,6 +170,34 @@ async def _await_with_watchdog(
         if not task.done():
             task.cancel()
         raise
+
+
+async def _run_with_deadline(awaitable: Any, timeout: float) -> Any:
+    '''Await *awaitable* in its own task; on timeout cancel that task,
+    wait for it to finish, then raise TimeoutError.
+
+    Unlike ``asyncio.wait_for`` (which runs the coroutine in the
+    caller's task since Python 3.12), the task ends *cancelled*.
+    Playwright cancels a pending reply future only when the task that
+    sent the request ends cancelled; otherwise closing the browser
+    later rejects the orphaned future and asyncio logs "Future
+    exception was never retrieved".'''
+    task: asyncio.Task = asyncio.create_task(awaitable)
+    try:
+        done: set[asyncio.Task]
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except BaseException:
+        task.cancel()
+        await asyncio.wait({task})
+        raise
+    if task in done:
+        return task.result()
+    task.cancel()
+    await asyncio.wait({task})
+    if not task.cancelled():
+        # The awaitable finished while being cancelled.
+        return task.result()
+    raise TimeoutError()
 
 
 def _proxy_key(proxy: str) -> str:
@@ -588,13 +617,12 @@ class TikTokSessionPool:
         outcome: ProbeOutcome
         try:
             outcome = await _await_with_watchdog(
-                asyncio.wait_for(
-                    self._probe(api),
-                    timeout=self._probe_timeout_seconds,
+                _run_with_deadline(
+                    self._probe(api), self._probe_timeout_seconds,
                 ),
             )
         except TimeoutError:
-            _LOGGER.warning(
+            _LOGGER.debug(
                 'TikTok session probe timed out',
                 extra={
                     'proxy_endpoint': proxy_key,
@@ -604,7 +632,8 @@ class TikTokSessionPool:
             )
             outcome = ProbeOutcome.FAILED
         except Exception as exc:
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 'TikTok session probe raised',
                 extra={
                     'proxy_endpoint': proxy_key,
@@ -696,12 +725,15 @@ class TikTokSessionPool:
                 proxy, camoufox,
             )
         except Exception as exc:
-            _LOGGER.exception(
+            log_failure(
+                _LOGGER, exc,
                 'TikTok session bootstrap failed; excluding proxy',
+                exc_info=True,
                 extra={
                     'proxy_endpoint': proxy_key,
                     'error': str(exc),
                 },
+                level=logging.ERROR,
             )
             self._failed.add(proxy)
             return None
@@ -743,7 +775,8 @@ class TikTokSessionPool:
                 proxy, _load_camoufox(),
             )
         except Exception as exc:
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 'TikTok browser recycle failed; keeping old browser',
                 extra={
                     'proxy_endpoint': bound.proxy_key,
@@ -1041,7 +1074,8 @@ class TikTokSessionPool:
                     bound.session.ms_token = token
             self._record_refresh('success')
         except Exception as exc:
-            _LOGGER.warning(
+            log_failure(
+                _LOGGER, exc,
                 'TikTok ms_token refresh failed',
                 extra={
                     'proxy_endpoint': proxy_key, 'error': str(exc),

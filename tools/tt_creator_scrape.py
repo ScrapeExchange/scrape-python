@@ -40,6 +40,7 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import NoDecode
 from redis import exceptions as redis_exceptions
 
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_map import (
     CreatorMap,
     RedisCreatorMap,
@@ -796,7 +797,8 @@ async def _handle_failure(
         ).inc()
     else:
         await queue.release(username)
-    _LOGGER.warning(
+    log_failure(
+        _LOGGER, exc,
         'Creator scrape failed',
         extra={
             'username': username,
@@ -1717,7 +1719,8 @@ async def _resolve_and_enqueue_short_url(
             user_agent=settings.creator_short_url_user_agent,
         )
     except Exception as exc:  # defensive: resolver shouldn't raise
-        _LOGGER.warning(
+        log_failure(
+            _LOGGER, exc,
             'Short URL resolution crashed',
             extra={'short_url': short_url, 'error': str(exc)},
         )

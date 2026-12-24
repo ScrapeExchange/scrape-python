@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 # whose httpx_curl_cffi transport is built on it.
 import httpx
 
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 
 from .youtube_client import (
@@ -513,7 +514,8 @@ class YouTubeCookieJar:
 
             except Exception as exc:
                 cause: BaseException = exc.__cause__ or exc
-                _LOGGER.warning(
+                log_failure(
+                    _LOGGER, exc,
                     'Failed to acquire cookies for proxy',
                     exc=exc,
                     extra={

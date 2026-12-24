@@ -3,7 +3,10 @@
 import asyncio
 import json
 import unittest
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from scrape_exchange.twitch.settings import TwitchScraperSettings
 from scrape_exchange.twitch.twitch_browser import (
@@ -128,3 +131,62 @@ class TestBrowserCollection(unittest.IsolatedAsyncioTestCase):
                 MagicMock(acquire=AsyncMock()), 'direct',
             )
         page.remove_listener.assert_called_once()
+
+    async def test_slow_navigation_times_out_inside_playwright(
+        self,
+    ) -> None:
+        '''A cancelled goto orphans Playwright's reply future, which
+        page.close() then rejects: "Future exception was never
+        retrieved". goto must time out in Playwright instead.'''
+        cancelled: list[bool] = []
+
+        async def slow_goto(*args: Any, **kwargs: Any) -> None:
+            try:
+                await asyncio.sleep(kwargs['timeout'] / 1000)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            raise PlaywrightTimeoutError('Timeout exceeded')
+
+        page: MagicMock = MagicMock()
+        page.route = AsyncMock()
+        page.unroute = AsyncMock()
+        page.goto = AsyncMock(side_effect=slow_goto)
+        settings: TwitchScraperSettings = TwitchScraperSettings(
+            _env_file=None, _cli_parse_args=[],
+            creator_data_wait_seconds=0.01,
+            creator_profile_timeout_seconds=0.05,
+        )
+        with self.assertRaises(PlaywrightTimeoutError):
+            await fetch_profile(
+                page, 'example', settings,
+                MagicMock(acquire=AsyncMock()), 'direct',
+            )
+        self.assertEqual(cancelled, [])
+
+    async def test_navigation_shares_the_profile_deadline(self) -> None:
+        '''Time spent before goto (rate limiter, routing) comes out of
+        the navigation timeout, and an expired deadline is not spent
+        reading the page.'''
+        page: MagicMock = MagicMock()
+
+        async def slow_route(*args: Any) -> None:
+            await asyncio.sleep(0.03)
+
+        page.route = AsyncMock(side_effect=slow_route)
+        page.unroute = AsyncMock()
+        page.goto = AsyncMock(return_value=MagicMock(status=200))
+        page.content = AsyncMock(return_value='')
+        page.url = 'https://localhost/example/about'
+        settings: TwitchScraperSettings = TwitchScraperSettings(
+            _env_file=None, _cli_parse_args=[],
+            creator_data_wait_seconds=0.05,
+            creator_profile_timeout_seconds=0.05,
+        )
+        with self.assertRaises(TimeoutError):
+            await fetch_profile(
+                page, 'example', settings,
+                MagicMock(acquire=AsyncMock()), 'direct',
+            )
+        self.assertLess(page.goto.await_args.kwargs['timeout'], 50)
+        page.content.assert_not_awaited()

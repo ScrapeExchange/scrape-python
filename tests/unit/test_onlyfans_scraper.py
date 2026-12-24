@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.redis_client import redis_slowdown_settings
 from scrape_exchange.onlyfans.endpoints import PROFILE_BASE_URL
@@ -109,6 +111,47 @@ class TestOnlyFansBrowser(unittest.IsolatedAsyncioTestCase):
         })
         self.assertNotIn('storage_state', browser.new_context.await_args.kwargs)
         self.assertTrue(browser.close.await_count)
+
+    async def test_slow_browser_launch_times_out_inside_playwright(
+        self,
+    ) -> None:
+        '''firefox.launch gets the start-up deadline as its Playwright
+        timeout and is never cancelled by an asyncio timeout.'''
+        cancelled: list[bool] = []
+
+        async def slow_launch(**kwargs: Any) -> None:
+            try:
+                await asyncio.sleep(kwargs['timeout'] / 1000)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            raise PlaywrightTimeoutError('Timeout exceeded')
+
+        driver: MagicMock = MagicMock()
+        driver.firefox.launch = AsyncMock(side_effect=slow_launch)
+        manager: MagicMock = MagicMock()
+        manager.__aenter__ = AsyncMock(return_value=driver)
+        manager.__aexit__ = AsyncMock(return_value=False)
+        with (
+            patch(
+                'scrape_exchange.onlyfans.onlyfans_browser.async_playwright',
+                return_value=manager,
+            ),
+            patch(
+                'scrape_exchange.onlyfans.onlyfans_browser.'
+                'camoufox_launch_options',
+                return_value={'executable_path': '/tmp/test-browser'},
+            ),
+            self.assertRaises(PlaywrightTimeoutError),
+        ):
+            async with anonymous_browser(
+                None, settings(browser_timeout_seconds=0.05),
+            ):
+                pass
+        self.assertEqual(cancelled, [])
+        self.assertLessEqual(
+            driver.firefox.launch.await_args.kwargs['timeout'], 50,
+        )
 
     def setUp(self) -> None:
         self.proxy: str = 'http://localhost:8888'
@@ -221,6 +264,57 @@ class TestOnlyFansBrowser(unittest.IsolatedAsyncioTestCase):
                 settings(profile_timeout_seconds=0.02),
             )
         self.assertTrue(self.page.close.await_count)
+
+    async def test_slow_navigation_times_out_inside_playwright(
+        self,
+    ) -> None:
+        '''A slow goto must hit Playwright's own timeout, never be
+        cancelled by fetch_profile: a cancelled goto leaves Playwright's
+        reply future orphaned, and page.close() then sets an exception
+        on it that asyncio logs as "Future exception was never
+        retrieved".'''
+        cancelled: list[bool] = []
+
+        async def slow_goto(url: str, **kwargs: Any) -> None:
+            try:
+                await asyncio.sleep(kwargs['timeout'] / 1000)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            raise PlaywrightTimeoutError('Timeout exceeded')
+
+        self.page.goto.side_effect = slow_goto
+        with self.assertRaises(PlaywrightTimeoutError):
+            await fetch_profile(
+                self.context, 'example', self.limiter, self.proxy,
+                settings(profile_timeout_seconds=0.05),
+            )
+        self.assertEqual(cancelled, [])
+        self.assertTrue(self.page.close.await_count)
+
+    async def test_profile_wait_shares_the_navigation_deadline(
+        self,
+    ) -> None:
+        '''goto and the wait for the profile response share one
+        profile_timeout_seconds budget.'''
+        budget: float = 0.2
+
+        async def half_budget_goto(
+            url: str, **kwargs: Any,
+        ) -> SimpleNamespace:
+            self.assertLessEqual(kwargs['timeout'], budget * 1000)
+            await asyncio.sleep(budget * 0.6)
+            return SimpleNamespace(status=200)
+
+        self.page.goto.side_effect = half_budget_goto
+        loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+        started: float = loop.time()
+        with self.assertRaises(TimeoutError):
+            await fetch_profile(
+                self.context, 'example', self.limiter, self.proxy,
+                settings(profile_timeout_seconds=budget),
+            )
+        self.assertLess(loop.time() - started, budget * 1.4)
 
     async def test_wrong_profile_and_login_redirect_are_not_saved(self) -> None:
         self.payload = public_profile(username='other')

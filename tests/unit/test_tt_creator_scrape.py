@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import tempfile
+import logging
 import unittest
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -421,6 +422,25 @@ class TestHandleFailure(unittest.IsolatedAsyncioTestCase):
             300,
         )
         q.remove.assert_not_awaited()
+
+    async def test_connectivity_failure_logs_at_debug(self) -> None:
+        error: BaseException
+        for error, level in (
+            (TimeoutError('navigation timeout'), logging.DEBUG),
+            (RuntimeError('TikTok bot detection: empty response body'),
+             logging.WARNING),
+        ):
+            with self.subTest(error=type(error).__name__), self.assertLogs(
+                'tools.tt_creator_scrape', 'DEBUG',
+            ) as logs:
+                await tool._handle_failure(
+                    error, 'u', self._queue(), _settings(),
+                )
+            levels: list[int] = [
+                record.levelno for record in logs.records
+                if record.getMessage() == 'Creator scrape failed'
+            ]
+            self.assertEqual(levels, [level])
 
     async def test_rate_limit_releases_with_long_retry(self) -> None:
         q: MagicMock = self._queue()

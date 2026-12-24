@@ -33,6 +33,10 @@ from pydantic_settings import NoDecode
 from redis import exceptions as redis_exceptions
 from TikTokApi.exceptions import TikTokException
 
+from scrape_exchange.connectivity import (
+    is_connectivity_error,
+    log_failure,
+)
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.proxy_loader import proxy_file_label
 from scrape_exchange.redis_client import redis_from_url
@@ -558,6 +562,8 @@ async def _scrape_one_queued(
     deferrer: RateLimitDeferrer | None = None,
 ) -> None:
     attempt_failures: list[tuple[int, str, str]] = []
+    # Every failed attempt was a network/proxy problem: log at DEBUG.
+    only_connectivity: bool = True
     outcome: str = 'error'
     reached: bool = False
     try:
@@ -572,13 +578,16 @@ async def _scrape_one_queued(
         )
         proxy_file: str = _proxy_file_label(proxy)
 
-        def log_attempt_failures(message: str) -> None:
+        def log_attempt_failures(
+            message: str, level: int = logging.WARNING,
+        ) -> None:
             video_id: str | None
             try:
                 video_id = _video_id_from_ref(video_ref)
             except ValueError:
                 video_id = None
-            _LOGGER.warning(
+            _LOGGER.log(
+                level,
                 message,
                 extra={
                     'video_id': video_id,
@@ -598,6 +607,9 @@ async def _scrape_one_queued(
                 reason: str = classify_tiktok_error(exc)
                 attempt_number: int = len(attempt_failures) + 1
                 attempt_failures.append((attempt_number, proxy_ip, reason))
+                only_connectivity = (
+                    only_connectivity and is_connectivity_error(exc)
+                )
                 last_reason = reason
                 METRIC_SCRAPE_FAILURES.labels(
                     platform=PLATFORM,
@@ -677,7 +689,10 @@ async def _scrape_one_queued(
                     last_error=reason,
                 )
                 reached = True
-                log_attempt_failures('TikTok video attempts exhausted')
+                log_attempt_failures(
+                    'TikTok video attempts exhausted',
+                    logging.DEBUG if only_connectivity else logging.WARNING,
+                )
                 return
             else:
                 outcome = 'success'
@@ -719,7 +734,10 @@ async def _scrape_one_queued(
             last_error=f'transient retries exhausted: {last_reason}',
         )
         reached = True
-        log_attempt_failures('TikTok video attempts exhausted')
+        log_attempt_failures(
+            'TikTok video attempts exhausted',
+            logging.DEBUG if only_connectivity else logging.WARNING,
+        )
     finally:
         attempts: int = len(attempt_failures) + int(outcome == 'success')
         ATTEMPTS_PER_ITEM.labels(
@@ -782,10 +800,13 @@ async def _queue_driven_loop(
                     fm=fm,
                     deferrer=deferrer,
                 )
-            except Exception:
-                _LOGGER.exception(
+            except Exception as exc:
+                log_failure(
+                    _LOGGER, exc,
                     'Unexpected error scraping TikTok video',
                     extra={'video_ref': video_ref},
+                    exc_info=True,
+                    level=logging.ERROR,
                 )
             finally:
                 inflight.task_done()

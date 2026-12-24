@@ -1,6 +1,7 @@
 '''Daemon processing with real queue state and compressed files.'''
 
 import asyncio
+import logging
 import tempfile
 import unittest
 from collections.abc import AsyncIterator
@@ -147,6 +148,46 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (await self.queue.show_member('example'))['state'], 'removed',
         )
+
+    async def test_connectivity_failure_logs_at_debug(self) -> None:
+        for error, level in (
+            (TimeoutError(), logging.DEBUG),
+            (ProfileRateLimitError(), logging.WARNING),
+        ):
+            with self.subTest(error=type(error).__name__):
+                await self.queue.reschedule('example')
+                await self.queue.claim_batch(1, 'test')
+                with (
+                    patch('tools.tw_creator_scrape.fetch_profile',
+                          AsyncMock(side_effect=error)),
+                    self.assertLogs('tools.tw_creator_scrape', 'DEBUG') as logs,
+                ):
+                    await self.process()
+                self.assertEqual(
+                    [record.levelno for record in logs.records], [level],
+                )
+
+    async def test_profile_fetch_is_not_cancelled_by_the_tool(self) -> None:
+        '''fetch_profile bounds its own Playwright calls; an outer
+        asyncio timeout would cancel a navigation mid-flight and orphan
+        Playwright's reply future.'''
+        cancelled: list[bool] = []
+
+        async def slow_fetch(*args: object, **kwargs: object) -> None:
+            try:
+                await asyncio.sleep(0.1)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            raise TimeoutError('Playwright navigation timeout')
+
+        self.settings = self.settings.model_copy(
+            update={'creator_profile_timeout_seconds': 0.05},
+        )
+        with patch('tools.tw_creator_scrape.fetch_profile',
+                   AsyncMock(side_effect=slow_fetch)):
+            await self.process()
+        self.assertEqual(cancelled, [])
 
     async def test_only_definitive_unavailable_is_terminal(self) -> None:
         for error, reason, expected_state in (
