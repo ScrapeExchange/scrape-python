@@ -41,11 +41,11 @@ from typing import Any, Awaitable, Callable
 
 from pydantic import AliasChoices, Field
 
-from scrape_exchange.tiktok.settings import TikTokScraperSettings
 from scrape_exchange.tiktok.tiktok_error_classification import (
     classify_tiktok_error,
 )
 from scrape_exchange.util import extract_proxy_ip
+from tools.tt_creator_scrape import CreatorSettings
 
 ALL_MODES: tuple[str, ...] = ('http', 'browser', 'video')
 UNKNOWN_COUNTRY: str = 'unknown'
@@ -54,8 +54,12 @@ RETRY_OUTCOMES: frozenset[str] = frozenset(
 )
 
 
-class BenchSettings(TikTokScraperSettings):
-    '''Configuration for ``tt_endpoint_bench.py``.'''
+class BenchSettings(CreatorSettings):
+    '''
+    Configuration for ``tt_endpoint_bench.py``. Derives from the
+    creator scraper's settings because browser mode passes these to
+    its ``_scrape_one``, which reads creator-only fields.
+    '''
 
     bench_creator_seeds: str = Field(
         default='',

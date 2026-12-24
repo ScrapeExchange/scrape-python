@@ -272,6 +272,13 @@ class TestSettings(unittest.TestCase):
         )
         self.assertEqual(s.creator_seed_list, ['a', 'b'])
 
+    def test_settings_carry_creator_scraper_fields(self) -> None:
+        # Browser mode hands these settings to the creator scraper's
+        # _scrape_one, which reads creator-only fields.
+        s: BenchSettings = BenchSettings(_env_file=None)
+        self.assertIsInstance(s.creator_video_ref_count, int)
+        self.assertIsInstance(s.creator_playlist_ref_count, int)
+
     def test_bad_proxy_file_exits_2(self) -> None:
         env = {'PROXY_FILES': '/nonexistent/none.lst'}
         with mock.patch.dict('os.environ', env), \
