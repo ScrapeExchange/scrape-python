@@ -1,12 +1,18 @@
 '''Tests for scrape_exchange.connectivity.'''
 
 import errno
+import json
 import logging
+import os
 import socket
 import ssl
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 import httpx
+import httpx2
 from camoufox.exceptions import InvalidIP
 from curl_cffi.requests import exceptions as curl_exceptions
 from playwright._impl._errors import TargetClosedError
@@ -41,6 +47,8 @@ class TestIsConnectivityError(unittest.TestCase):
             OSError(errno.ENETUNREACH, 'Network is unreachable'),
             httpx.ConnectError('refused'), httpx.ProxyError('407'),
             httpx.RemoteProtocolError('Server disconnected'),
+            httpx2.ConnectTimeout('connect'), httpx2.ProxyError('407'),
+            httpx2.ReadError('read'),
             curl_exceptions.ProxyError('proxy'),
             curl_exceptions.Timeout('timeout'),
             curl_exceptions.ConnectionError('conn'),
@@ -74,6 +82,7 @@ class TestIsConnectivityError(unittest.TestCase):
             PermissionError(), FileNotFoundError(),
             OSError(errno.EADDRNOTAVAIL, 'Cannot assign address'),
             httpx.UnsupportedProtocol('ftp'),
+            httpx2.UnsupportedProtocol('ftp'),
             PlaywrightError('Execution context was destroyed'),
             DownloadError('ERROR: This video is private'),
             RuntimeError('Profile request failed (HTTP 500)'),
@@ -130,6 +139,31 @@ class TestLogFailure(unittest.TestCase):
             log_failure(logger, ValueError(), 'bad')
         self.assertEqual(logs.records[0].funcName,
                          'test_reports_the_calling_line')
+
+
+class TestConnectivityImportCost(unittest.TestCase):
+    def test_import_loads_no_scraping_libraries(self) -> None:
+        '''The browserless upload image imports this module; it must
+        not pull in the browser or scraping libraries it classifies.'''
+        code: str = (
+            'import sys, json\n'
+            'import scrape_exchange.connectivity\n'
+            'print(json.dumps(sorted({m.split(".")[0] for m in sys.modules})))'
+        )
+        root: Path = Path(__file__).resolve().parents[2]
+        env: dict[str, str] = dict(os.environ, PYTHONPATH=str(root))
+        out: str = subprocess.run(
+            [sys.executable, '-c', code], cwd=root, env=env, check=True,
+            capture_output=True, text=True,
+        ).stdout
+        loaded: set[str] = set(json.loads(out.splitlines()[-1]))
+        self.assertEqual(
+            sorted(loaded & {
+                'camoufox', 'playwright', 'yt_dlp', 'curl_cffi', 'httpx',
+                'httpx2',
+            }),
+            [],
+        )
 
 
 if __name__ == '__main__':

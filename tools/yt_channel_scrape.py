@@ -56,6 +56,7 @@ from scrape_exchange.channel_scrape_queue import (
     parse_channel_priority_queues,
     parse_channel_priority_weights,
 )
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.creator_map import (
     CreatorMap,
@@ -1381,11 +1382,13 @@ async def scrape_channels(
                 raise
             except Exception as exc:
                 errors += 1
-                logging.error(
+                log_failure(
+                    logging.getLogger(), exc,
                     'Unexpected error in channel '
                     'scrape worker',
                     exc=exc,
                     extra={'channel_id': channel_id},
+                    level=logging.ERROR,
                 )
                 if errors > 100:
                     abort = True
@@ -1503,7 +1506,8 @@ async def _drain_priority_directory(
             try:
                 handle = await resolve_channel_id(channel_id)
             except Exception as exc:
-                logging.warning(
+                log_failure(
+                    logging.getLogger(), exc,
                     'Priority drain: resolve_channel_id raised; '
                     'enqueuing by channel_id without a handle',
                     extra={
@@ -1531,7 +1535,8 @@ async def _drain_priority_directory(
                         handle,
                     )
             except Exception as exc:
-                logging.warning(
+                log_failure(
+                    logging.getLogger(), exc,
                     'Priority drain: channel handle resolution '
                     'raised',
                     extra={
@@ -1658,7 +1663,8 @@ async def _priority_drain_loop(
                 channel_queue=channel_queue,
             )
         except Exception as exc:
-            logging.warning(
+            log_failure(
+                logging.getLogger(), exc,
                 'Priority drain cycle raised; will retry next cycle',
                 extra={'error': str(exc)},
             )
@@ -2162,9 +2168,12 @@ async def _scrape_scheduled_worker(
                 outcome='server_unavailable',
             ).inc()
         except Exception as exc:
-            logging.exception(
+            log_failure(
+                logging.getLogger(), exc,
                 'queued channel scrape failed after pop',
                 extra={'channel_id': channel_id},
+                exc_info=True,
+                level=logging.ERROR,
             )
             try:
                 await queue.mark_soft_unavailable(
@@ -2705,7 +2714,8 @@ async def _enqueue_discovered_channel_links(
             tally['processing_error'] = (
                 tally.get('processing_error', 0) + 1
             )
-            logging.warning(
+            log_failure(
+                logging.getLogger(), outcome,
                 'discovery: per-link processing failed',
                 exc_info=outcome,
                 extra=extra,
@@ -3061,10 +3071,11 @@ async def _scrape_one_queued(
                 http_client=http_client,
                 identity=identity,
             )
-        except Exception:
+        except Exception as exc:
             # Discovery is best-effort: it must never fail the
             # parent scrape.
-            logging.warning(
+            log_failure(
+                logging.getLogger(), exc,
                 'channel link discovery failed; scrape continues',
                 exc_info=True,
                 extra=extra,
@@ -3565,7 +3576,8 @@ def _record_scrape_failure(
         proxy_port=proxy_used_port,
         proxy_file=proxy_file_label(proxy_used or ''),
     ).inc()
-    logging.warning(
+    log_failure(
+        logging.getLogger(), exc,
         message, exc=exc, extra=extra | {
             'proxy_ip': proxy_used_ip,
             'proxy_port': proxy_used_port,

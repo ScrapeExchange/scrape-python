@@ -29,6 +29,7 @@ from pydantic import AliasChoices, Field, field_validator
 from yt_dlp.YoutubeDL import YoutubeDL
 
 from scrape_exchange.brotli import brotli_read_async
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.file_management import (
     COMPRESSED_JSON_SUFFIX,
     AssetFileManagement,
@@ -1373,9 +1374,12 @@ async def _queue_driven_loop(
                 # :func:`_scrape_one_queued`; this catch is
                 # a safety net against bugs there so one
                 # bad item cannot tear down the consumer.
-                logging.exception(
+                log_failure(
+                    logging.getLogger(), exc,
                     'Unexpected error scraping video',
                     extra={'video_id': entry.video_id},
+                    exc_info=True,
+                    level=logging.ERROR,
                 )
             finally:
                 inflight.task_done()

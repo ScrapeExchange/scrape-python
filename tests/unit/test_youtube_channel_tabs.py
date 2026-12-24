@@ -651,14 +651,18 @@ class TestBrowse(unittest.IsolatedAsyncioTestCase):
             'run_on_innertube_executor',
             return_value=pending,
         ):
+            # A proxy stall is a connectivity issue: logged at DEBUG.
             with self.assertLogs(
                 'scrape_exchange.youtube.youtube_channel_tabs',
-                level='ERROR',
-            ):
+                level='DEBUG',
+            ) as logs:
                 with self.assertRaises(RuntimeError) as ctx:
                     await tabs._browse(max_retries=1)
 
         self.assertIn('Failed to fetch tabbed data', str(ctx.exception))
+        self.assertIn(
+            'DEBUG', [record.levelname for record in logs.records],
+        )
         self.assertTrue(pending.cancelled())
         self.watchdog.touch_work.assert_called_once()
         mock_delay.assert_not_awaited()

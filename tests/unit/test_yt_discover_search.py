@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import signal
 import tempfile
@@ -201,6 +202,27 @@ class TestRandomSearchTerms(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(terms, ['Geschiedenis', 'Amsterdam'])
+
+    async def test_random_word_connectivity_failure_logs_at_debug(
+        self,
+    ) -> None:
+        settings = DiscoverSearchSettings(_cli_parse_args=[])
+        client = mock.AsyncMock()
+        client.get.side_effect = httpx2.ConnectError('refused')
+        with mock.patch(
+            'tools.yt_discover_search.httpx2.AsyncClient',
+        ) as client_type, self.assertLogs(
+            'tools.yt_discover_search', 'DEBUG',
+        ) as logs:
+            client_type.return_value.__aenter__.return_value = client
+            await choose_random_search_terms(
+                settings, count=2, random_word_language='nl',
+            )
+        levels: list[int] = [
+            record.levelno for record in logs.records
+            if record.getMessage().startswith('Random-word lookup failed')
+        ]
+        self.assertEqual(levels, [logging.DEBUG])
 
     async def test_filipino_words_come_from_tl_wikipedia(self) -> None:
         settings = DiscoverSearchSettings(_cli_parse_args=[])

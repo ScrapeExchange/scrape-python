@@ -10,6 +10,8 @@ import unittest
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx2 as httpx
+
 from scrape_exchange.youtube.channel_errors import (
     ChannelNotFoundError,
     ChannelRedirectedError,
@@ -163,6 +165,27 @@ class TestFailedContinuation(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(video_ids, {'a', 'b'})
                 self.assertEqual(tabs.failed_tabs, {'videos'})
                 self.assertFalse(tabs.enumeration_complete)
+
+    async def test_connectivity_page_failure_logs_at_debug(self) -> None:
+        error: BaseException
+        for error, level in (
+            (httpx.ConnectError('refused'), logging.DEBUG),
+            (RuntimeError('boom'), logging.WARNING),
+        ):
+            with self.subTest(error=type(error).__name__):
+                tabs: YouTubeChannelTabs = _tabs({
+                    'videos_p': _page(['a'], 't1'),
+                    't1': error,
+                })
+                with self.assertLogs(_TABS_LOGGER, 'DEBUG') as logs:
+                    await tabs._scrape_tab(VIDEOS_TAB, 'videos')
+                levels: list[int] = [
+                    record.levelno for record in logs.records
+                    if record.getMessage().startswith(
+                        'Channel tab page failed',
+                    )
+                ]
+                self.assertEqual(levels, [level])
 
     async def test_resumable_failure_saves_token_and_fails_tab(self) -> None:
         tabs: YouTubeChannelTabs = _tabs({

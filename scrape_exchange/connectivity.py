@@ -15,34 +15,56 @@ import logging
 import re
 import socket
 import ssl
+import sys
 
-import httpx
-from camoufox.exceptions import InvalidIP
-from curl_cffi.requests import exceptions as curl_exceptions
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-from yt_dlp.utils import YoutubeDLError
-
-_CONNECTIVITY_TYPES: tuple[type[BaseException], ...] = (
-    TimeoutError,
-    ConnectionError,
-    ssl.SSLError,
-    socket.gaierror,
-    httpx.TimeoutException,
-    httpx.NetworkError,
-    httpx.ProxyError,
-    httpx.RemoteProtocolError,
-    curl_exceptions.ConnectionError,
-    curl_exceptions.Timeout,
-    curl_exceptions.ProxyError,
-    curl_exceptions.SSLError,
-    curl_exceptions.DNSError,
-    curl_exceptions.ChunkedEncodingError,
-    curl_exceptions.IncompleteRead,
-    PlaywrightTimeoutError,
-    # Camoufox's public-IP lookup through the proxy failed.
-    InvalidIP,
+_STDLIB_TYPES: tuple[type[BaseException], ...] = (
+    TimeoutError, ConnectionError, ssl.SSLError, socket.gaierror,
 )
+
+# Connectivity exception classes of third-party libraries, by module
+# and attribute name. They are looked up only once their module has
+# been imported by someone else: an exception from a library that was
+# never loaded cannot be raised, and importing them here would pull the
+# browser stack into the browserless upload image.
+_LIBRARY_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ('httpx', (
+        'TimeoutException', 'NetworkError', 'ProxyError',
+        'RemoteProtocolError',
+    )),
+    ('httpx2', (
+        'TimeoutException', 'NetworkError', 'ProxyError',
+        'RemoteProtocolError',
+    )),
+    ('curl_cffi.requests.exceptions', (
+        'ConnectionError', 'Timeout', 'ProxyError', 'SSLError', 'DNSError',
+        'ChunkedEncodingError', 'IncompleteRead',
+    )),
+    ('playwright._impl._errors', ('TimeoutError',)),
+    # Camoufox's public-IP lookup through the proxy failed.
+    ('camoufox.exceptions', ('InvalidIP',)),
+)
+
+
+def _loaded_type(module: str, name: str) -> type[BaseException] | None:
+    loaded: object = sys.modules.get(module)
+    found: object = getattr(loaded, name, None)
+    if isinstance(found, type) and issubclass(found, BaseException):
+        return found
+    return None
+
+
+def _connectivity_types() -> tuple[type[BaseException], ...]:
+    found: list[type[BaseException]] = list(_STDLIB_TYPES)
+    module: str
+    names: tuple[str, ...]
+    for module, names in _LIBRARY_TYPES:
+        name: str
+        for name in names:
+            exc_type: type[BaseException] | None = _loaded_type(module, name)
+            if exc_type is not None:
+                found.append(exc_type)
+    return tuple(found)
+
 
 _NETWORK_ERRNOS: frozenset[int] = frozenset({
     errno.ECONNREFUSED, errno.ECONNRESET, errno.ECONNABORTED,
@@ -81,14 +103,22 @@ _YT_DLP_NETWORK_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _is_connectivity_error_single(exc: BaseException) -> bool:
-    if isinstance(exc, _CONNECTIVITY_TYPES):
+def _is_connectivity_error_single(
+    exc: BaseException, types: tuple[type[BaseException], ...],
+) -> bool:
+    if isinstance(exc, types):
         return True
     if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
         return True
-    if isinstance(exc, PlaywrightError):
+    playwright_error: type[BaseException] | None = _loaded_type(
+        'playwright._impl._errors', 'Error',
+    )
+    if playwright_error is not None and isinstance(exc, playwright_error):
         return bool(_BROWSER_NETWORK_ERROR.search(str(exc)))
-    if isinstance(exc, YoutubeDLError):
+    youtube_dl_error: type[BaseException] | None = _loaded_type(
+        'yt_dlp.utils', 'YoutubeDLError',
+    )
+    if youtube_dl_error is not None and isinstance(exc, youtube_dl_error):
         lowered: str = str(exc).lower()
         return any(
             pattern in lowered for pattern in _YT_DLP_NETWORK_PATTERNS
@@ -99,11 +129,12 @@ def _is_connectivity_error_single(exc: BaseException) -> bool:
 def is_connectivity_error(exc: BaseException) -> bool:
     '''True when *exc*, or an exception in its cause/context chain, is
     an outbound network or proxy failure.'''
+    types: tuple[type[BaseException], ...] = _connectivity_types()
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if _is_connectivity_error_single(current):
+        if _is_connectivity_error_single(current, types):
             return True
         current = current.__cause__ or current.__context__
     return False

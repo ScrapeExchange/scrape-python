@@ -2,6 +2,7 @@
 do not occupy worker slots for the full default budget.'''
 
 import importlib.util
+import logging
 import unittest
 
 from pathlib import Path
@@ -169,6 +170,62 @@ class TestFetchRssTimeoutCircuitWiring(
         )
         self.assertEqual(
             rate_limiter.report_rss_timeout.call_count, 0,
+        )
+
+
+class TestFetchRssConnectivityLogLevel(unittest.IsolatedAsyncioTestCase):
+    '''Timeouts and network errors fetching a feed are connectivity
+    issues and log at DEBUG.'''
+
+    async def _messages_at(
+        self, exc: BaseException, message: str,
+    ) -> list[int]:
+        rate_limiter: MagicMock = MagicMock()
+        rate_limiter.acquire = AsyncMock(return_value=None)
+        rate_limiter.report_proxy_result = AsyncMock()
+        rate_limiter.report_rss_success = MagicMock()
+        rate_limiter.report_rss_failure = MagicMock()
+        rate_limiter.report_rss_timeout = MagicMock()
+
+        class _RaisingClient:
+            async def get(self, url: str, **kwargs: object) -> None:
+                raise exc
+
+        with patch.object(
+            yt_rss_scrape, 'borrow_pooled_httpx_client_for_entry',
+            lambda entry: _RaisingClient(),
+        ), patch.object(
+            yt_rss_scrape.YouTubeRateLimiter, 'get',
+            return_value=rate_limiter,
+        ), self.assertLogs(level='DEBUG') as logs:
+            with self.assertRaises(type(exc)):
+                await yt_rss_scrape.fetch_rss(
+                    rss_url=(
+                        'https://example/feeds/videos.xml?channel_id=UC0'
+                    ),
+                    channel_handle='Test',
+                )
+        return [
+            record.levelno for record in logs.records
+            if record.getMessage().startswith(message)
+        ]
+
+    async def test_timeout_logs_at_debug(self) -> None:
+        self.assertEqual(
+            await self._messages_at(
+                httpx.ConnectTimeout('connect timed out'),
+                'Timeout fetching RSS feed',
+            ),
+            [logging.DEBUG],
+        )
+
+    async def test_network_error_logs_at_debug(self) -> None:
+        self.assertEqual(
+            await self._messages_at(
+                httpx.ConnectError('refused'),
+                'Network error fetching RSS feed',
+            ),
+            [logging.DEBUG],
         )
 
 

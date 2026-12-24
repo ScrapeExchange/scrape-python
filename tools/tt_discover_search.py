@@ -20,6 +20,7 @@ import httpx2 as httpx  # word-source fetches migrated to httpx2
 from pydantic import AliasChoices, Field
 from pydantic_settings import SettingsConfigDict
 
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.rate_limiter import RateLimiter, _BucketConfig
@@ -541,7 +542,8 @@ async def choose_random_search_terms(
             random.choice(_OFFLINE_RANDOM_TERMS)
             for _ in range(count)
         ]
-        _LOGGER.warning(
+        log_failure(
+            _LOGGER, exc,
             'Random-word lookup failed; using offline fallback',
             extra={
                 'error': repr(exc),
@@ -923,7 +925,7 @@ async def _body_inner_text_or_empty(
     try:
         return await page.locator('body').inner_text(timeout=5000)
     except PlaywrightTimeoutError:
-        _LOGGER.warning(
+        _LOGGER.debug(
             'Timed out reading TikTok page body text',
             extra={'category_url': category_url},
         )
@@ -1312,7 +1314,8 @@ async def run(settings: TikTokDiscoverSearchSettings) -> int:
                     )
                 except Exception as exc:
                     failed_targets += 1
-                    _LOGGER.exception(
+                    log_failure(
+                        _LOGGER, exc,
                         'TikTok discovery target failed',
                         exc_info=True,
                         extra={
@@ -1321,6 +1324,7 @@ async def run(settings: TikTokDiscoverSearchSettings) -> int:
                             'click_menu': target.click_menu,
                             'error': repr(exc),
                         },
+                        level=logging.ERROR,
                     )
                     continue
                 total_found += result.creators_found
@@ -1348,10 +1352,12 @@ async def run(settings: TikTokDiscoverSearchSettings) -> int:
             )
             return 1 if failed_targets else 0
         except Exception as exc:
-            _LOGGER.exception(
+            log_failure(
+                _LOGGER, exc,
                 'TikTok search discovery failed',
                 exc_info=True,
                 extra={'error': repr(exc)},
+                level=logging.ERROR,
             )
             return 1
         finally:

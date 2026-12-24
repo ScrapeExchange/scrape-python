@@ -328,13 +328,15 @@ class TestTikTokDiscoverBrowse(unittest.TestCase):
                 category_url='https://www.tiktok.com/explore',
             )
 
+        # A page timeout is a connectivity issue: logged at DEBUG.
         with self.assertLogs(
             'tools.tt_discover_search',
-            level='WARNING',
+            level='DEBUG',
         ) as logs:
             users = asyncio.run(run())
 
         self.assertEqual(set(users), {'link.creator'})
+        self.assertEqual(logs.records[0].levelname, 'DEBUG')
         self.assertIn(
             'Timed out reading TikTok page body text',
             logs.output[0],
