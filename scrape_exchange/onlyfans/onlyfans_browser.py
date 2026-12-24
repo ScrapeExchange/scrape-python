@@ -186,35 +186,41 @@ async def fetch_profile(
         task.add_done_callback(pending.discard)
 
     page.on('response', on_response)
+    loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+    deadline: float = loop.time() + settings.profile_timeout_seconds
     try:
-        async with asyncio.timeout(settings.profile_timeout_seconds):
-            await page.route('**/*', gate)
-            try:
-                response: Response | None = await page.goto(
-                    f'{PROFILE_BASE_URL}/{username}',
-                    wait_until='domcontentloaded',
-                    timeout=settings.profile_timeout_seconds * 1000,
-                )
-            except Exception:
-                if failures:
-                    raise failures[0]
-                raise
+        await page.route('**/*', gate)
+        # No asyncio timeout around goto: cancelling it orphans
+        # Playwright's reply future, and page.close() then sets an
+        # exception on it that nobody retrieves. Playwright enforces
+        # its own navigation timeout instead.
+        try:
+            response: Response | None = await page.goto(
+                f'{PROFILE_BASE_URL}/{username}',
+                wait_until='domcontentloaded',
+                timeout=max(deadline - loop.time(), 0.001) * 1000,
+            )
+        except Exception:
             if failures:
                 raise failures[0]
-            if response is not None:
-                _check_status(response.status)
-            if urlsplit(page.url).path.startswith(('/login', '/challenge')):
-                raise ProfileBlockedError('Anonymous access requires login')
+            raise
+        if failures:
+            raise failures[0]
+        if response is not None:
+            _check_status(response.status)
+        if urlsplit(page.url).path.startswith(('/login', '/challenge')):
+            raise ProfileBlockedError('Anonymous access requires login')
+        async with asyncio.timeout_at(deadline):
             await ready.wait()
-            if failures:
-                raise failures[0]
-            if not _website_url(page.url) or (
-                urlsplit(page.url).path.rstrip('/') != f'/{username}'
-            ):
-                raise ProfileBlockedError('Public profile redirected')
-            if not creators:
-                raise ValueError('No public profile response received')
-            return creators[0]
+        if failures:
+            raise failures[0]
+        if not _website_url(page.url) or (
+            urlsplit(page.url).path.rstrip('/') != f'/{username}'
+        ):
+            raise ProfileBlockedError('Public profile redirected')
+        if not creators:
+            raise ValueError('No public profile response received')
+        return creators[0]
     except ProfileBlockedError:
         call_type: OnlyFansCallType
         for call_type in OnlyFansCallType:
