@@ -13,6 +13,7 @@ from uuid import uuid4
 from playwright.async_api import BrowserContext
 
 from scrape_exchange.browser_tmpdir import isolate_browser_tmpdir
+from scrape_exchange.connectivity import connectivity_log_level
 from scrape_exchange.creator_queue import RedisCreatorQueue
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.logging import configure_logging
@@ -204,7 +205,8 @@ async def _retry_creator(
     retry_text: str = 'removed from queue' if removed else (
         f'retry in {delay:.0f}s'
     )
-    _LOGGER.warning(
+    _LOGGER.log(
+        connectivity_log_level(exc),
         f'Creator @{username}: {outcome}; {retry_text}',
         extra={**LABELS, 'username': username, 'reason': outcome,
                'retry_seconds': None if removed else delay,
@@ -555,7 +557,8 @@ async def scrape_creators(
                         except Exception as exc:  # noqa: BLE001 - batch errors
                             outcome = 'failed'
                             # Raw browser errors can contain proxy credentials.
-                            _LOGGER.warning(
+                            _LOGGER.log(
+                                connectivity_log_level(exc),
                                 f'Creator @{username} failed: '
                                 f'{type(exc).__name__}',
                                 extra={**LABELS, 'username': username,
@@ -570,7 +573,10 @@ async def scrape_creators(
                                 )
                         completed += 1
             except Exception as exc:  # noqa: BLE001 - redact browser failures
-                _LOGGER.warning(f'Browser batch failed: {type(exc).__name__}')
+                _LOGGER.log(
+                    connectivity_log_level(exc),
+                    f'Browser batch failed: {type(exc).__name__}',
+                )
                 return failed + len(batch) - completed
         return failed
 

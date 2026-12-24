@@ -1,6 +1,7 @@
 '''Redis creator queue scheduling, polling and recovery for OnlyFans.'''
 
 import asyncio
+import logging
 import tempfile
 import time
 import unittest
@@ -254,6 +255,28 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         record: dict[str, Any] = await self.queue.show_member('example')
         self.assertGreaterEqual(record['score'], now + 225)
         self.assertLessEqual(record['score'], time.time() + 375)
+
+    async def test_connectivity_failure_logs_at_debug(self) -> None:
+        await self.claim()
+        with self.assertLogs('tools.of_creator_scrape', 'DEBUG') as logs:
+            await _retry_creator(
+                'example', self.queue, self.settings, self.owner,
+                TimeoutError(),
+            )
+        self.assertEqual(
+            [record.levelno for record in logs.records], [logging.DEBUG],
+        )
+
+    async def test_non_connectivity_failure_logs_at_warning(self) -> None:
+        await self.claim()
+        with self.assertLogs('tools.of_creator_scrape', 'DEBUG') as logs:
+            await _retry_creator(
+                'example', self.queue, self.settings, self.owner,
+                ValueError('No public profile response received'),
+            )
+        self.assertEqual(
+            [record.levelno for record in logs.records], [logging.WARNING],
+        )
 
     async def test_rate_limit_due_strictly_after_worker_wake(self) -> None:
         settings: OnlyFansScraperSettings = self.settings.model_copy(
