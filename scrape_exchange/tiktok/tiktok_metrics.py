@@ -74,6 +74,17 @@ API_CALL_DURATION_SECONDS: Histogram = Histogram(
     ),
 )
 
+ATTEMPTS_PER_ITEM: Histogram = Histogram(
+    'tiktok_attempts_per_item',
+    'In-process scrape attempts for one claimed TikTok item',
+    # platform: tiktok
+    # scraper: tiktok_video|tiktok_creator
+    # entity: video|creator
+    # outcome: success|unavailable|failed|deferred|returned|error
+    labelnames=('platform', 'scraper', 'entity', 'outcome'),
+    buckets=(1, 2, 3, 4, 6, 8),
+)
+
 # Set by the session pool after bootstrap, rebuilds and each ms_token
 # refresh pass, from scrape_exchange.browser_memory (Linux only).
 # kind: browser (Camoufox processes) | driver (Playwright's Node.js)

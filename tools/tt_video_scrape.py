@@ -69,6 +69,7 @@ from scrape_exchange.tiktok.settings import TikTokScraperSettings
 from scrape_exchange.tiktok.tiktok_error_classification import (
     TikTokLocalError,
 )
+from scrape_exchange.tiktok.tiktok_metrics import ATTEMPTS_PER_ITEM
 from scrape_exchange.tiktok.tiktok_response_validation import (
     ENDPOINT_VIDEO_DETAIL,
     ResponseOutcome,
@@ -522,149 +523,177 @@ async def _scrape_one_queued(
     fm: AssetFileManagement,
     deferrer: RateLimitDeferrer | None = None,
 ) -> None:
-    attempts_left: int = settings.video_transient_max_attempts
     attempt_failures: list[tuple[int, str, str]] = []
-    last_reason: str = 'other'
-    worker_id: str = get_worker_id()
-    proxy_ip: str = _proxy_label(proxy)
-    proxy_port: str = (
-        extract_proxy_port(proxy)
-        if proxy != DIRECT_SESSION_PROXY
-        else 'none'
-    )
-    proxy_file: str = _proxy_file_label(proxy)
-
-    def log_attempt_failures(message: str) -> None:
-        video_id: str | None
-        try:
-            video_id = _video_id_from_ref(video_ref)
-        except ValueError:
-            video_id = None
-        _LOGGER.warning(
-            message,
-            extra={
-                'video_id': video_id,
-                'attempt_failures': [list(entry) for entry in attempt_failures],
-            },
+    outcome: str = 'error'
+    reached: bool = False
+    try:
+        attempts_left: int = settings.video_transient_max_attempts
+        last_reason: str = 'other'
+        worker_id: str = get_worker_id()
+        proxy_ip: str = _proxy_label(proxy)
+        proxy_port: str = (
+            extract_proxy_port(proxy)
+            if proxy != DIRECT_SESSION_PROXY
+            else 'none'
         )
+        proxy_file: str = _proxy_file_label(proxy)
 
-    while attempts_left > 0:
-        timer: ScrapeTimer = ScrapeTimer.start()
-        try:
-            async with pool.session_for(proxy) as api:
-                await _scrape_to_disk(video_ref, api=api, fm=fm)
-        except Exception as exc:
-            reason: str = classify_tiktok_error(exc)
-            attempt_number: int = len(attempt_failures) + 1
-            attempt_failures.append((attempt_number, proxy_ip, reason))
-            last_reason = reason
-            METRIC_SCRAPE_FAILURES.labels(
-                platform=PLATFORM,
-                scraper=SCRAPER_LABEL,
-                entity=ENTITY,
-                api=API_LABEL,
-                reason=reason,
-                worker_id=worker_id,
-                proxy_ip=proxy_ip,
-                proxy_port=proxy_port,
-                proxy_file=proxy_file,
-            ).inc()
-            observe_scrape(
-                timer,
-                platform=PLATFORM,
-                scraper=SCRAPER_LABEL,
-                entity=ENTITY,
-                api=API_LABEL,
-                outcome='failure',
-                worker_id=worker_id,
-                innertube_calls='none',
+        def log_attempt_failures(message: str) -> None:
+            video_id: str | None
+            try:
+                video_id = _video_id_from_ref(video_ref)
+            except ValueError:
+                video_id = None
+            _LOGGER.warning(
+                message,
+                extra={
+                    'video_id': video_id,
+                    'attempt_failures': [
+                        list(entry) for entry in attempt_failures
+                    ],
+                },
             )
-            if reason in _UNAVAILABLE_REASONS:
-                await queue.mark(
-                    video_ref,
-                    state=VideoState.UNAVAILABLE,
-                    last_error=reason,
-                )
-                return
-            if (
-                reason == 'rate_limit'
-                and settings.video_rate_limit_defer_enabled is True
-            ):
-                # Do not retry on this blocked proxy. With leases the
-                # claim just expires; otherwise hold the id for later.
-                if queue.has_leases:
-                    backend: str = 'backlog'
-                elif deferrer is not None:
-                    backend = 'redis'
-                    deferrer.defer(video_ref)
-                else:
-                    await queue.return_to_queue(video_ref)
-                    backend = 'redis'
-                METRIC_VIDEO_RATE_LIMIT_DEFERRALS.labels(
-                    backend=backend,
-                ).inc()
-                log_attempt_failures('TikTok video deferred after rate limit')
-                return
-            if reason in _TRANSIENT_REASONS:
-                attempts_left -= 1
-                await queue.bump_attempts(
-                    video_ref, last_error=reason,
-                )
-                METRIC_SCRAPE_RETRIES.labels(
+
+        while attempts_left > 0:
+            timer: ScrapeTimer = ScrapeTimer.start()
+            api: Any
+            try:
+                async with pool.session_for(proxy) as api:
+                    await _scrape_to_disk(video_ref, api=api, fm=fm)
+            except Exception as exc:
+                reason: str = classify_tiktok_error(exc)
+                attempt_number: int = len(attempt_failures) + 1
+                attempt_failures.append((attempt_number, proxy_ip, reason))
+                last_reason = reason
+                METRIC_SCRAPE_FAILURES.labels(
                     platform=PLATFORM,
                     scraper=SCRAPER_LABEL,
                     entity=ENTITY,
                     api=API_LABEL,
                     reason=reason,
+                    worker_id=worker_id,
+                    proxy_ip=proxy_ip,
+                    proxy_port=proxy_port,
+                    proxy_file=proxy_file,
                 ).inc()
-                if attempts_left > 0:
-                    await asyncio.sleep(
-                        settings.video_transient_backoff_seconds,
+                observe_scrape(
+                    timer,
+                    platform=PLATFORM,
+                    scraper=SCRAPER_LABEL,
+                    entity=ENTITY,
+                    api=API_LABEL,
+                    outcome='failure',
+                    worker_id=worker_id,
+                    innertube_calls='none',
+                )
+                if reason in _UNAVAILABLE_REASONS:
+                    outcome = 'unavailable'
+                    await queue.mark(
+                        video_ref,
+                        state=VideoState.UNAVAILABLE,
+                        last_error=reason,
                     )
-                    continue
-                break
-            await queue.mark(
-                video_ref,
-                state=VideoState.FAILED,
-                last_error=reason,
-            )
-            log_attempt_failures('TikTok video attempts exhausted')
+                    reached = True
+                    return
+                if (
+                    reason == 'rate_limit'
+                    and settings.video_rate_limit_defer_enabled is True
+                ):
+                    # Do not retry on this blocked proxy. With leases the
+                    # claim just expires; otherwise hold the id for later.
+                    outcome = 'deferred'
+                    if queue.has_leases:
+                        backend: str = 'backlog'
+                    elif deferrer is not None:
+                        backend = 'redis'
+                        deferrer.defer(video_ref)
+                    else:
+                        await queue.return_to_queue(video_ref)
+                        backend = 'redis'
+                    reached = True
+                    METRIC_VIDEO_RATE_LIMIT_DEFERRALS.labels(
+                        backend=backend,
+                    ).inc()
+                    log_attempt_failures(
+                        'TikTok video deferred after rate limit',
+                    )
+                    return
+                if reason in _TRANSIENT_REASONS:
+                    attempts_left -= 1
+                    await queue.bump_attempts(
+                        video_ref, last_error=reason,
+                    )
+                    METRIC_SCRAPE_RETRIES.labels(
+                        platform=PLATFORM,
+                        scraper=SCRAPER_LABEL,
+                        entity=ENTITY,
+                        api=API_LABEL,
+                        reason=reason,
+                    ).inc()
+                    if attempts_left > 0:
+                        await asyncio.sleep(
+                            settings.video_transient_backoff_seconds,
+                        )
+                        continue
+                    break
+                outcome = 'failed'
+                await queue.mark(
+                    video_ref,
+                    state=VideoState.FAILED,
+                    last_error=reason,
+                )
+                reached = True
+                log_attempt_failures('TikTok video attempts exhausted')
+                return
+            else:
+                outcome = 'success'
+                await queue.complete(video_ref)
+                reached = True
+                METRIC_SCRAPES_COMPLETED.labels(
+                    platform=PLATFORM,
+                    scraper=SCRAPER_LABEL,
+                    entity=ENTITY,
+                    api=API_LABEL,
+                    worker_id=worker_id,
+                    proxy_ip=proxy_ip,
+                    proxy_port=proxy_port,
+                    proxy_file=proxy_file,
+                    channel_status='none',
+                ).inc()
+                observe_scrape(
+                    timer,
+                    platform=PLATFORM,
+                    scraper=SCRAPER_LABEL,
+                    entity=ENTITY,
+                    api=API_LABEL,
+                    outcome='success',
+                    worker_id=worker_id,
+                    innertube_calls='none',
+                )
+                return
+        if last_reason == 'local':
+            # Our disk or queue failed, not the video: hand it back.
+            outcome = 'returned'
+            await queue.return_to_queue(video_ref)
+            reached = True
+            log_attempt_failures('TikTok video returned after local failures')
             return
-        else:
-            await queue.complete(video_ref)
-            METRIC_SCRAPES_COMPLETED.labels(
-                platform=PLATFORM,
-                scraper=SCRAPER_LABEL,
-                entity=ENTITY,
-                api=API_LABEL,
-                worker_id=worker_id,
-                proxy_ip=proxy_ip,
-                proxy_port=proxy_port,
-                proxy_file=proxy_file,
-                channel_status='none',
-            ).inc()
-            observe_scrape(
-                timer,
-                platform=PLATFORM,
-                scraper=SCRAPER_LABEL,
-                entity=ENTITY,
-                api=API_LABEL,
-                outcome='success',
-                worker_id=worker_id,
-                innertube_calls='none',
-            )
-            return
-    if last_reason == 'local':
-        # Our disk or queue failed, not the video: hand it back.
-        await queue.return_to_queue(video_ref)
-        log_attempt_failures('TikTok video returned after local failures')
-        return
-    await queue.mark(
-        video_ref,
-        state=VideoState.FAILED,
-        last_error=f'transient retries exhausted: {last_reason}',
-    )
-    log_attempt_failures('TikTok video attempts exhausted')
+        outcome = 'failed'
+        await queue.mark(
+            video_ref,
+            state=VideoState.FAILED,
+            last_error=f'transient retries exhausted: {last_reason}',
+        )
+        reached = True
+        log_attempt_failures('TikTok video attempts exhausted')
+    finally:
+        attempts: int = len(attempt_failures) + int(outcome == 'success')
+        ATTEMPTS_PER_ITEM.labels(
+            platform=PLATFORM,
+            scraper=SCRAPER_LABEL,
+            entity=ENTITY,
+            outcome=outcome if reached else 'error',
+        ).observe(attempts)
 
 
 async def _queue_driven_loop(

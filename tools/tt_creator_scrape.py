@@ -113,6 +113,7 @@ from scrape_exchange.tiktok.tiktok_error_classification import (
 from scrape_exchange.tiktok.tiktok_metrics import (
     API_CALL_DURATION_SECONDS,
     API_CALL_TOTAL,
+    ATTEMPTS_PER_ITEM,
 )
 from scrape_exchange.tiktok.tiktok_response_validation import (
     ENDPOINT_ITEM_LIST,
@@ -1572,98 +1573,109 @@ async def _process_creator(
     and the claim is released/removed accordingly — a bad creator never
     kills the worker.
     '''
-    timer: ScrapeTimer = ScrapeTimer.start()
-    proxy_port: str = extract_proxy_port(proxy)
+    outcome: str = 'error'
     try:
-        creator: TikTokCreator = await fetcher.scrape(
-            proxy, username, settings,
-        )
-        if _below_min_subs(creator, settings):
-            with _local_failures('queue'):
-                await queue.park_low_subs(
-                    username,
-                    creator.follower_count,
-                    worker_id=worker_id,
-                    proxy_ip=proxy_ip,
-                )
-            METRIC_SCRAPE_LOW_SUBS.labels(
-                platform=PLATFORM,
-                scraper=SCRAPER_LABEL,
-                entity=ENTITY,
-            ).inc()
-            _LOGGER.info(
-                'Creator below MIN_SUBS; parked in low_subs state',
-                extra={
-                    'username': username,
-                    'follower_count': creator.follower_count,
-                    'min_subs': settings.min_subs,
-                },
+        timer: ScrapeTimer = ScrapeTimer.start()
+        proxy_port: str = extract_proxy_port(proxy)
+        try:
+            creator: TikTokCreator = await fetcher.scrape(
+                proxy, username, settings,
             )
-        else:
-            with _local_failures('file write'):
-                await fm.write_file(
-                    _creator_filename(creator.username),
-                    creator.to_dict(),
-                )
-            METRIC_SCRAPE_RECORDS_WRITTEN.labels(
-                platform=PLATFORM,
-                scraper=SCRAPER_LABEL,
-                entity=ENTITY,
-            ).inc()
-            with _local_failures('identity maps'):
-                await _persist_creator_identity(
-                    creator, identity_maps,
-                )
-            enqueued_videos: int = 0
-            if video_queue is not None:
-                enqueued_videos = await _enqueue_creator_videos(
-                    creator, video_queue,
-                )
-            if enqueued_videos:
+            if _below_min_subs(creator, settings):
+                with _local_failures('queue'):
+                    await queue.park_low_subs(
+                        username,
+                        creator.follower_count,
+                        worker_id=worker_id,
+                        proxy_ip=proxy_ip,
+                    )
+                METRIC_SCRAPE_LOW_SUBS.labels(
+                    platform=PLATFORM,
+                    scraper=SCRAPER_LABEL,
+                    entity=ENTITY,
+                ).inc()
                 _LOGGER.info(
-                    'Queued TikTok creator videos for scrape',
+                    'Creator below MIN_SUBS; parked in low_subs state',
                     extra={
                         'username': username,
-                        'video_count': enqueued_videos,
+                        'follower_count': creator.follower_count,
+                        'min_subs': settings.min_subs,
                     },
                 )
-            with _local_failures('queue'):
-                await queue.update_tier(
-                    username, creator.follower_count,
-                )
-                await queue.release(username)
-        METRIC_SCRAPES_COMPLETED.labels(
+            else:
+                with _local_failures('file write'):
+                    await fm.write_file(
+                        _creator_filename(creator.username),
+                        creator.to_dict(),
+                    )
+                METRIC_SCRAPE_RECORDS_WRITTEN.labels(
+                    platform=PLATFORM,
+                    scraper=SCRAPER_LABEL,
+                    entity=ENTITY,
+                ).inc()
+                with _local_failures('identity maps'):
+                    await _persist_creator_identity(
+                        creator, identity_maps,
+                    )
+                enqueued_videos: int = 0
+                if video_queue is not None:
+                    enqueued_videos = await _enqueue_creator_videos(
+                        creator, video_queue,
+                    )
+                if enqueued_videos:
+                    _LOGGER.info(
+                        'Queued TikTok creator videos for scrape',
+                        extra={
+                            'username': username,
+                            'video_count': enqueued_videos,
+                        },
+                    )
+                with _local_failures('queue'):
+                    await queue.update_tier(
+                        username, creator.follower_count,
+                    )
+                    await queue.release(username)
+            METRIC_SCRAPES_COMPLETED.labels(
+                platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+                api=API_LABEL, worker_id=worker_id, proxy_ip=proxy_ip,
+                proxy_port=proxy_port,
+                proxy_file='',
+                channel_status='none',
+            ).inc()
+            observe_scrape(
+                timer,
+                platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+                api=API_LABEL, outcome='success', worker_id=worker_id,
+                innertube_calls='none',
+            )
+            outcome = 'success'
+            return None
+        except Exception as exc:
+            reason: str = await _handle_failure(
+                exc, username, queue, settings,
+                proxy_endpoint=_proxy_endpoint(proxy),
+            )
+            METRIC_SCRAPE_FAILURES.labels(
+                platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+                api=API_LABEL, reason=reason, worker_id=worker_id,
+                proxy_ip=proxy_ip, proxy_file='',
+                proxy_port=proxy_port,
+            ).inc()
+            observe_scrape(
+                timer,
+                platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+                api=API_LABEL, outcome='failure', worker_id=worker_id,
+                innertube_calls='none',
+            )
+            outcome = (
+                'unavailable' if reason == 'unavailable' else 'failed'
+            )
+            return reason
+    finally:
+        ATTEMPTS_PER_ITEM.labels(
             platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
-            api=API_LABEL, worker_id=worker_id, proxy_ip=proxy_ip,
-            proxy_port=proxy_port,
-            proxy_file='',
-            channel_status='none',
-        ).inc()
-        observe_scrape(
-            timer,
-            platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
-            api=API_LABEL, outcome='success', worker_id=worker_id,
-            innertube_calls='none',
-        )
-        return None
-    except Exception as exc:
-        reason: str = await _handle_failure(
-            exc, username, queue, settings,
-            proxy_endpoint=_proxy_endpoint(proxy),
-        )
-        METRIC_SCRAPE_FAILURES.labels(
-            platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
-            api=API_LABEL, reason=reason, worker_id=worker_id,
-            proxy_ip=proxy_ip, proxy_file='',
-            proxy_port=proxy_port,
-        ).inc()
-        observe_scrape(
-            timer,
-            platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
-            api=API_LABEL, outcome='failure', worker_id=worker_id,
-            innertube_calls='none',
-        )
-        return reason
+            outcome=outcome,
+        ).observe(1)
 
 
 def _sleep_until(due: float | None, idle_poll: float) -> float:
