@@ -215,31 +215,43 @@ async def fetch_profile(
         task.add_done_callback(pending.discard)
 
     page.on('response', on_response)
+    loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+    deadline: float = loop.time() + settings.creator_profile_timeout_seconds
+
+    def remaining() -> float:
+        return deadline - loop.time()
+
     try:
-        async with asyncio.timeout(settings.creator_profile_timeout_seconds):
-            await page.route('**/*', gate)
-            response: Response | None = await page.goto(
-                f'{PROFILE_BASE_URL}/{username}/about',
-                wait_until='domcontentloaded',
-                timeout=settings.creator_profile_timeout_seconds * 1000,
+        await page.route('**/*', gate)
+        # No asyncio timeout around Playwright calls: cancelling one
+        # orphans Playwright's reply future, and closing the page then
+        # sets an exception on it that nobody retrieves. Playwright
+        # enforces the navigation deadline itself.
+        response: Response | None = await page.goto(
+            f'{PROFILE_BASE_URL}/{username}/about',
+            wait_until='domcontentloaded',
+            timeout=max(remaining(), 0.001) * 1000,
+        )
+        if response and response.status in (401, 403, 429):
+            raise ProfileRateLimitError('Profile navigation blocked')
+        if response and response.status >= 400:
+            # An HTTP error may be a proxy response, not a user verdict.
+            raise ProfileExtractionError('Profile navigation failed')
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                ready.wait(),
+                max(min(settings.creator_data_wait_seconds, remaining()), 0),
             )
-            if response and response.status in (401, 403, 429):
-                raise ProfileRateLimitError('Profile navigation blocked')
-            if response and response.status >= 400:
-                # An HTTP error may be a proxy response, not a user verdict.
-                raise ProfileExtractionError('Profile navigation failed')
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    ready.wait(), settings.creator_data_wait_seconds,
-                )
-            if failures:
-                raise failures[0]
-            if urlsplit(page.url).path.startswith(('/login', '/challenge')):
-                raise ProfileRateLimitError('Anonymous access requires login')
-            html: str = await page.content()
-            return extract_profile(
-                payloads, html, username, PROFILE_BASE_URL,
-            )
+        if failures:
+            raise failures[0]
+        if urlsplit(page.url).path.startswith(('/login', '/challenge')):
+            raise ProfileRateLimitError('Anonymous access requires login')
+        if remaining() <= 0:
+            raise TimeoutError('Twitch profile deadline exceeded')
+        html: str = await page.content()
+        return extract_profile(
+            payloads, html, username, PROFILE_BASE_URL,
+        )
     finally:
         active = False
         page.remove_listener('response', on_response)

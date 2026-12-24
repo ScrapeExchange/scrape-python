@@ -124,11 +124,14 @@ async def process_creator(
         return 'claim_lost'
     await queue.record_scrape_attempt(username, worker_id=worker_id)
     try:
-        async with asyncio.timeout(settings.creator_profile_timeout_seconds):
-            async with pool.session_for(proxy) as page:
-                creator: TwitchCreator = await fetch_profile(
-                    page, username, settings, pool.limiter, proxy,
-                )
+        # fetch_profile bounds its Playwright calls with Playwright's own
+        # timeouts. An asyncio timeout here would cancel a navigation
+        # mid-flight and orphan Playwright's reply future; the watchdog
+        # still catches a wedged worker.
+        async with pool.session_for(proxy) as page:
+            creator: TwitchCreator = await fetch_profile(
+                page, username, settings, pool.limiter, proxy,
+            )
         if not await _owns_claim(queue, username, claim_owner):
             return 'claim_lost'
         state: dict = await queue.get_scrape_state(username)
