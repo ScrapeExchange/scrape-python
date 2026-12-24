@@ -116,3 +116,25 @@ def connectivity_log_level(
     if is_connectivity_error(exc):
         return logging.DEBUG
     return default
+
+
+def log_failure(
+    logger: logging.Logger, error: BaseException, msg: str, /,
+    *args: object, level: int = logging.WARNING, **kwargs: object,
+) -> None:
+    '''Log *msg* at DEBUG when *error* is a connectivity failure, else
+    at *level*.
+
+    Dispatches to ``logger.debug``/``logger.warning``/... rather than
+    ``logger.log`` so the ``exc=`` keyword and ``extra`` sanitising
+    installed by :mod:`scrape_exchange.logging` apply, and the record
+    points at the caller, not at this helper.
+    '''
+    chosen: int = connectivity_log_level(error, level)
+    name: str = logging.getLevelName(chosen).lower()
+    method = getattr(logger, name, None)
+    stacklevel: int = int(kwargs.pop('stacklevel', 1)) + 1
+    if method is None:
+        logger.log(chosen, msg, *args, stacklevel=stacklevel, **kwargs)
+        return
+    method(msg, *args, stacklevel=stacklevel, **kwargs)

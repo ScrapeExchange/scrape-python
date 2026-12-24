@@ -34,8 +34,8 @@ from redis import exceptions as redis_exceptions
 from TikTokApi.exceptions import TikTokException
 
 from scrape_exchange.connectivity import (
-    connectivity_log_level,
     is_connectivity_error,
+    log_failure,
 )
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.proxy_loader import proxy_file_label
@@ -801,11 +801,12 @@ async def _queue_driven_loop(
                     deferrer=deferrer,
                 )
             except Exception as exc:
-                _LOGGER.log(
-                    connectivity_log_level(exc, logging.ERROR),
+                log_failure(
+                    _LOGGER, exc,
                     'Unexpected error scraping TikTok video',
                     extra={'video_ref': video_ref},
                     exc_info=True,
+                    level=logging.ERROR,
                 )
             finally:
                 inflight.task_done()

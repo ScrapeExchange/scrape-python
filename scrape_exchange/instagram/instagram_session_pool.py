@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
 
-from scrape_exchange.connectivity import connectivity_log_level
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.instagram.instagram_metrics import (
     SESSION_ACQUIRE_ACTIVE,
     SESSION_ACQUIRE_WAIT_SECONDS,
@@ -188,11 +188,12 @@ class InstagramSessionPool:
                 extra={'proxy_endpoint': proxy_key},
             )
         except Exception as exc:
-            _LOGGER.log(
-                connectivity_log_level(exc, logging.ERROR),
+            log_failure(
+                _LOGGER, exc,
                 'Instagram session bootstrap failed; excluding proxy',
                 exc_info=True,
                 extra={'proxy_endpoint': proxy_key, 'error': str(exc)},
+                level=logging.ERROR,
             )
             self._failed.add(proxy)
             await self._close_parts(playwright, browser, context)

@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from pydantic import AliasChoices
 
-from scrape_exchange.connectivity import connectivity_log_level
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import (
     RedisCreatorQueue,
     parse_priority_queues,
@@ -179,8 +179,8 @@ async def process_creator(
                 api='browser', reason=reason,
             ).inc()
         METRIC_SCRAPE_FAILURES.labels(**labels, reason=reason).inc()
-        _LOGGER.log(
-            connectivity_log_level(exc),
+        log_failure(
+            _LOGGER, exc,
             f'Twitch profile {username}: {reason}',
         )
         return reason

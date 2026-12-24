@@ -14,9 +14,11 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from yt_dlp.utils import DownloadError
 
+import scrape_exchange.logging  # noqa: F401 - installs exc= wrappers
 from scrape_exchange.connectivity import (
     connectivity_log_level,
     is_connectivity_error,
+    log_failure,
 )
 
 
@@ -94,6 +96,40 @@ class TestConnectivityLogLevel(unittest.TestCase):
             connectivity_log_level(ValueError(), logging.ERROR),
             logging.ERROR,
         )
+
+
+class TestLogFailure(unittest.TestCase):
+    _NAME: str = 'tests.unit.test_connectivity.log_failure'
+
+    def test_connectivity_error_logs_at_debug(self) -> None:
+        logger: logging.Logger = logging.getLogger(self._NAME)
+        with self.assertLogs(logger, 'DEBUG') as logs:
+            log_failure(logger, TimeoutError(), 'fetch failed')
+        self.assertEqual(logs.records[0].levelno, logging.DEBUG)
+
+    def test_other_error_logs_at_given_level(self) -> None:
+        logger: logging.Logger = logging.getLogger(self._NAME)
+        with self.assertLogs(logger, 'DEBUG') as logs:
+            log_failure(logger, ValueError(), 'bad', level=logging.ERROR)
+        self.assertEqual(logs.records[0].levelno, logging.ERROR)
+
+    def test_supports_exc_kwarg_and_sanitises_extra(self) -> None:
+        logger: logging.Logger = logging.getLogger(self._NAME)
+        exc: ValueError = ValueError('boom')
+        with self.assertLogs(logger, 'DEBUG') as logs:
+            log_failure(
+                logger, exc, 'bad', exc=exc, extra={'name': 'clash'},
+            )
+        record: logging.LogRecord = logs.records[0]
+        self.assertIs(record.exc, exc)
+        self.assertEqual(record.name, self._NAME)
+
+    def test_reports_the_calling_line(self) -> None:
+        logger: logging.Logger = logging.getLogger(self._NAME)
+        with self.assertLogs(logger, 'DEBUG') as logs:
+            log_failure(logger, ValueError(), 'bad')
+        self.assertEqual(logs.records[0].funcName,
+                         'test_reports_the_calling_line')
 
 
 if __name__ == '__main__':

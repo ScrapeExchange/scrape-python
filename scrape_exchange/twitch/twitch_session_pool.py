@@ -19,7 +19,7 @@ from playwright.async_api import (
     async_playwright,
 )
 
-from scrape_exchange.connectivity import connectivity_log_level
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.tiktok.tiktok_camoufox_api import camoufox_launch_options
 from scrape_exchange.twitch.settings import TwitchScraperSettings
 from scrape_exchange.twitch.twitch_metrics import (
@@ -126,8 +126,8 @@ class TwitchSessionPool:
             raise
         except Exception as exc:  # noqa: BLE001 - close partial browser startup
             # Browser errors can include proxy credentials. Log type only.
-            _LOGGER.log(
-                connectivity_log_level(exc),
+            log_failure(
+                _LOGGER, exc,
                 f'Twitch browser startup failed: {type(exc).__name__}',
             )
             return False

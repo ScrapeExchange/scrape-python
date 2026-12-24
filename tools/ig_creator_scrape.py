@@ -32,7 +32,7 @@ from pydantic import (
     model_validator,
 )
 
-from scrape_exchange.connectivity import connectivity_log_level
+from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import (
     DEFAULT_ORPHAN_RECOVERY_INTERVAL_SECONDS,
     RedisCreatorQueue,
@@ -607,8 +607,8 @@ async def _handle_failure(
         proxy_ip=proxy_ip,
         evidence=failure_evidence,
     )
-    _LOGGER.log(
-        connectivity_log_level(exc),
+    log_failure(
+        _LOGGER, exc,
         'Instagram creator scrape failed',
         extra={
             'username': username,
