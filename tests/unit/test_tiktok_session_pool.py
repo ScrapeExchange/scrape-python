@@ -1287,6 +1287,38 @@ class TestSessionProbe(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(levels, [logging.DEBUG])
 
+    async def test_probe_timeout_cancels_probe_task_before_close(
+        self,
+    ) -> None:
+        '''Playwright cancels a pending reply future only when the task
+        that sent the request ends cancelled. The probe must run in its
+        own task and be cancelled and awaited before the browser is
+        closed, or closing rejects the orphaned future ("Future
+        exception was never retrieved").'''
+        good: MagicMock = _make_api()
+        hung: MagicMock = _make_api()
+        hung_tasks: list[asyncio.Task] = []
+        cancelled_at_close: list[bool] = []
+
+        async def _probe(api: Any) -> ProbeOutcome:
+            if api is hung:
+                hung_tasks.append(asyncio.current_task())
+                await asyncio.Event().wait()
+            return ProbeOutcome.OK
+
+        async def _close() -> None:
+            cancelled_at_close.append(hung_tasks[0].cancelled())
+
+        hung.close_sessions = AsyncMock(side_effect=_close)
+        with _patch_camoufox([good, hung]):
+            pool = self._pool(
+                [self._P1, self._P2], AsyncMock(side_effect=_probe),
+                timeout=0.05,
+            )
+            await asyncio.wait_for(pool.bootstrap(), timeout=5)
+        self.assertEqual(pool.failed_proxies(), [self._P2])
+        self.assertEqual(cancelled_at_close[:1], [True])
+
     async def test_probe_exception_counts_as_failed(self) -> None:
         good: MagicMock = _make_api()
         broken: MagicMock = _make_api()

@@ -172,6 +172,34 @@ async def _await_with_watchdog(
         raise
 
 
+async def _run_with_deadline(awaitable: Any, timeout: float) -> Any:
+    '''Await *awaitable* in its own task; on timeout cancel that task,
+    wait for it to finish, then raise TimeoutError.
+
+    Unlike ``asyncio.wait_for`` (which runs the coroutine in the
+    caller's task since Python 3.12), the task ends *cancelled*.
+    Playwright cancels a pending reply future only when the task that
+    sent the request ends cancelled; otherwise closing the browser
+    later rejects the orphaned future and asyncio logs "Future
+    exception was never retrieved".'''
+    task: asyncio.Task = asyncio.create_task(awaitable)
+    try:
+        done: set[asyncio.Task]
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except BaseException:
+        task.cancel()
+        await asyncio.wait({task})
+        raise
+    if task in done:
+        return task.result()
+    task.cancel()
+    await asyncio.wait({task})
+    if not task.cancelled():
+        # The awaitable finished while being cancelled.
+        return task.result()
+    raise TimeoutError()
+
+
 def _proxy_key(proxy: str) -> str:
     '''Return a credential-safe identity for one proxy endpoint.'''
     if proxy == DIRECT_SESSION_PROXY:
@@ -589,9 +617,8 @@ class TikTokSessionPool:
         outcome: ProbeOutcome
         try:
             outcome = await _await_with_watchdog(
-                asyncio.wait_for(
-                    self._probe(api),
-                    timeout=self._probe_timeout_seconds,
+                _run_with_deadline(
+                    self._probe(api), self._probe_timeout_seconds,
                 ),
             )
         except TimeoutError:
