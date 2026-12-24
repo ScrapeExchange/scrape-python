@@ -28,14 +28,17 @@ import os
 import resource
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Iterator, Literal
 from urllib.parse import urlparse
 
 # Stays on httpx (0.23): httpx_curl_cffi's transport is built on it.
 import httpx
 from playwright.async_api import Error as PlaywrightError
 from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import NoDecode
+from redis import exceptions as redis_exceptions
 
 from scrape_exchange.creator_map import (
     CreatorMap,
@@ -104,9 +107,27 @@ from scrape_exchange.tiktok.short_url import (
     is_tiktok_short_url,
     resolve_creator_short_url,
 )
+from scrape_exchange.tiktok.tiktok_error_classification import (
+    TikTokLocalError,
+)
 from scrape_exchange.tiktok.tiktok_metrics import (
     API_CALL_DURATION_SECONDS,
     API_CALL_TOTAL,
+    ATTEMPTS_PER_ITEM,
+)
+from scrape_exchange.tiktok.tiktok_response_validation import (
+    ENDPOINT_ITEM_LIST,
+    ENDPOINT_USER_DETAIL,
+    ResponseOutcome,
+    TikTokResponseValidationError,
+    http_outcome,
+    raise_for_outcome,
+    validate_item_list,
+    validate_user_detail,
+)
+from scrape_exchange.tiktok.tiktok_session_probe import (
+    SessionProbe,
+    make_creator_session_probe,
 )
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.video_queue_factory import (
@@ -165,10 +186,23 @@ class CreatorIdentityMaps:
     nickname_to_sec_uid: NameMap
 
 
-class TikTokProfileResponseError(RuntimeError):
+class TikTokProfileResponseError(TikTokResponseValidationError):
     '''TikTok returned no usable user object for a profile request.'''
 
-    def __init__(self, response: object, missing: object) -> None:
+    def __init__(
+        self,
+        response: object,
+        missing: object,
+        outcome: ResponseOutcome | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        if outcome is None:
+            outcome = validate_user_detail(
+                http_status,
+                response if isinstance(response, dict) else None,
+            )
+            if outcome == ResponseOutcome.OK:
+                outcome = ResponseOutcome.MALFORMED
         status: object = None
         if isinstance(response, dict):
             status = response.get(
@@ -177,6 +211,9 @@ class TikTokProfileResponseError(RuntimeError):
         super().__init__(
             'invalid TikTok user detail response: '
             f'status={status!r} missing={missing!r}',
+            outcome=outcome,
+            endpoint=ENDPOINT_USER_DETAIL,
+            http_status=http_status,
         )
         self.response: object = response
 
@@ -191,13 +228,27 @@ class TikTokProfileIdentityError(RuntimeError):
         )
 
 
-class TikTokProfileHttpError(RuntimeError):
+class TikTokProfileHttpError(TikTokResponseValidationError):
     '''The profile page could not be fetched over plain HTTP.
 
-    The message carries the classifier keyword: 'tiktok bot
-    detection' (rate_limit) for a block, 'tiktok profile http error'
-    (transient) for everything else.
+    Classified by type: 403 and 429 (and a bot-check page, a
+    soft block) are rate_limit; other statuses and transport errors
+    are transient.
     '''
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        outcome: ResponseOutcome = ResponseOutcome.HTTP_ERROR,
+    ) -> None:
+        super().__init__(
+            message,
+            outcome=outcome,
+            endpoint=ENDPOINT_USER_DETAIL,
+            http_status=http_status,
+        )
 
 
 class TikTokVideoListResponseError(RuntimeError):
@@ -487,6 +538,31 @@ class CreatorSettings(TikTokScraperSettings):
         ),
         description='User-Agent for short-URL resolution requests.',
     )
+    creator_session_probe_usernames: Annotated[
+        list[str], NoDecode,
+    ] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices(
+            'TIKTOK_CREATOR_SESSION_PROBE_USERNAMES',
+            'creator_session_probe_usernames',
+        ),
+        description=(
+            'Comma-separated TikTok usernames (without @) of public '
+            'creators that are expected to stay online, used by '
+            'TIKTOK_SESSION_PROBE_ENABLED to test each new browser '
+            'session by loading the profile page. A username whose '
+            'account is gone is skipped for the next one; list two '
+            'or three. Only used in browser fetch mode.'
+        ),
+    )
+
+    @field_validator('creator_session_probe_usernames', mode='before')
+    @classmethod
+    def _split_probe_usernames(cls, value: Any) -> Any:
+        value = TikTokScraperSettings.split_comma_list(value)
+        if isinstance(value, list):
+            return [str(item).strip().lstrip('@') for item in value]
+        return value
 
     @field_validator('creator_log_level', mode='before')
     @classmethod
@@ -909,6 +985,27 @@ def _record_api_call(
     ).observe(max(elapsed, 0.0))
 
 
+def _outcome_label(
+    outcome: ResponseOutcome,
+    endpoint: str,
+    http_status: int | None,
+) -> str:
+    '''Metric outcome for a validated response: ``success`` only
+    when usable, else the failure reason the classifier assigns.'''
+    try:
+        raise_for_outcome(outcome, endpoint, http_status)
+    except TikTokResponseValidationError as exc:
+        return classify_tiktok_error(exc)
+    return 'success'
+
+
+def _int_status(value: object) -> int | None:
+    '''*value* when it is a real HTTP status, else None.'''
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _request_latency_seconds(response: Any) -> float | None:
     '''Return a response's page-side round trip, when Playwright has it.
 
@@ -973,17 +1070,49 @@ def _install_page_capture(
         response: Any, bucket: str, started: float,
     ) -> None:
         endpoint: str = _CAPTURE_ENDPOINT_LABELS[bucket]
-        outcome: str = 'success'
+        status: int | None = _int_status(
+            getattr(response, 'status', None),
+        )
+        outcome: str
         try:
-            payload: Any = json.loads(await response.text())
-        except (PlaywrightError, ValueError):
-            # Body already consumed, page closed, or not JSON.
-            payload = None
+            text: str = await response.text()
+        except PlaywrightError:
+            # Body already consumed or page closed.
+            text = ''
             outcome = 'other'
-        if isinstance(payload, dict):
-            captured[bucket].append(payload)
-        elif outcome == 'success':
-            outcome = 'other'
+        else:
+            payload: Any = None
+            parsed: bool = True
+            if text.strip():
+                try:
+                    payload = json.loads(text)
+                except ValueError:
+                    parsed = False
+            verdict: ResponseOutcome
+            if not parsed or (
+                payload is not None and not isinstance(payload, dict)
+            ):
+                verdict = (
+                    http_outcome(status) or ResponseOutcome.MALFORMED
+                )
+            elif bucket == 'playlists':
+                verdict = (
+                    http_outcome(status)
+                    or (
+                        ResponseOutcome.OK if payload
+                        else ResponseOutcome.SOFT_BLOCK
+                    )
+                )
+            else:
+                verdict = validate_item_list(status, payload or None)
+            outcome = _outcome_label(verdict, ENDPOINT_ITEM_LIST, status)
+            if (
+                isinstance(payload, dict)
+                and verdict in (
+                    ResponseOutcome.OK, ResponseOutcome.VALID_EMPTY,
+                )
+            ):
+                captured[bucket].append(payload)
         elapsed: float | None = _request_latency_seconds(response)
         if elapsed is None:
             elapsed = time.monotonic() - started
@@ -1033,9 +1162,10 @@ async def _load_profile_page(
     scraper, worker_id = _metrics_context(api)
     captured, handler = _install_page_capture(page, scraper, worker_id)
     started: float = time.monotonic()
+    api.last_http_status = None
     try:
         try:
-            await page.goto(
+            nav_response: Any = await page.goto(
                 f'https://www.tiktok.com/@{username}',
                 wait_until='domcontentloaded',
             )
@@ -1049,25 +1179,36 @@ async def _load_profile_page(
                 time.monotonic() - started,
             )
             raise
-        _record_api_call(
-            'user_info',
-            'success',
-            scraper,
-            worker_id,
-            time.monotonic() - started,
+        nav_elapsed: float = time.monotonic() - started
+        nav_status: int | None = _int_status(
+            getattr(nav_response, 'status', None),
         )
+        api.last_http_status = nav_status
         deadline: float = time.monotonic() + _PROFILE_SETTLE_SECONDS
         while time.monotonic() < deadline and not captured['videos']:
             await asyncio.sleep(_PROFILE_POLL_SECONDS)
         await asyncio.sleep(_PROFILE_POLL_SECONDS * 4)
         html: str = await page.content()
+        detail: dict = _rehydration_user_detail(html)
+        # Success only once the profile payload validates.
+        _record_api_call(
+            'user_info',
+            _outcome_label(
+                validate_user_detail(nav_status, detail),
+                ENDPOINT_USER_DETAIL,
+                nav_status,
+            ),
+            scraper,
+            worker_id,
+            nav_elapsed,
+        )
     finally:
         try:
             page.remove_listener('response', handler)
         except PlaywrightError:
             # Page already closed by a session quarantine.
             pass
-    return _rehydration_user_detail(html), captured
+    return detail, captured
 
 
 def _refs_from_payloads(
@@ -1156,16 +1297,21 @@ def _playlist_refs_from_payloads(
     return refs
 
 
-def _creator_from_detail(detail: dict, username: str) -> TikTokCreator:
+def _creator_from_detail(
+    detail: dict, username: str, http_status: int | None = None,
+) -> TikTokCreator:
     '''
     Build the creator from a profile's ``webapp.user-detail`` scope,
-    raising when TikTok returned no user or a different one.
+    raising when the response does not validate or TikTok returned a
+    different user.
     '''
-    user_info: Any = detail.get('userInfo') or {}
-    user: Any = user_info.get('user') or {}
-    if not isinstance(user, dict) or not user:
+    outcome: ResponseOutcome = validate_user_detail(http_status, detail)
+    if outcome != ResponseOutcome.OK:
         raise TikTokProfileResponseError(
-            detail, detail.get('statusMsg') or 'empty userInfo payload',
+            detail,
+            detail.get('statusMsg') or 'empty userInfo payload',
+            outcome=outcome,
+            http_status=http_status,
         )
     creator: TikTokCreator = TikTokCreator.from_user_info(detail)
     if creator.username.casefold() != username.casefold():
@@ -1189,7 +1335,11 @@ async def _scrape_one(
     item-list requests carry the video, repost, and playlist payloads.
     '''
     detail, captured = await _load_profile_page(api, username)
-    creator: TikTokCreator = _creator_from_detail(detail, username)
+    creator: TikTokCreator = _creator_from_detail(
+        detail, username, _int_status(
+            getattr(api, 'last_http_status', None),
+        ),
+    )
     if creator.private_account:
         return creator
 
@@ -1315,11 +1465,13 @@ class HttpCreatorFetcher(CreatorFetcher):
         if response.status_code in _HTTP_BOT_STATUSES:
             raise TikTokProfileHttpError(
                 f'tiktok bot detection: http {response.status_code}',
+                http_status=response.status_code,
             )
         if response.status_code >= 400:
             raise TikTokProfileHttpError(
                 'tiktok profile http error: '
                 f'http {response.status_code}',
+                http_status=response.status_code,
             )
         html: str = response.text
         if _PROFILE_STATE_MARKER not in html and any(
@@ -1328,6 +1480,7 @@ class HttpCreatorFetcher(CreatorFetcher):
         ):
             raise TikTokProfileHttpError(
                 'tiktok bot detection: bot-check page',
+                outcome=ResponseOutcome.SOFT_BLOCK,
             )
         return html
 
@@ -1340,6 +1493,9 @@ class HttpCreatorFetcher(CreatorFetcher):
         started: float = time.monotonic()
         try:
             html: str = await self._profile_html(proxy, username)
+            creator: TikTokCreator = _creator_from_detail(
+                _rehydration_user_detail(html), username,
+            )
         except Exception as exc:
             _record_api_call(
                 'user_info',
@@ -1349,6 +1505,7 @@ class HttpCreatorFetcher(CreatorFetcher):
                 time.monotonic() - started,
             )
             raise
+        # Success only once the profile payload validated.
         _record_api_call(
             'user_info',
             'success',
@@ -1356,9 +1513,7 @@ class HttpCreatorFetcher(CreatorFetcher):
             self._worker_id,
             time.monotonic() - started,
         )
-        return _creator_from_detail(
-            _rehydration_user_detail(html), username,
-        )
+        return creator
 
     async def gate(self, proxy: str) -> None:
         await self._rate_limiter.acquire(
@@ -1386,6 +1541,18 @@ class HttpCreatorFetcher(CreatorFetcher):
                 pass
 
 
+@contextmanager
+def _local_failures(what: str) -> Iterator[None]:
+    '''Re-raise Redis and OS errors from our own storage and queue
+    calls as TikTokLocalError (message carries the type only).'''
+    try:
+        yield
+    except (redis_exceptions.RedisError, OSError) as exc:
+        raise TikTokLocalError(
+            f'local {what} failed: {type(exc).__name__}',
+        ) from exc
+
+
 async def _process_creator(
     username: str,
     proxy: str,
@@ -1406,92 +1573,109 @@ async def _process_creator(
     and the claim is released/removed accordingly — a bad creator never
     kills the worker.
     '''
-    timer: ScrapeTimer = ScrapeTimer.start()
-    proxy_port: str = extract_proxy_port(proxy)
+    outcome: str = 'error'
     try:
-        creator: TikTokCreator = await fetcher.scrape(
-            proxy, username, settings,
-        )
-        if _below_min_subs(creator, settings):
-            await queue.park_low_subs(
-                username,
-                creator.follower_count,
-                worker_id=worker_id,
-                proxy_ip=proxy_ip,
+        timer: ScrapeTimer = ScrapeTimer.start()
+        proxy_port: str = extract_proxy_port(proxy)
+        try:
+            creator: TikTokCreator = await fetcher.scrape(
+                proxy, username, settings,
             )
-            METRIC_SCRAPE_LOW_SUBS.labels(
-                platform=PLATFORM,
-                scraper=SCRAPER_LABEL,
-                entity=ENTITY,
-            ).inc()
-            _LOGGER.info(
-                'Creator below MIN_SUBS; parked in low_subs state',
-                extra={
-                    'username': username,
-                    'follower_count': creator.follower_count,
-                    'min_subs': settings.min_subs,
-                },
-            )
-        else:
-            await fm.write_file(
-                _creator_filename(creator.username),
-                creator.to_dict(),
-            )
-            METRIC_SCRAPE_RECORDS_WRITTEN.labels(
-                platform=PLATFORM,
-                scraper=SCRAPER_LABEL,
-                entity=ENTITY,
-            ).inc()
-            await _persist_creator_identity(creator, identity_maps)
-            enqueued_videos: int = 0
-            if video_queue is not None:
-                enqueued_videos = await _enqueue_creator_videos(
-                    creator, video_queue,
-                )
-            if enqueued_videos:
+            if _below_min_subs(creator, settings):
+                with _local_failures('queue'):
+                    await queue.park_low_subs(
+                        username,
+                        creator.follower_count,
+                        worker_id=worker_id,
+                        proxy_ip=proxy_ip,
+                    )
+                METRIC_SCRAPE_LOW_SUBS.labels(
+                    platform=PLATFORM,
+                    scraper=SCRAPER_LABEL,
+                    entity=ENTITY,
+                ).inc()
                 _LOGGER.info(
-                    'Queued TikTok creator videos for scrape',
+                    'Creator below MIN_SUBS; parked in low_subs state',
                     extra={
                         'username': username,
-                        'video_count': enqueued_videos,
+                        'follower_count': creator.follower_count,
+                        'min_subs': settings.min_subs,
                     },
                 )
-            await queue.update_tier(
-                username, creator.follower_count,
+            else:
+                with _local_failures('file write'):
+                    await fm.write_file(
+                        _creator_filename(creator.username),
+                        creator.to_dict(),
+                    )
+                METRIC_SCRAPE_RECORDS_WRITTEN.labels(
+                    platform=PLATFORM,
+                    scraper=SCRAPER_LABEL,
+                    entity=ENTITY,
+                ).inc()
+                with _local_failures('identity maps'):
+                    await _persist_creator_identity(
+                        creator, identity_maps,
+                    )
+                enqueued_videos: int = 0
+                if video_queue is not None:
+                    enqueued_videos = await _enqueue_creator_videos(
+                        creator, video_queue,
+                    )
+                if enqueued_videos:
+                    _LOGGER.info(
+                        'Queued TikTok creator videos for scrape',
+                        extra={
+                            'username': username,
+                            'video_count': enqueued_videos,
+                        },
+                    )
+                with _local_failures('queue'):
+                    await queue.update_tier(
+                        username, creator.follower_count,
+                    )
+                    await queue.release(username)
+            METRIC_SCRAPES_COMPLETED.labels(
+                platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+                api=API_LABEL, worker_id=worker_id, proxy_ip=proxy_ip,
+                proxy_port=proxy_port,
+                proxy_file='',
+                channel_status='none',
+            ).inc()
+            observe_scrape(
+                timer,
+                platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+                api=API_LABEL, outcome='success', worker_id=worker_id,
+                innertube_calls='none',
             )
-            await queue.release(username)
-        METRIC_SCRAPES_COMPLETED.labels(
+            outcome = 'success'
+            return None
+        except Exception as exc:
+            reason: str = await _handle_failure(
+                exc, username, queue, settings,
+                proxy_endpoint=_proxy_endpoint(proxy),
+            )
+            METRIC_SCRAPE_FAILURES.labels(
+                platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+                api=API_LABEL, reason=reason, worker_id=worker_id,
+                proxy_ip=proxy_ip, proxy_file='',
+                proxy_port=proxy_port,
+            ).inc()
+            observe_scrape(
+                timer,
+                platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+                api=API_LABEL, outcome='failure', worker_id=worker_id,
+                innertube_calls='none',
+            )
+            outcome = (
+                'unavailable' if reason == 'unavailable' else 'failed'
+            )
+            return reason
+    finally:
+        ATTEMPTS_PER_ITEM.labels(
             platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
-            api=API_LABEL, worker_id=worker_id, proxy_ip=proxy_ip,
-            proxy_port=proxy_port,
-            proxy_file='',
-            channel_status='none',
-        ).inc()
-        observe_scrape(
-            timer,
-            platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
-            api=API_LABEL, outcome='success', worker_id=worker_id,
-            innertube_calls='none',
-        )
-        return None
-    except Exception as exc:
-        reason: str = await _handle_failure(
-            exc, username, queue, settings,
-            proxy_endpoint=_proxy_endpoint(proxy),
-        )
-        METRIC_SCRAPE_FAILURES.labels(
-            platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
-            api=API_LABEL, reason=reason, worker_id=worker_id,
-            proxy_ip=proxy_ip, proxy_file='',
-            proxy_port=proxy_port,
-        ).inc()
-        observe_scrape(
-            timer,
-            platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
-            api=API_LABEL, outcome='failure', worker_id=worker_id,
-            innertube_calls='none',
-        )
-        return reason
+            outcome=outcome,
+        ).observe(1)
 
 
 def _sleep_until(due: float | None, idle_poll: float) -> float:
@@ -1828,6 +2012,16 @@ def _raise_fd_limit() -> None:
     resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
 
+def _session_probe(settings: CreatorSettings) -> SessionProbe | None:
+    '''The pool's session probe: load a known creator's profile page
+    the way the scraper does. None when probing is off.'''
+    return make_creator_session_probe(
+        settings.session_probe_enabled,
+        list(settings.creator_session_probe_usernames),
+        _load_profile_page,
+    )
+
+
 async def _start_browser_fetcher(
     ctx: ScraperRunContext,
     settings: CreatorSettings,
@@ -1855,6 +2049,8 @@ async def _start_browser_fetcher(
         suppress_resource_types=settings.suppress_resource_type_list,
         browser_webgl=settings.browser_webgl,
         browser_max_age_seconds=settings.browser_max_age_seconds,
+        probe=_session_probe(settings),
+        probe_timeout_seconds=settings.session_probe_timeout_seconds,
     )
     await pool.bootstrap()
     ready: list[str] = pool.ready_proxies()

@@ -48,6 +48,9 @@ class TikTokCreator(BaseModel):
     user_id: str
     nickname: str | None = None
     signature: str | None = None
+    bio_link: str | None = None
+    commerce_user: bool | None = None
+    tt_seller: bool | None = None
     avatar_thumbnail: str | None = None
     avatar_urls: list[AvatarRef] = Field(default_factory=list)
     verified: bool = False
@@ -114,6 +117,8 @@ class TikTokCreator(BaseModel):
         '''
         username: str | None = payload.get('uniqueId')
         stats: dict = payload.get('stats', {})
+        bio_link: object = payload.get('bioLink')
+        commerce_info: object = payload.get('commerceUserInfo')
         avatar_url: str | None = payload.get('avatarLarger') or None
         when: datetime = (
             scraped_timestamp
@@ -125,6 +130,15 @@ class TikTokCreator(BaseModel):
             user_id=payload.get('id'),
             nickname=payload.get('nickname'),
             signature=payload.get('signature'),
+            bio_link=(
+                bio_link.get('link') or None
+                if isinstance(bio_link, dict) else None
+            ),
+            commerce_user=(
+                commerce_info.get('commerceUser')
+                if isinstance(commerce_info, dict) else None
+            ),
+            tt_seller=payload.get('ttSeller'),
             avatar_thumbnail=avatar_url,
             avatar_urls=avatar_refs_from_payload(payload),
             verified=bool(payload.get('verified', False)),

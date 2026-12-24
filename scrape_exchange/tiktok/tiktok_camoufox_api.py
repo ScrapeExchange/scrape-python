@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 from typing import Any
 
@@ -55,6 +56,11 @@ from scrape_exchange.tiktok.tiktok_error_classification import (
 from scrape_exchange.tiktok.tiktok_metrics import (
     API_CALL_DURATION_SECONDS,
     API_CALL_TOTAL,
+)
+from scrape_exchange.tiktok.tiktok_response_validation import (
+    ResponseOutcome,
+    http_outcome,
+    raise_for_outcome,
 )
 from scrape_exchange.tiktok.tiktok_types import TikTokCallType
 
@@ -144,6 +150,10 @@ _TRY_URLS: list[str] = [
 # Main-world fetch poll: how many reads, and the gap between them.
 _FETCH_POLL_ATTEMPTS: int = 60
 _FETCH_POLL_INTERVAL_SECONDS: float = 0.5
+
+
+# The poll read prefixes the body with '<status>\x01'.
+_STATUS_PREFIX_RE: re.Pattern[str] = re.compile(r'^(\d+|null)\x01')
 
 
 class TikTokBotDetectionError(RuntimeError):
@@ -481,6 +491,25 @@ class CamoufoxTikTokApi(TikTokApi):
             f'{json.dumps(url)})',
         )
 
+    last_http_status: int | None = None
+
+    @staticmethod
+    def _split_status(res: Any) -> tuple[int | None, Any]:
+        '''Split the status prefix the kickoff script puts in front
+        of the body; a result without the prefix has no status.'''
+        try:
+            if not isinstance(res, str):
+                return None, res
+            match: re.Match[str] | None = _STATUS_PREFIX_RE.match(res)
+            if match is None:
+                return None, res
+            raw: str = match.group(1)
+            status: int | None = int(raw) if raw.isdigit() else None
+            return status, res[match.end():]
+        except Exception:
+            # Never let status parsing break a fetch.
+            return None, res
+
     async def run_fetch_script(
         self, url: str, headers: dict, **kwargs: Any,
     ) -> Any:
@@ -505,6 +534,7 @@ class CamoufoxTikTokApi(TikTokApi):
                 ),
                 proxy=self._rate_limit_proxy,
             )
+        self.last_http_status = None
         # Time the call only, not the rate-limiter wait.
         started: float = time.monotonic()
         try:
@@ -514,7 +544,9 @@ class CamoufoxTikTokApi(TikTokApi):
             headers_js: str = json.dumps(headers)
             await page.evaluate(
                 'mw:((u,h)=>{window.__ttr=null;window.__tte=null;'
-                'fetch(u,{method:"GET",headers:h}).then(r=>r.text())'
+                'window.__tts=null;'
+                'fetch(u,{method:"GET",headers:h})'
+                '.then(r=>{window.__tts=r.status;return r.text();})'
                 '.then(t=>{window.__ttr=t;})'
                 '.catch(e=>{window.__tte=String(e);});return true;})'
                 f'({url_js},{headers_js})',
@@ -525,8 +557,20 @@ class CamoufoxTikTokApi(TikTokApi):
                     raise RuntimeError(
                         f'main-world fetch failed: {err}',
                     )
-                res: Any = await page.evaluate('mw:window.__ttr')
+                res: Any = await page.evaluate(
+                    'mw:window.__ttr===null?null:'
+                    'window.__tts+"\\u0001"+window.__ttr',
+                )
                 if res is not None:
+                    self.last_http_status, res = self._split_status(res)
+                    # Unknown status (None) is not an error; a known
+                    # non-2xx one is, before the body is judged.
+                    raise_for_outcome(
+                        http_outcome(self.last_http_status)
+                        or ResponseOutcome.OK,
+                        endpoint,
+                        self.last_http_status,
+                    )
                     _check_bot_detection_response(res)
                     API_CALL_TOTAL.labels(
                         platform='tiktok',

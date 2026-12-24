@@ -74,6 +74,17 @@ API_CALL_DURATION_SECONDS: Histogram = Histogram(
     ),
 )
 
+ATTEMPTS_PER_ITEM: Histogram = Histogram(
+    'tiktok_attempts_per_item',
+    'In-process scrape attempts for one claimed TikTok item',
+    # platform: tiktok
+    # scraper: tiktok_video|tiktok_creator
+    # entity: video|creator
+    # outcome: success|unavailable|failed|deferred|returned|error
+    labelnames=('platform', 'scraper', 'entity', 'outcome'),
+    buckets=(1, 2, 3, 4, 6, 8),
+)
+
 # Set by the session pool after bootstrap, rebuilds and each ms_token
 # refresh pass, from scrape_exchange.browser_memory (Linux only).
 # kind: browser (Camoufox processes) | driver (Playwright's Node.js)
@@ -95,4 +106,25 @@ BROWSER_RECYCLE_TOTAL: Counter = Counter(
     'tiktok_browser_recycle_total',
     'TikTok session browsers replaced by the session pool',
     labelnames=('platform', 'scraper', 'reason', 'outcome', 'worker_id'),
+)
+
+# Set by the session pool's probe of each new session before it serves
+# work (TIKTOK_SESSION_PROBE_ENABLED). Probe requests are not counted
+# as scrapes; their tiktok_api_call_total series carry the scraper
+# label suffixed with "_probe".
+# phase: bootstrap (incl. rebuild) | recycle
+# outcome: ok | failed | target_gone (every probe target is gone)
+SESSION_PROBE_TOTAL: Counter = Counter(
+    'tiktok_session_probe_total',
+    'TikTok session probes by phase and outcome',
+    labelnames=('scraper', 'phase', 'outcome'),
+)
+
+# 1 when every session failed its probe at bootstrap and all were
+# admitted anyway (the probe, not the sessions, is suspect); else 0.
+SESSION_PROBE_ALL_FAILED: Gauge = Gauge(
+    'tiktok_session_probe_all_failed',
+    'Every TikTok session failed its bootstrap probe and was admitted; '
+    'while 1, failed probes on rebuild and recycle admit too',
+    labelnames=('scraper', 'worker_id'),
 )

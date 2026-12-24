@@ -373,6 +373,11 @@ class VideoScrapeQueue(ABC):
     docs/superpowers/plans/2026-05-18-video-scrape-queue.md).
     '''
 
+    # True when a popped id is leased and comes back on its own once
+    # the lease expires, so a caller can give up on it by doing
+    # nothing.
+    has_leases: bool = False
+
     @abstractmethod
     async def enqueue(
         self,

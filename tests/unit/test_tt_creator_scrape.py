@@ -7,6 +7,7 @@ test.
 '''
 
 import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -493,7 +494,7 @@ class TestScrapeOne(unittest.IsolatedAsyncioTestCase):
         }
         return detail, captured
 
-    async def test_rejected_user_response_is_rate_limit(self) -> None:
+    async def test_unknown_user_status_is_transient(self) -> None:
         detail: dict = {
             'statusCode': 10201,
             'statusMsg': 'user is offline',
@@ -509,7 +510,7 @@ class TestScrapeOne(unittest.IsolatedAsyncioTestCase):
         self.assertIn('status=10201', str(ctx.exception))
         self.assertEqual(
             tool.classify_tiktok_error(ctx.exception),
-            'rate_limit',
+            'transient',
         )
 
     async def test_banned_account_status_is_unavailable(self) -> None:
@@ -1460,6 +1461,51 @@ class TestRunWorkerTopology(unittest.IsolatedAsyncioTestCase):
 # _maintenance_loop
 # ---------------------------------------------------------------
 
+class TestCreatorSessionProbe(unittest.IsolatedAsyncioTestCase):
+    '''The creator probe reuses the profile-page navigation.'''
+
+    async def test_probe_uses_profile_page_navigation(self) -> None:
+        settings: MagicMock = MagicMock()
+        settings.session_probe_enabled = True
+        settings.creator_session_probe_usernames = ['probe_user_a']
+        detail: dict[str, Any] = {
+            'statusCode': 0,
+            'userInfo': {'user': {'uniqueId': 'probe_user_a'}},
+        }
+        loader: AsyncMock = AsyncMock(return_value=(detail, {}))
+        api: MagicMock = MagicMock()
+        api.last_http_status = 200
+        with patch.object(tool, '_load_profile_page', loader):
+            probe = tool._session_probe(settings)
+        self.assertIsNotNone(probe)
+        self.assertEqual(await probe(api), 'ok')
+        loader.assert_awaited_once_with(api, 'probe_user_a')
+
+    def test_probe_off_by_default(self) -> None:
+        settings: MagicMock = MagicMock()
+        settings.session_probe_enabled = False
+        settings.creator_session_probe_usernames = ['probe_user_a']
+        self.assertIsNone(tool._session_probe(settings))
+
+    async def test_pool_gets_probe_and_timeout(self) -> None:
+        pool: MagicMock = MagicMock()
+        pool.bootstrap = AsyncMock()
+        pool.ready_proxies = MagicMock(return_value=[])
+        settings: MagicMock = _settings()
+        settings.session_probe_enabled = True
+        settings.session_probe_timeout_seconds = 12.5
+        settings.creator_session_probe_usernames = ['probe_user_a']
+        ctx: MagicMock = MagicMock()
+        ctx.proxies = ['http://p1:8080']
+        with patch.object(
+            tool, 'TikTokSessionPool', return_value=pool,
+        ) as pool_cls:
+            await tool._start_browser_fetcher(ctx, settings, '0')
+        kwargs: dict[str, Any] = pool_cls.call_args.kwargs
+        self.assertTrue(callable(kwargs['probe']))
+        self.assertEqual(kwargs['probe_timeout_seconds'], 12.5)
+
+
 class TestMaintenanceLoop(unittest.IsolatedAsyncioTestCase):
 
     async def test_recovers_claims_and_publishes_sizes(
@@ -1694,6 +1740,19 @@ def _latency_count(endpoint: str) -> float:
     raise AssertionError('histogram count sample not found')
 
 
+def _profile_page_html() -> str:
+    '''A profile page whose rehydration state holds a user.'''
+    state: dict = {
+        '__DEFAULT_SCOPE__': {
+            'webapp.user-detail': _raw_user('someone'),
+        },
+    }
+    return (
+        '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" '
+        f'type="application/json">{json.dumps(state)}</script>'
+    )
+
+
 class _FakeResponse:
     '''Playwright response double with optional resource timings.'''
 
@@ -1797,10 +1856,10 @@ class TestProfilePageMetrics(unittest.IsolatedAsyncioTestCase):
             1,
         )
 
-    async def test_non_json_body_is_counted_as_other(self) -> None:
+    async def test_non_json_body_is_counted_as_transient(self) -> None:
         page: _FakePage = _FakePage()
         api: _FakeProfileApi = self._api(page)
-        before: float = _api_call_value('repost_videos', 'other')
+        before: float = _api_call_value('repost_videos', 'transient')
 
         def on_goto(*args: Any, **kwargs: Any) -> None:
             page.emit(_FakeResponse(
@@ -1817,13 +1876,14 @@ class TestProfilePageMetrics(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.01)
 
         self.assertEqual(
-            _api_call_value('repost_videos', 'other') - before,
+            _api_call_value('repost_videos', 'transient') - before,
             1,
         )
 
     async def test_successful_navigation_counts_user_info(self) -> None:
         page: _FakePage = _FakePage()
         api: _FakeProfileApi = self._api(page)
+        page.content = AsyncMock(return_value=_profile_page_html())
         before: float = _api_call_value('user_info', 'success')
         latency_before: float = _latency_count('user_info')
 

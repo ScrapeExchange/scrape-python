@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from pydantic import ValidationError
 from redis import exceptions as redis_exceptions
 
 from scrape_exchange.file_management import AssetFileManagement
@@ -52,6 +53,7 @@ def _settings(**overrides: object) -> MagicMock:
     settings.video_transient_backoff_seconds = overrides.get(
         'video_transient_backoff_seconds', 0,
     )
+    settings.video_rate_limit_defer_enabled = False
     settings.video_concurrency = overrides.get('video_concurrency', 0)
     settings.video_max_browsers = overrides.get('video_max_browsers', 12)
     settings.video_queue_batch = overrides.get('video_queue_batch', 50)
@@ -85,6 +87,34 @@ class TestVideoSettings(unittest.TestCase):
                 _cli_parse_args=[],
             )
         self.assertEqual(settings.video_concurrency, 4)
+
+    def test_retry_settings_are_bounded(self) -> None:
+        bad: dict[str, str] = {
+            'TIKTOK_VIDEO_TRANSIENT_MAX_ATTEMPTS': '0',
+            'TIKTOK_VIDEO_RATE_LIMIT_DEFER_SECONDS': '-1',
+        }
+        name: str
+        value: str
+        for name, value in bad.items():
+            with self.subTest(name=name), patch.dict(
+                os.environ, {name: value}, clear=True,
+            ), self.assertRaises(ValidationError):
+                tool.VideoSettings(_env_file=None, _cli_parse_args=[])
+
+    def test_retry_settings_accept_lower_bounds(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                'TIKTOK_VIDEO_TRANSIENT_MAX_ATTEMPTS': '1',
+                'TIKTOK_VIDEO_RATE_LIMIT_DEFER_SECONDS': '0',
+            },
+            clear=True,
+        ):
+            settings = tool.VideoSettings(
+                _env_file=None, _cli_parse_args=[],
+            )
+        self.assertEqual(settings.video_transient_max_attempts, 1)
+        self.assertEqual(settings.video_rate_limit_defer_seconds, 0)
 
 
 class TestVideoBrowserCap(unittest.TestCase):
@@ -308,6 +338,28 @@ class TestRunWorkerTopology(unittest.IsolatedAsyncioTestCase):
         pool.shutdown.assert_awaited_once()
         queue_redis.aclose.assert_awaited_once()
         close_backlog.assert_awaited_once()
+
+
+class TestVideoSessionProbe(unittest.IsolatedAsyncioTestCase):
+    '''The video probe reuses the video page fetch.'''
+
+    async def test_probe_uses_video_fetch(self) -> None:
+        settings: MagicMock = MagicMock()
+        settings.session_probe_enabled = True
+        settings.video_session_probe_ids = ['7000000000000000001']
+        fetch: AsyncMock = AsyncMock(return_value={'id': '1'})
+        api: MagicMock = MagicMock()
+        with patch.object(tool, '_fetch_video_payload', fetch):
+            probe = tool._session_probe(settings)
+        self.assertIsNotNone(probe)
+        self.assertEqual(await probe(api), 'ok')
+        fetch.assert_awaited_once_with(api, '7000000000000000001')
+
+    def test_probe_off_by_default(self) -> None:
+        settings: MagicMock = MagicMock()
+        settings.session_probe_enabled = False
+        settings.video_session_probe_ids = ['7000000000000000001']
+        self.assertIsNone(tool._session_probe(settings))
 
 
 class TestRedisRetry(unittest.IsolatedAsyncioTestCase):

@@ -27,6 +27,19 @@
       "type": ["string", "null"],
       "description": "Profile bio/signature text. Omitted when absent."
     },
+    "bio_link": {
+      "type": ["string", "null"],
+      "format": "uri",
+      "description": "Link shown in the creator's profile bio."
+    },
+    "commerce_user": {
+      "type": ["boolean", "null"],
+      "description": "Whether TikTok marks the creator as a commerce user."
+    },
+    "tt_seller": {
+      "type": ["boolean", "null"],
+      "description": "Whether TikTok marks the creator as a seller."
+    },
     "avatar_thumbnail": {
       "type": "string",
       "format": "uri",

@@ -17,30 +17,21 @@ than silently mis-classifying.
 :license    : GPLv3
 '''
 
+from .tiktok_response_validation import (
+    ResponseOutcome,
+    TikTokResponseValidationError,
+)
+
+
+class TikTokLocalError(RuntimeError):
+    '''Our own file write or queue call failed (not TikTok).'''
+
 
 _ERROR_PATTERNS: list[tuple[str, list[str]]] = [
-    # TikTok user-detail statuses that belong to the account, not the
-    # session: the same code comes back from any proxy and session.
-    # 10221 (banned), 10202 (does not exist), 209002 (unavailable;
-    # meaning unconfirmed). Checked before rate_limit, whose
-    # 'invalid tiktok user detail response' would otherwise claim
-    # them, open the bot-detection circuit and retry the creator.
-    # The trailing space anchors the code in 'status=<code> missing='.
-    ('unavailable', [
-        'status=10221 ',
-        'status=10202 ',
-        'status=209002 ',
-    ]),
     ('rate_limit', [
         'emptyresponseexception',
         'tiktok bot detection',
         "detecting you're a bot",
-        'invalid tiktok user detail response',
-        "status=none missing='id'",
-        "status=0 missing='user'",
-        'status=10201',
-        "'user'",
-        "'id'",
         'tiktokexception.__init__() missing',
         'html response body',
         'empty response body',
@@ -89,9 +80,32 @@ for _reason, _subs in _ERROR_PATTERNS:
         )
 
 
+def _classify_validation_error(
+    exc: TikTokResponseValidationError,
+) -> str:
+    outcome: ResponseOutcome = exc.outcome
+    if outcome == ResponseOutcome.SOFT_BLOCK:
+        return 'rate_limit'
+    if outcome == ResponseOutcome.HTTP_ERROR:
+        if exc.http_status in (403, 429):
+            # TikTok answers blocks with 403 as well as 429.
+            return 'rate_limit'
+        return 'transient'
+    if outcome == ResponseOutcome.FINAL:
+        return 'unavailable'
+    return 'transient'
+
+
 def classify_tiktok_error(exc: BaseException) -> str:
     '''Return one of: rate_limit, unavailable, auth, signing,
-    transient, other.'''
+    transient, local, other.
+
+    Typed exceptions are mapped first; the substring table is only
+    the fallback for untyped ones.'''
+    if isinstance(exc, TikTokResponseValidationError):
+        return _classify_validation_error(exc)
+    if isinstance(exc, TikTokLocalError):
+        return 'local'
     msg: str = str(exc).lower()
     for reason, subs in _ERROR_PATTERNS:
         for sub in subs:

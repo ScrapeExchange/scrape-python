@@ -177,6 +177,8 @@ class BacklogServerVideoScrapeQueue(VideoScrapeQueue):
     :param queue_name: the server-side queue, e.g. ``youtube:video``
     '''
 
+    has_leases: bool = True
+
     def __init__(
         self,
         redis: aioredis.Redis,

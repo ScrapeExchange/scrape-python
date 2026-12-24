@@ -258,6 +258,17 @@ METRIC_SCRAPE_RETRIES: Counter = Counter(
 )
 
 # ---------------------------------------------------------------------------
+# tiktok_video_rate_limit_deferrals_total
+#   Rate-limited TikTok videos handed back to the queue instead of being
+#   retried on the same proxy. backend is 'backlog' or 'redis'.
+# ---------------------------------------------------------------------------
+METRIC_VIDEO_RATE_LIMIT_DEFERRALS: Counter = Counter(
+    'tiktok_video_rate_limit_deferrals_total',
+    'Rate-limited TikTok videos deferred to any worker, by queue backend.',
+    ['backend'],
+)
+
+# ---------------------------------------------------------------------------
 # tiktok_short_url_resolutions_total
 #   Outcomes of resolving a vm/vt.tiktok.com short link to a creator handle.
 # ---------------------------------------------------------------------------

@@ -6,6 +6,8 @@ Configuration for the TikTok scraper package.
 :license    : GPLv3
 '''
 
+from typing import Any
+
 from pydantic import AliasChoices, Field
 
 from ..settings import ScraperSettings
@@ -128,6 +130,47 @@ class TikTokScraperSettings(ScraperSettings):
             '0 disables.'
         ),
     )
+
+    session_probe_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            'TIKTOK_SESSION_PROBE_ENABLED', 'session_probe_enabled',
+        ),
+        description=(
+            'Before a new TikTok browser session serves work (at '
+            'startup, on a rebuild and when a browser is recycled), '
+            'make one real request with it against a known creator '
+            '(TIKTOK_CREATOR_SESSION_PROBE_USERNAMES) or video '
+            '(TIKTOK_VIDEO_SESSION_PROBE_IDS). A session TikTok '
+            'soft-blocks is then dropped instead of failing quietly. '
+            'If every session fails at startup all are kept, since '
+            'the probe itself is then suspect. Probe requests use '
+            'rate-limit tokens but are not counted as scrapes.'
+        ),
+    )
+    session_probe_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        validation_alias=AliasChoices(
+            'TIKTOK_SESSION_PROBE_TIMEOUT_SECONDS',
+            'session_probe_timeout_seconds',
+        ),
+        description=(
+            'Seconds one session probe may take, all targets '
+            'included, before the session counts as failed.'
+        ),
+    )
+
+    @staticmethod
+    def split_comma_list(value: Any) -> Any:
+        '''Accept a comma-separated string for a ``list[str]`` field
+        (env, .env file or command line); strips blanks.'''
+        if isinstance(value, str):
+            return [
+                item.strip() for item in value.split(',')
+                if item.strip()
+            ]
+        return value
 
     @property
     def suppress_resource_type_list(self) -> list[str]:
