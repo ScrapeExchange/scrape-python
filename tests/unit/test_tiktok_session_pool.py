@@ -1142,6 +1142,56 @@ class TestSessionProbe(unittest.IsolatedAsyncioTestCase):
             ).bootstrap()
         self.assertEqual(_all_failed_gauge(), 0)
 
+    async def test_suspect_probe_rebuild_admits_on_failed_probe(
+        self,
+    ) -> None:
+        first: MagicMock = _make_api(token='OLD')
+        second: MagicMock = _make_api(token='NEW')
+        probe: AsyncMock = AsyncMock(return_value=ProbeOutcome.FAILED)
+        with _patch_camoufox([first, second]):
+            pool = self._pool([self._P1], probe)
+            await pool.bootstrap()
+            self.assertEqual(_all_failed_gauge(), 1)
+            rebuilt: bool = await pool.rebuild(self._P1)
+        self.assertTrue(rebuilt)
+        probe.assert_any_await(second)
+        self.assertIs(pool._sessions[self._P1].api, second)
+        self.assertEqual(pool.failed_proxies(), [])
+        second.close_sessions.assert_not_awaited()
+        self.assertEqual(_all_failed_gauge(), 1)
+
+    async def test_suspect_probe_recycle_swaps_on_failed_probe(
+        self,
+    ) -> None:
+        old: MagicMock = _make_api(token='OLDTOK')
+        new: MagicMock = _make_api(token='NEWTOK')
+        probe: AsyncMock = AsyncMock(return_value=ProbeOutcome.FAILED)
+        with _patch_camoufox([old, new]):
+            pool = self._pool([self._P1], probe, max_age=100)
+            await pool.bootstrap()
+            self.assertTrue(await pool._recycle(self._P1, 'age'))
+        self.assertIs(pool._sessions[self._P1].api, new)
+        old.close_sessions.assert_awaited()
+        new.close_sessions.assert_not_awaited()
+
+    async def test_passing_probe_clears_suspect_state(self) -> None:
+        first: MagicMock = _make_api()
+        second: MagicMock = _make_api()
+        third: MagicMock = _make_api()
+        probe: AsyncMock = _probe_by_api({id(first): ProbeOutcome.FAILED})
+        with _patch_camoufox([first, second, third]):
+            pool = self._pool([self._P1], probe)
+            await pool.bootstrap()
+            self.assertEqual(_all_failed_gauge(), 1)
+            self.assertTrue(await pool.rebuild(self._P1))
+            self.assertEqual(_all_failed_gauge(), 0)
+            # The probe works again, so a failed probe rejects.
+            probe.side_effect = None
+            probe.return_value = ProbeOutcome.FAILED
+            self.assertFalse(await pool.rebuild(self._P1))
+        self.assertEqual(pool.failed_proxies(), [self._P1])
+        third.close_sessions.assert_awaited()
+
     async def test_all_targets_gone_admits_and_logs(self) -> None:
         api: MagicMock = _make_api()
         probe: AsyncMock = AsyncMock(

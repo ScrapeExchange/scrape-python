@@ -341,6 +341,11 @@ class TikTokSessionPool:
         # Sessions that failed their bootstrap probe, still open until
         # bootstrap() has tried every proxy. They use the driver too.
         self._held: list[_HeldSession] = []
+        # Set when every bootstrap probe failed: the probe itself is
+        # then suspect, so rebuilds and recycles admit a session whose
+        # probe failed instead of draining the pool. Cleared by the
+        # next probe that passes.
+        self._probe_suspect: bool = False
 
     def _set_pool_gauge(self, state: str, value: int) -> None:
         SESSION_POOL_SIZE.labels(
@@ -426,7 +431,7 @@ class TikTokSessionPool:
             extra={'requested': self._configured_proxy_count},
         )
         self._set_pool_gauge('bootstrapping', len(self._proxies))
-        self._set_all_failed_gauge(0)
+        self._set_probe_suspect(False)
         self._held = []
         try:
             for proxy in self._proxies:
@@ -455,7 +460,7 @@ class TikTokSessionPool:
                     entry.proxy, entry.api, entry.session,
                     entry.reused, entry.token,
                 )
-            self._set_all_failed_gauge(1)
+            self._set_probe_suspect(True)
         else:
             for entry in held:
                 await self._reject(entry.proxy, entry.api)
@@ -473,11 +478,26 @@ class TikTokSessionPool:
             },
         )
 
-    def _set_all_failed_gauge(self, value: int) -> None:
+    def _set_probe_suspect(self, suspect: bool) -> None:
+        '''Record whether the probe is suspect, in the pool and in
+        ``tiktok_session_probe_all_failed``.'''
+        self._probe_suspect = suspect
         SESSION_PROBE_ALL_FAILED.labels(
             scraper=self._scraper_label,
             worker_id=self._worker_id,
-        ).set(value)
+        ).set(int(suspect))
+
+    def _overrule_failed_probe(self, proxy: str, phase: str) -> bool:
+        '''True when a failed probe must not reject the session because
+        every bootstrap probe failed and the probe is suspect.'''
+        if not self._probe_suspect:
+            return False
+        _LOGGER.warning(
+            'TikTok session failed its probe while the probe is '
+            'suspect; admitting it',
+            extra={'proxy_endpoint': _proxy_key(proxy), 'phase': phase},
+        )
+        return True
 
     async def _launch(
         self, proxy: str, camoufox: tuple,
@@ -603,6 +623,12 @@ class TikTokSessionPool:
             phase=phase,
             outcome=outcome.value,
         ).inc()
+        if outcome == ProbeOutcome.OK and self._probe_suspect:
+            _LOGGER.info(
+                'TikTok session probe passed; probe no longer suspect',
+                extra={'proxy_endpoint': proxy_key, 'phase': phase},
+            )
+            self._set_probe_suspect(False)
         if outcome == ProbeOutcome.TARGET_GONE:
             _LOGGER.error(
                 'Every TikTok session probe target is gone; admitting '
@@ -689,8 +715,9 @@ class TikTokSessionPool:
         if outcome == ProbeOutcome.FAILED:
             if hold_failed:
                 return _HeldSession(proxy, api, session, reused, token)
-            await self._reject(proxy, api)
-            return None
+            if not self._overrule_failed_probe(proxy, PHASE_BOOTSTRAP):
+                await self._reject(proxy, api)
+                return None
         self._admit(proxy, api, session, reused, token)
         return None
 
@@ -733,7 +760,9 @@ class TikTokSessionPool:
         except BaseException:
             await self._close_api(api)
             raise
-        if outcome == ProbeOutcome.FAILED:
+        if outcome == ProbeOutcome.FAILED and (
+            not self._overrule_failed_probe(proxy, PHASE_RECYCLE)
+        ):
             await self._close_api(api)
             _LOGGER.warning(
                 'TikTok browser recycle probe failed; keeping old '

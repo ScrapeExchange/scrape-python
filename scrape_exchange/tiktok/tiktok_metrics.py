@@ -124,6 +124,7 @@ SESSION_PROBE_TOTAL: Counter = Counter(
 # admitted anyway (the probe, not the sessions, is suspect); else 0.
 SESSION_PROBE_ALL_FAILED: Gauge = Gauge(
     'tiktok_session_probe_all_failed',
-    'Every TikTok session failed its bootstrap probe and was admitted',
+    'Every TikTok session failed its bootstrap probe and was admitted; '
+    'while 1, failed probes on rebuild and recycle admit too',
     labelnames=('scraper', 'worker_id'),
 )
