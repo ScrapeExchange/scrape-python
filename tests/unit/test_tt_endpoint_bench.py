@@ -209,6 +209,54 @@ class TestRunCohort(unittest.TestCase):
         self.assertEqual(calls['a'], 1)
         self.assertEqual(records[0].outcome, 'failed')
 
+    def test_last_reason_recorded_per_seed(self) -> None:
+        records, _ = _run(
+            ['a', 'b', 'c'],
+            {'a': [RuntimeError('http 429')],
+             'b': [RuntimeError('http 429'), FetchResult(10, 1)],
+             'c': [FetchResult(10, 1)]},
+            max_attempts=2,
+        )
+        self.assertEqual(records[0].outcome, 'failed')
+        self.assertEqual(records[0].last_reason, 'rate_limit')
+        self.assertEqual(records[1].outcome, 'usable')
+        self.assertEqual(records[1].last_reason, 'rate_limit')
+        self.assertIsNone(records[2].last_reason)
+
+    def test_reason_breakdown_counts_failed_seeds(self) -> None:
+        # One attempt each: seeds 0 and 2 use the NL proxy.
+        records, _ = _run(
+            ['a', 'b', 'c', 'd'],
+            {'a': [RuntimeError('http 429')],
+             'b': [RuntimeError('zzz')],
+             'c': [RuntimeError('zzz')],
+             'd': [FetchResult(10, 1)]},
+            max_attempts=1,
+        )
+        stats = {
+            s.proxy_country: s
+            for s in summarize('creator', 'http', records)
+        }
+        self.assertEqual(
+            stats['NL'].reasons, {'other': 1, 'rate_limit': 1},
+        )
+        self.assertEqual(stats['unknown'].reasons, {'other': 1})
+        dumped: list[dict] = json.loads(json.dumps(
+            [s.as_dict() for s in stats.values()],
+        ))
+        self.assertIn('reasons', dumped[0])
+        table: str = format_table(list(stats.values()))
+        self.assertIn('reasons', table.splitlines()[0])
+        self.assertIn('other:1,rate_limit:1', table)
+
+    def test_reason_breakdown_empty_without_failures(self) -> None:
+        records, _ = _run(['a'], {'a': [FetchResult(10, 1)]})
+        stats = summarize('creator', 'http', records)[0]
+        self.assertEqual(stats.reasons, {})
+        self.assertTrue(format_table([stats]).splitlines()[1].endswith(
+            '-',
+        ))
+
     def test_min_seeds_enforced(self) -> None:
         with self.assertRaises(ValueError):
             _run(['a'], {'a': [FetchResult(1, 1)]}, min_seeds=2)

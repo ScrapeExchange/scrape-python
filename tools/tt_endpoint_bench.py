@@ -5,7 +5,8 @@ Runs independent seed cohorts through the creator profile page (http
 and browser fetch modes) and the video detail call, then reports per
 endpoint, mode and proxy country: calls, usable results, valid-empty
 pages, unavailable seeds, duplicates, mean and p95 attempts, p95
-latency, mean bytes and requests per usable item.
+latency, mean bytes, requests per usable item and ``reasons``: the
+failed seeds counted by the classified reason of their last attempt.
 
 Endpoints: ``user_detail`` (a parsed creator profile, any video
 count), ``user_videos`` (video refs from the profile; browser mode
@@ -36,6 +37,7 @@ import math
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -197,6 +199,9 @@ class SeedRecord:
     bytes_kind: str = 'body'
     profile_ok: bool = False
     proxy_country: str = UNKNOWN_COUNTRY
+    # Classified reason of the seed's last failed attempt (soft_block
+    # or a classify_tiktok_error reason); None when none failed.
+    last_reason: str | None = None
 
 
 @dataclass
@@ -218,6 +223,8 @@ class Stats:
     mean_body_bytes: float | None = None
     mean_parsed_bytes: float | None = None
     requests_per_usable: float | None = None
+    # Failed seeds counted by the reason of their last attempt.
+    reasons: dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -337,6 +344,7 @@ async def run_cohort(
             if verdict in ('usable', 'valid_empty', 'unavailable'):
                 record.outcome = verdict
                 break
+            record.last_reason = verdict
             if verdict not in RETRY_OUTCOMES:
                 break
         first[seed] = record
@@ -385,6 +393,11 @@ def summarize(
             r.outcome == 'unavailable' for r in fetched
         )
         stats.failed = sum(r.outcome == 'failed' for r in fetched)
+        reasons: Counter[str] = Counter(
+            r.last_reason or 'unknown'
+            for r in fetched if r.outcome == 'failed'
+        )
+        stats.reasons = dict(sorted(reasons.items()))
         attempts: list[float] = [float(r.attempts) for r in fetched]
         stats.calls = int(sum(attempts))
         if attempts:
@@ -419,12 +432,17 @@ _COLUMNS: list[tuple[str, str]] = [
     ('mean_body_bytes', 'body_bytes'),
     ('mean_parsed_bytes', 'parsed_bytes'),
     ('requests_per_usable', 'req/usable'),
+    ('reasons', 'reasons'),
 ]
 
 
 def _cell(value: Any) -> str:
     if value is None:
         return '-'
+    if isinstance(value, dict):
+        if not value:
+            return '-'
+        return ','.join(f'{k}:{n}' for k, n in sorted(value.items()))
     if isinstance(value, float):
         return f'{value:.2f}'
     return str(value)
