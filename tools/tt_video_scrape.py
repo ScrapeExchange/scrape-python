@@ -18,19 +18,20 @@ Design: docs/superpowers/specs/
 '''
 
 import asyncio
+import heapq
 import json
 import logging
 import os
 import re
 import resource
 import sys
-import heapq
 import time
 from typing import Annotated, Any, Awaitable, Callable, TypeVar
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import NoDecode
 from redis import exceptions as redis_exceptions
+from TikTokApi.exceptions import TikTokException
 
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.proxy_loader import proxy_file_label
@@ -370,6 +371,32 @@ def _video_id_from_ref(video_ref: str) -> str:
     return match.group(1)
 
 
+def _validation_error_from_tiktok(
+    exc: TikTokException,
+) -> TikTokResponseValidationError:
+    '''Map a TikTokApi exception to a typed validation error. A
+    non-2xx ``error_code`` is an HTTP error; anything else is a
+    malformed page state. The raw response is never included.'''
+    code: Any = getattr(exc, 'error_code', None)
+    status: int | None = (
+        code if isinstance(code, int) and not isinstance(code, bool)
+        else None
+    )
+    outcome: ResponseOutcome = ResponseOutcome.MALFORMED
+    http_status: int | None = None
+    if status is not None and not 200 <= status < 300:
+        outcome = ResponseOutcome.HTTP_ERROR
+        http_status = status
+    return TikTokResponseValidationError(
+        'tiktok response validation failed: endpoint='
+        f'{ENDPOINT_VIDEO_DETAIL} outcome={outcome.value} '
+        f'http_status={http_status} cause={type(exc).__name__}',
+        outcome=outcome,
+        endpoint=ENDPOINT_VIDEO_DETAIL,
+        http_status=http_status,
+    )
+
+
 async def _fetch_video_payload(api: Any, video_ref: str) -> dict:
     '''Fetch one TikTok item payload by queued video id.'''
     video_id: str = _video_id_from_ref(video_ref)
@@ -388,6 +415,11 @@ async def _fetch_video_payload(api: Any, video_ref: str) -> dict:
             outcome=ResponseOutcome.MALFORMED,
             endpoint=ENDPOINT_VIDEO_DETAIL,
         ) from exc
+    except TikTokException as exc:
+        # info() raises InvalidResponseException on a non-200 response
+        # and on a page state with a bad structure or statusCode; map
+        # it to the typed error so 403/429 count as rate limits.
+        raise _validation_error_from_tiktok(exc) from exc
     # info() reads the page over plain HTTP and raises on non-200,
     # so there is no status to hand the validator.
     check_response(ENDPOINT_VIDEO_DETAIL, None, resp)
