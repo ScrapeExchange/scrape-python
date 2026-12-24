@@ -96,10 +96,12 @@ At startup a session that fails its probe stays open until every
 proxy has been tried. If any session passed, the failed ones are
 closed and their proxies excluded; if none passed, all are admitted
 and `tiktok_session_probe_all_failed` is set to 1, since the probe
-itself is then the likelier fault. A failed probe on a rebuild
-excludes that proxy; on a recycle the old browser and its `ms_token`
-stay in service. The token of a session that failed its probe is
-never stored. Probes are counted in
+itself is then the likelier fault. While that gauge is 1, a failed
+probe on a rebuild or a recycle admits the new session too, so a
+broken probe cannot drain the pool; the first probe that passes
+clears it. Otherwise a failed probe on a rebuild excludes that proxy;
+on a recycle the old browser and its `ms_token` stay in service. The
+token of a session that failed its probe is never stored. Probes are counted in
 `tiktok_session_probe_total{phase="bootstrap"|"recycle",
 outcome="ok"|"failed"|"target_gone"}`. Probe requests use rate-limit
 tokens but are not counted as scrapes, and their
@@ -242,7 +244,18 @@ Creator failures are classified by `classify_tiktok_error()`:
   bot-detection circuit.
 - `transient`, `auth`, and `rate_limit` failures are released with a
   retry floor and jitter.
+- `local` failures (our own disk, storage or queue failed, not
+  TikTok) are released at the normal tier interval and do not feed
+  the bot-detection circuit.
 - Other failures are released at the normal tier interval.
+
+HTTP 403 and 429 are `rate_limit` in both fetch modes. A user-detail
+`statusCode` that is not 0 and not one of the final codes above (for
+example 10201) used to be counted as `rate_limit`; it is now a
+malformed response and classified `transient`. It no longer opens the
+bot-detection circuit and gets the shorter transient retry floor.
+After deploying, check the logs for how often each `statusCode`
+appears, in case one of them turns out to be a block signal.
 
 Rate-limit and bot-detection failures also feed a per-proxy circuit.
 After `TIKTOK_CREATOR_BOT_FAILURE_THRESHOLD` consecutive
@@ -280,10 +293,17 @@ before the queue held ids is still accepted.
 
 ### Transient retries
 
-Transient video failures (`transient`, `rate_limit`, `auth`) are
-retried up to `TIKTOK_VIDEO_TRANSIENT_MAX_ATTEMPTS`, with
+Transient video failures (`transient`, `rate_limit`, `auth`, `local`)
+are retried up to `TIKTOK_VIDEO_TRANSIENT_MAX_ATTEMPTS`, with
 `TIKTOK_VIDEO_TRANSIENT_BACKOFF_SECONDS` between attempts. Exhausted
-transients are marked `FAILED`.
+transients are marked `FAILED`, except when the last attempt failed
+with `local` (our own disk or queue failed, not the video): that video
+is handed back to the queue instead.
+
+`Video.info` raises TikTokApi's `InvalidResponseException` on a
+non-200 response and on a page state with a bad structure or a
+non-zero `statusCode`. HTTP 403 and 429 are classified `rate_limit`,
+other HTTP errors and bad page states `transient`.
 
 With `TIKTOK_VIDEO_RATE_LIMIT_DEFER_ENABLED=true` (default false) a
 `rate_limit` video is not retried on the same proxy. It is never marked
@@ -294,6 +314,15 @@ worker, when its lease expires. On a Redis queue each worker holds the
 id and returns it to the queue after
 `TIKTOK_VIDEO_RATE_LIMIT_DEFER_SECONDS` (default 1800, randomised by up
 to 20 percent); ids still held at shutdown are returned immediately.
+Each deferral costs one extra claim of the video, and on
+backlog-server a wait of up to the lease timeout (1800 s).
+
+Follow-up before turning deferral on: the video detail fetch does not
+take a rate-limit token. During a
+TikTok-wide block a worker with deferral on would pop and defer videos
+as fast as they fail, and on Redis hold many of them in memory, where
+a crash loses them. Keep `TIKTOK_VIDEO_RATE_LIMIT_DEFER_ENABLED` off
+until the video fetch is rate-limited.
 
 `unavailable` videos are marked `UNAVAILABLE` and are not retried.
 Other non-transient failures are marked `FAILED` immediately.
@@ -443,8 +472,30 @@ Schemas live under `tests/collateral/`:
 - `drand-tiktok-video-schema.json`
 - `drand-tiktok-hashtag-schema.json`
 
-The upload tools default to schema owner `drand` and version `0.0.1`,
-overridable with `TIKTOK_SCHEMA_OWNER` and `TIKTOK_SCHEMA_VERSION`.
+The upload tools use schema owner `drand`, version `0.0.2` for
+creators and `0.0.1` for videos and hashtags, overridable with
+`TIKTOK_SCHEMA_OWNER` and `TIKTOK_SCHEMA_VERSION`.
+
+Creator schema 0.0.2 adds three optional fields: `bio_link` (the link
+in the creator's bio), `commerce_user` and `tt_seller` (TikTok's
+commerce and TikTok Shop seller flags). Records written before 0.0.2
+still validate against it.
+
+### Creator schema 0.0.2 rollout
+
+Roll out in this order:
+
+1. Publish creator schema 0.0.2 to scrape.exchange with
+   `tools/schema_upload.py` (needs the schema owner's approval).
+2. Deploy the new scrape-upload on every scraper host.
+3. Only then deploy the new tt-creator.
+
+Why: `commerce_user` and `tt_seller` are `false` rather than absent
+for most creators, so nearly every new record carries the new fields.
+An older scrape-upload validates creators with a model that rejects
+unknown fields, marks those files invalid and never uploads them. A
+new scrape-upload that runs before 0.0.2 is published has its uploads
+rejected by the server instead.
 
 ## 8. Cross-cutting observability
 
@@ -467,6 +518,18 @@ Important signals include:
 - `tiktok_session_acquire_wait_seconds`
 - `tiktok_ms_token_refresh_total`
 - `rate_limit_*` metrics with `platform="tiktok"`
+- `tiktok_attempts_per_item{outcome}`: a histogram of the attempts
+  spent on each claimed creator or video, observed once per item.
+  `outcome` is `success`, `unavailable`, `failed`, `deferred`
+  (rate-limited video given back for later), `returned` (handed back
+  after a `local` failure) or `error` (the queue call itself raised).
+- `tiktok_video_rate_limit_deferrals_total{backend}`
+- `tiktok_session_probe_total{phase,outcome}` and
+  `tiktok_session_probe_all_failed`
+
+`scrape_failures_total` reasons are `rate_limit`, `unavailable`,
+`auth`, `signing`, `transient`, `local` (our own disk, storage or
+queue failed) and `other`.
 
 For the creator scraper, queue growth with rising `rate_limit` or
 bot-detection failures points at TikTok pressure or unhealthy
