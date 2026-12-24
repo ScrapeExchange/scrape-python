@@ -54,6 +54,26 @@ class SchemaValidator:
         self._validator: jsonschema_rs.Draft202012Validator = (
             jsonschema_rs.Draft202012Validator(json_schema)
         )
+        self._content_id_property: str | None = next(
+            (
+                name for name, prop
+                in json_schema.get('properties', {}).items()
+                if isinstance(prop, dict)
+                and prop.get('x-scrape-field') == 'platform_content_id'
+            ),
+            None,
+        )
+
+    def content_id(self, record: dict) -> str | None:
+        '''
+        The ``platform_content_id`` the API derives from *record*: the
+        property the schema marks with ``x-scrape-field``. ``None``
+        when the schema marks none or the record has no usable value.
+        '''
+        if self._content_id_property is None:
+            return None
+        value: object = record.get(self._content_id_property)
+        return value if isinstance(value, str) and value else None
 
     def validate(self, data: dict) -> str | None:
         '''

@@ -214,6 +214,11 @@ The model ignores `currentSubscribePrice` and promotional prices when
 classifying the regular subscription. A hidden media-count setting also
 suppresses photo, video and audio counts.
 
+The scraper writes `fan_count` only when the creator shows it. The API keeps
+a stored value when an update sends `null`, so after a creator hides the
+count, the API returns the last public `fan_count` together with
+`fan_count_visible: false`.
+
 Validate a saved record:
 
 ```bash
