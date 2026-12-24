@@ -1,6 +1,8 @@
 read project information from ~/src/AGENTS.md
 read settings, connectionstrings from LOCAL.md if the file exists.
 
+when sending a task to a subagent, make sure any docs modified under the docs/superbowers .gitignored directory is temporarily copied to the repo root directory so that the agent has access to it. Make sure the docs are removed from the repo root directory before pushing commits to origin, creating a PR or merging the branch to main
+
 # Python
 This is a public repository, so do not include any sensitive information in the code or in the commit messages. If you need to include sensitive information, please use environment variables or a secure vault.
 
