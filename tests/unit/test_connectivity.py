@@ -7,6 +7,7 @@ import ssl
 import unittest
 
 import httpx
+from camoufox.exceptions import InvalidIP
 from curl_cffi.requests import exceptions as curl_exceptions
 from playwright._impl._errors import TargetClosedError
 from playwright.async_api import Error as PlaywrightError
@@ -43,6 +44,7 @@ class TestIsConnectivityError(unittest.TestCase):
             curl_exceptions.ConnectionError('conn'),
             curl_exceptions.DNSError('dns'),
             TargetClosedError(),
+            InvalidIP('Failed to get IP address'),
             PlaywrightError('net::ERR_PROXY_CONNECTION_FAILED at ...'),
             PlaywrightError('NS_ERROR_PROXY_CONNECTION_REFUSED'),
             PlaywrightError('NS_ERROR_NET_TIMEOUT'),

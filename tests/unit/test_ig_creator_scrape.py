@@ -2,6 +2,7 @@
 Unit tests for Instagram creator scrape tool configuration.
 '''
 
+import logging
 import os
 import unittest
 
@@ -359,6 +360,36 @@ class TestInstagramCreatorFailureHandling(unittest.IsolatedAsyncioTestCase):
         )
         queue.release.assert_not_awaited()
         queue.record_scrape_failure.assert_awaited_once()
+
+
+class TestInstagramFailureLogLevel(unittest.IsolatedAsyncioTestCase):
+    async def handle(self, exc: BaseException) -> list[int]:
+        queue: MagicMock = MagicMock()
+        queue.remove = AsyncMock()
+        queue.release = AsyncMock()
+        queue.reschedule_in = AsyncMock()
+        queue.show_member = AsyncMock(return_value={'score': 123.0})
+        queue.record_scrape_failure = AsyncMock()
+        settings: MagicMock = MagicMock()
+        settings.creator_rate_limit_retry_interval_seconds = 1800.0
+        settings.creator_unknown_followers_retry_interval_seconds = 86400.0
+        settings.creator_retry_interval_seconds = 300.0
+        settings.creator_retry_jitter_fraction = 0.25
+        with self.assertLogs('tools.ig_creator_scrape', 'DEBUG') as logs:
+            await tool._handle_failure(
+                exc, 'cristiano', queue, settings, 'worker-1',
+                '__direct__', 'none',
+            )
+        return [record.levelno for record in logs.records]
+
+    async def test_connectivity_failure_logs_at_debug(self) -> None:
+        self.assertEqual(await self.handle(TimeoutError()), [logging.DEBUG])
+
+    async def test_rate_limit_failure_logs_at_warning(self) -> None:
+        self.assertEqual(
+            await self.handle(tool.InstagramRateLimitError('blocked')),
+            [logging.WARNING],
+        )
 
 
 if __name__ == '__main__':

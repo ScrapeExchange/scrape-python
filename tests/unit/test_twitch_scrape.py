@@ -1,6 +1,7 @@
 '''Daemon processing with real queue state and compressed files.'''
 
 import asyncio
+import logging
 import tempfile
 import unittest
 from collections.abc import AsyncIterator
@@ -147,6 +148,24 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (await self.queue.show_member('example'))['state'], 'removed',
         )
+
+    async def test_connectivity_failure_logs_at_debug(self) -> None:
+        for error, level in (
+            (TimeoutError(), logging.DEBUG),
+            (ProfileRateLimitError(), logging.WARNING),
+        ):
+            with self.subTest(error=type(error).__name__):
+                await self.queue.reschedule('example')
+                await self.queue.claim_batch(1, 'test')
+                with (
+                    patch('tools.tw_creator_scrape.fetch_profile',
+                          AsyncMock(side_effect=error)),
+                    self.assertLogs('tools.tw_creator_scrape', 'DEBUG') as logs,
+                ):
+                    await self.process()
+                self.assertEqual(
+                    [record.levelno for record in logs.records], [level],
+                )
 
     async def test_only_definitive_unavailable_is_terminal(self) -> None:
         for error, reason, expected_state in (

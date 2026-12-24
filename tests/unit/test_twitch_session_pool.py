@@ -1,6 +1,7 @@
 '''Session locking and cleanup without an external browser.'''
 
 import asyncio
+import logging
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -61,6 +62,28 @@ class TestTwitchSessionPool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(options.call_count, 3)
         self.assertEqual(sleep.await_count, 2)
         launch.assert_not_awaited()
+
+    async def test_connectivity_startup_failure_logs_at_debug(self) -> None:
+        settings: TwitchScraperSettings = TwitchScraperSettings(
+            _env_file=None, _cli_parse_args=[],
+        )
+        pool: TwitchSessionPool = TwitchSessionPool(
+            [], settings, MagicMock(acquire=AsyncMock()), 'test',
+        )
+        error: Exception
+        for error, level in (
+            (InvalidIP('lookup failed'), logging.DEBUG),
+            (ValueError('bad options'), logging.WARNING),
+        ):
+            with self.subTest(error=type(error).__name__), patch.object(
+                pool, '_launch', AsyncMock(side_effect=error),
+            ), self.assertLogs(
+                'scrape_exchange.twitch.twitch_session_pool', 'DEBUG',
+            ) as logs:
+                self.assertFalse(await pool._bootstrap_one('direct'))
+            self.assertEqual(
+                [record.levelno for record in logs.records], [level],
+            )
 
     async def test_pages_are_closed_and_same_proxy_is_serialized(
         self,

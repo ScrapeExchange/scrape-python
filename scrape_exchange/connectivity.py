@@ -17,6 +17,7 @@ import socket
 import ssl
 
 import httpx
+from camoufox.exceptions import InvalidIP
 from curl_cffi.requests import exceptions as curl_exceptions
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -39,6 +40,8 @@ _CONNECTIVITY_TYPES: tuple[type[BaseException], ...] = (
     curl_exceptions.ChunkedEncodingError,
     curl_exceptions.IncompleteRead,
     PlaywrightTimeoutError,
+    # Camoufox's public-IP lookup through the proxy failed.
+    InvalidIP,
 )
 
 _NETWORK_ERRNOS: frozenset[int] = frozenset({
