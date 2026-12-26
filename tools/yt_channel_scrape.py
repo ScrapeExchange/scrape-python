@@ -4763,33 +4763,6 @@ def _load_uploaded_channel_handles(path: str | None) -> set[str]:
         return set()
 
 
-async def _skip_uploaded_channel(
-    channel_id: str, filename: str, scraped_path: Path,
-    fm: AssetFileManagement,
-) -> None:
-    '''Delete a stale base-dir scraped file for an already-uploaded
-    channel so the uploader does not waste a round-trip on it. A no-op
-    (debug log only) when no such file exists.'''
-    if not scraped_path.exists():
-        logging.debug(
-            'Skipping channel; already in uploaded channels list',
-            extra={'channel_id': channel_id},
-        )
-        return
-    try:
-        await fm.delete(filename)
-        logging.info(
-            'Channel already uploaded; deleted scraped file',
-            extra={'channel_id': channel_id, 'filename': filename},
-        )
-    except OSError as exc:
-        logging.warning(
-            'Failed to delete scraped channel file',
-            exc=exc,
-            extra={'channel_id': channel_id, 'filename': filename},
-        )
-
-
 async def _filter_unscraped_candidates(
     identifiers: list[str], fm: AssetFileManagement,
     uploaded_handles: set[str],
@@ -4811,9 +4784,9 @@ async def _filter_unscraped_candidates(
     exchange-channels set decides what is new. The
     ``uploaded_handles`` membership test
     (loaded from ``YOUTUBE_UPLOADED_CHANNELS_LIST``, which is
-    handle-valued) maps the id back to its handle via the creator map;
-    a stale scraped file for such a channel is deleted first so the
-    uploader does not waste a round-trip on it.
+    handle-valued) maps the id back to its handle via the creator map.
+    A pending scraped file of such a channel is left for the uploader:
+    it can be newer than what was uploaded.
     '''
 
     candidates: list[str] = []
@@ -4839,8 +4812,9 @@ async def _filter_unscraped_candidates(
             await creator_map_backend.get(channel_id)
         )
         if handle and handle in uploaded_handles:
-            await _skip_uploaded_channel(
-                channel_id, filename, scraped_path, fm,
+            logging.debug(
+                'Skipping channel; already in uploaded channels list',
+                extra={'channel_id': channel_id},
             )
             continue
         not_found_path: Path = fm.marker_path(

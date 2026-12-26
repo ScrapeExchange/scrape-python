@@ -107,7 +107,7 @@ class TestChannelScraperIgnoresUploadedDir(
         )
         self.assertEqual(candidates, [CHANNEL_ID])
 
-    async def test_stale_file_of_listed_channel_is_deleted(self) -> None:
+    async def test_uploaded_channel_keeps_pending_file(self) -> None:
         await self.fm.write_file(self.filename, {'channel_id': CHANNEL_ID})
 
         async def resolver(identifier, identity_store, fm):
@@ -123,8 +123,8 @@ class TestChannelScraperIgnoresUploadedDir(
                 creator_map, max_candidates=5,
             )
         self.assertEqual(candidates, [])
-        self.assertFalse(self.base_path.exists())
-        # Deleted, not moved into uploaded/.
+        # It may hold a newer scrape than what was uploaded.
+        self.assertTrue(self.base_path.exists())
         self.assertFalse(self.fm.was_uploaded(self.filename))
 
 
