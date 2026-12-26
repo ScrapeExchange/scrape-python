@@ -1990,6 +1990,9 @@ class TestShutdown(unittest.IsolatedAsyncioTestCase):
                 scrape_upload, 'rejected_purge_loop', AsyncMock(),
             ),
             patch.object(scrape_upload, 'drain_targets_round_robin', block),
+            patch.object(scrape_upload, 'take_poll_baseline', MagicMock(
+                return_value=[],
+            )),
             patch.object(scrape_upload, 'drain_in_flight', drain),
         ):
             task: asyncio.Task = asyncio.create_task(

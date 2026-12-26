@@ -32,7 +32,6 @@ import brotli
 import redis.asyncio as aioredis
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
-from watchfiles import Change, awatch
 
 from scrape_exchange.bulk_upload import (
     BulkBatchOutcome,
@@ -2715,32 +2714,6 @@ async def drain_background_directory(
     )
 
 
-async def drain_directory(
-    *,
-    settings: ScrapeUploadSettings,
-    descriptor: AssetDescriptor,
-    client: ExchangeClient,
-    fm: AssetFileManagement,
-    validator: SchemaValidator,
-) -> None:
-    if settings.upload_mode == 'bulk':
-        await drain_bulk_directory(
-            settings=settings,
-            descriptor=descriptor,
-            client=client,
-            fm=fm,
-            validator=validator,
-        )
-        return
-    await drain_background_directory(
-        settings=settings,
-        descriptor=descriptor,
-        client=client,
-        fm=fm,
-        validator=validator,
-    )
-
-
 async def drain_targets_round_robin(
     *,
     settings: ScrapeUploadSettings,
@@ -2790,96 +2763,6 @@ async def drain_targets_round_robin(
             timeout=ROUND_ROBIN_POLL_SECONDS,
             return_when=asyncio.FIRST_COMPLETED,
         )
-
-
-async def watch_directory(
-    *,
-    settings: ScrapeUploadSettings,
-    descriptor: AssetDescriptor,
-    client: ExchangeClient,
-    fm: AssetFileManagement,
-    validator: SchemaValidator,
-) -> None:
-    base_dir: Path = fm.base_dir
-    logging.info(
-        'Watching asset directory',
-        extra={'base_dir': str(base_dir)},
-    )
-
-    def _watch_filter(change: Change, raw_path: str) -> bool:
-        if change not in (Change.added, Change.modified):
-            return False
-        path: Path = Path(raw_path)
-        return (
-            path.parent == base_dir
-            and is_upload_file(path.name, descriptor)
-        )
-
-    async for changes in awatch(
-        base_dir,
-        watch_filter=_watch_filter,
-        recursive=False,
-        yield_on_timeout=True,
-    ):
-        if not changes:
-            continue
-        await drain_directory(
-            settings=settings,
-            descriptor=descriptor,
-            client=client,
-            fm=fm,
-            validator=validator,
-        )
-
-
-async def watch_target(
-    *,
-    settings: ScrapeUploadSettings,
-    target: AssetUploadTarget,
-    targets: list[AssetUploadTarget],
-    client: ExchangeClient,
-    drain_lock: asyncio.Lock,
-) -> None:
-    base_dir: Path = target.fm.base_dir
-    descriptor: AssetDescriptor = target.descriptor
-    logging.info(
-        'Watching asset directory',
-        extra={
-            'base_dir': str(base_dir),
-            'platform': descriptor.platform,
-            'entity': descriptor.entity,
-        },
-    )
-
-    def _watch_filter(change: Change, raw_path: str) -> bool:
-        if change not in (Change.added, Change.modified):
-            return False
-        path: Path = Path(raw_path)
-        return (
-            path.parent == base_dir
-            and is_upload_file(path.name, descriptor)
-        )
-
-    async for changes in awatch(
-        base_dir,
-        watch_filter=_watch_filter,
-        recursive=False,
-        yield_on_timeout=True,
-    ):
-        # With no file changes the watcher still wakes every few
-        # seconds; drain then only to send a held-back partial batch
-        # that is due.
-        if not changes and not partial_batch_due(settings, targets):
-            continue
-        async with drain_lock:
-            if not changes and not partial_batch_due(settings, targets):
-                continue
-            await drain_targets_round_robin(
-                settings=settings,
-                targets=targets,
-                client=client,
-                resume_bulk=False,
-            )
 
 
 @dataclass
@@ -3199,6 +3082,9 @@ async def _run_with_client(settings: ScrapeUploadSettings) -> None:
                 settings.rejected_retention_days * 86400,
             ))
         try:
+            baseline: list[TargetPollState] = take_poll_baseline(
+                targets, monotonic(),
+            )
             await drain_targets_round_robin(
                 settings=settings,
                 targets=targets,
@@ -3209,17 +3095,12 @@ async def _run_with_client(settings: ScrapeUploadSettings) -> None:
                     timeout=settings.background_drain_timeout_seconds,
                 )
             if settings.scrape_upload_watch:
-                drain_lock: asyncio.Lock = asyncio.Lock()
-                await asyncio.gather(*(
-                    watch_target(
-                        settings=settings,
-                        target=target,
-                        targets=targets,
-                        client=client,
-                        drain_lock=drain_lock,
-                    )
-                    for target in targets
-                ))
+                await poll_targets(
+                    settings=settings,
+                    targets=targets,
+                    client=client,
+                    baseline=baseline,
+                )
         finally:
             for task in (count_task, purge_task):
                 if task is None:

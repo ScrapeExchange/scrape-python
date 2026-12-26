@@ -865,5 +865,362 @@ class TestPoller(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(forced, [])
 
 
+class _StaleListing:
+    '''A listing pass that only reports the names it was created with,
+    so a file added after it passed its spot is missed.'''
+
+    def __init__(self, names: list[str]) -> None:
+        self._names: list[str] = list(names)
+
+    async def next_chunk(self) -> tuple[list[str], bool]:
+        return list(self._names), True
+
+    def close(self) -> None:
+        pass
+
+
+class TestRunWithClient(unittest.IsolatedAsyncioTestCase):
+
+    def _target(
+        self, directory: str,
+    ) -> scrape_upload.AssetUploadTarget:
+        fm: AssetFileManagement = AssetFileManagement(
+            directory, prefix_rankings=_descriptor().prefix_rankings,
+        )
+        return scrape_upload.AssetUploadTarget(
+            descriptor=_descriptor(), fm=fm, validator=_validator(),
+        )
+
+    async def _write(
+        self, fm: AssetFileManagement, *ids: str,
+    ) -> None:
+        for asset_id in ids:
+            await fm.write_file(
+                f'asset-{asset_id}.json.br',
+                {'id': asset_id, 'url': f'https://scrape.exchange/{asset_id}'},
+            )
+
+    def _run_settings(self, **overrides: object) -> SimpleNamespace:
+        data: dict[str, object] = {
+            'api_key_id': 'id',
+            'api_key_secret': 'secret',
+            'metrics_port': 0,
+            'pending_count_interval_seconds': 600.0,
+            'background_drain_timeout_seconds': 300.0,
+            'scrape_upload_watch': True,
+            'scrape_upload_poll_seconds': 0.01,
+            'scrape_upload_reconcile_seconds': 0.05,
+        }
+        data.update(overrides)
+        return _settings(**data)
+
+    def _patches(
+        self,
+        client: SimpleNamespace,
+        targets: list[scrape_upload.AssetUploadTarget],
+    ) -> tuple[Any, ...]:
+        return (
+            patch.object(
+                scrape_upload.ExchangeClient, 'setup',
+                AsyncMock(return_value=client),
+            ),
+            patch.object(
+                scrape_upload, 'build_upload_targets',
+                AsyncMock(return_value=targets),
+            ),
+            patch.object(scrape_upload, 'pending_count_loop', AsyncMock()),
+            patch.object(
+                scrape_upload, 'rejected_purge_loop', AsyncMock(),
+            ),
+        )
+
+    async def test_run_watch_false_no_polling(self) -> None:
+        client: SimpleNamespace = SimpleNamespace(aclose=AsyncMock())
+        drain: AsyncMock = AsyncMock()
+        poll: AsyncMock = AsyncMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            target: scrape_upload.AssetUploadTarget = self._target(tmp)
+            settings: SimpleNamespace = self._run_settings(
+                scrape_upload_watch=False,
+            )
+            with contextlib.ExitStack() as stack:
+                for patcher in self._patches(client, [target]):
+                    stack.enter_context(patcher)
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_targets_round_robin', drain,
+                ))
+                stack.enter_context(patch.object(
+                    scrape_upload, 'poll_targets', poll,
+                ))
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_in_flight', AsyncMock(),
+                ))
+                await scrape_upload._run_with_client(settings)
+        self.assertEqual(drain.await_count, 1)
+        poll.assert_not_awaited()
+
+    async def test_baseline_taken_before_initial_drain(self) -> None:
+        client: SimpleNamespace = SimpleNamespace(aclose=AsyncMock())
+        order: list[str] = []
+        real_take = scrape_upload.take_poll_baseline
+        taken: dict[str, Any] = {}
+        received: dict[str, Any] = {}
+
+        def take(
+            targets: list[scrape_upload.AssetUploadTarget],
+            now: float,
+            *args: Any,
+            **kwargs: Any,
+        ) -> list[scrape_upload.TargetPollState]:
+            order.append('baseline')
+            result: list[scrape_upload.TargetPollState] = real_take(
+                targets, now, *args, **kwargs,
+            )
+            taken['baseline'] = result
+            return result
+
+        async def drain(**kwargs: Any) -> None:
+            del kwargs
+            order.append('drain')
+
+        async def poll(**kwargs: Any) -> None:
+            order.append('poll')
+            received['baseline'] = kwargs['baseline']
+
+        drain_mock: AsyncMock = AsyncMock(side_effect=drain)
+        poll_mock: AsyncMock = AsyncMock(side_effect=poll)
+        with tempfile.TemporaryDirectory() as tmp:
+            target: scrape_upload.AssetUploadTarget = self._target(tmp)
+            settings: SimpleNamespace = self._run_settings()
+            with contextlib.ExitStack() as stack:
+                for patcher in self._patches(client, [target]):
+                    stack.enter_context(patcher)
+                stack.enter_context(patch.object(
+                    scrape_upload, 'take_poll_baseline',
+                    MagicMock(side_effect=take),
+                ))
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_targets_round_robin', drain_mock,
+                ))
+                stack.enter_context(patch.object(
+                    scrape_upload, 'poll_targets', poll_mock,
+                ))
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_in_flight', AsyncMock(),
+                ))
+                await scrape_upload._run_with_client(settings)
+        self.assertEqual(order[:2], ['baseline', 'drain'])
+        self.assertEqual(drain_mock.await_count, 1)
+        poll_mock.assert_awaited_once()
+        self.assertIs(received['baseline'], taken['baseline'])
+
+    async def test_missed_arrival_uploaded(self) -> None:
+        fake: FakeBulkExchange = FakeBulkExchange()
+        clock: _FakeClock = _FakeClock(1000.0)
+        real_sleep = asyncio.sleep
+        b_posted: asyncio.Event = asyncio.Event()
+        b_finalized: asyncio.Event = asyncio.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            target: scrape_upload.AssetUploadTarget = self._target(tmp)
+            fm: AssetFileManagement = target.fm
+            await self._write(fm, 'a')
+            directory: Path = Path(tmp)
+            base_mtime: int = directory.stat().st_mtime_ns
+            real_listing = scrape_upload.StreamingListing
+            listing_count: int = 0
+
+            def make_listing(
+                path: Path, *, chunk_size: int = 0,
+            ) -> Any:
+                nonlocal listing_count
+                listing_count += 1
+                if listing_count == 1:
+                    return _StaleListing(['asset-a.json.br'])
+                return real_listing(path, chunk_size=chunk_size)
+
+            original_post = fake.post
+            original_finalize = fake.finalize
+            added: bool = False
+
+            async def post(*args: Any, **kwargs: Any) -> Any:
+                nonlocal added
+                if not added:
+                    added = True
+                    await self._write(fm, 'b')
+                    os.utime(directory, ns=(base_mtime, base_mtime))
+                result: Any = await original_post(*args, **kwargs)
+                names: list[str] = [
+                    name for _cid, name in args[1]
+                ]
+                if 'asset-b.json.br' in names:
+                    b_posted.set()
+                return result
+
+            async def finalize(*args: Any, **kwargs: Any) -> Any:
+                result: Any = await original_finalize(*args, **kwargs)
+                os.utime(directory, ns=(base_mtime, base_mtime))
+                records: list[tuple[str, str]] = args[3]
+                if any(name == 'asset-b.json.br' for _cid, name in records):
+                    b_finalized.set()
+                return result
+
+            fake.post = post  # type: ignore[method-assign]
+            fake.finalize = finalize  # type: ignore[method-assign]
+
+            async def fake_sleep(seconds: float) -> None:
+                clock.advance(seconds)
+                await real_sleep(0)
+
+            client: SimpleNamespace = SimpleNamespace(aclose=AsyncMock())
+            settings: SimpleNamespace = self._run_settings(
+                scrape_upload_poll_seconds=0.01,
+                scrape_upload_reconcile_seconds=0.05,
+            )
+            with (
+                fake.patched(),
+                patch.object(
+                    scrape_upload, 'StreamingListing', make_listing,
+                ),
+                patch.object(
+                    scrape_upload.asyncio, 'sleep', fake_sleep,
+                ),
+                patch.object(scrape_upload, 'monotonic', clock),
+                contextlib.ExitStack() as stack,
+            ):
+                for patcher in self._patches(client, [target]):
+                    stack.enter_context(patcher)
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_in_flight', AsyncMock(),
+                ))
+                run_task: asyncio.Task = asyncio.create_task(
+                    scrape_upload._run_with_client(settings),
+                )
+                try:
+                    await asyncio.wait_for(b_finalized.wait(), 2)
+                finally:
+                    run_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await run_task
+            posted_names: list[str] = [
+                name
+                for _config, _buf, records in fake.posts
+                for _cid, name in records
+            ]
+        self.assertTrue(b_posted.is_set())
+        self.assertIn('asset-b.json.br', posted_names)
+        self.assertLessEqual(clock() - 1000.0, 0.05 + 0.01)
+
+    async def test_cancel_during_poll_sleep(self) -> None:
+        calls: list[str] = []
+        entered: asyncio.Event = asyncio.Event()
+        real_sleep = asyncio.sleep
+        never: asyncio.Event = asyncio.Event()
+
+        async def fake_sleep(seconds: float) -> None:
+            del seconds
+            entered.set()
+            await never.wait()
+
+        async def drain_in_flight(
+            targets: list[scrape_upload.AssetUploadTarget],
+            timeout: float,
+        ) -> None:
+            del targets, timeout
+            calls.append('drain_start')
+            await real_sleep(0)
+            calls.append('drain_end')
+
+        async def aclose() -> None:
+            calls.append('aclose')
+
+        client: SimpleNamespace = SimpleNamespace(aclose=aclose)
+        with tempfile.TemporaryDirectory() as tmp:
+            target: scrape_upload.AssetUploadTarget = self._target(tmp)
+            settings: SimpleNamespace = self._run_settings()
+            with (
+                patch.object(
+                    scrape_upload.asyncio, 'sleep', fake_sleep,
+                ),
+                contextlib.ExitStack() as stack,
+            ):
+                for patcher in self._patches(client, [target]):
+                    stack.enter_context(patcher)
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_targets_round_robin',
+                    AsyncMock(),
+                ))
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_in_flight', drain_in_flight,
+                ))
+                run_task: asyncio.Task = asyncio.create_task(
+                    scrape_upload._run_with_client(settings),
+                )
+                await asyncio.wait_for(entered.wait(), 1)
+                run_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await run_task
+        self.assertEqual(
+            calls, ['drain_start', 'drain_end', 'aclose'],
+        )
+
+    async def test_cancel_during_poll_drain(self) -> None:
+        calls: list[str] = []
+        entered: asyncio.Event = asyncio.Event()
+        never: asyncio.Event = asyncio.Event()
+
+        async def drain_in_flight(
+            targets: list[scrape_upload.AssetUploadTarget],
+            timeout: float,
+        ) -> None:
+            del targets, timeout
+            calls.append('drain_start')
+            await asyncio.sleep(0)
+            calls.append('drain_end')
+
+        async def aclose() -> None:
+            calls.append('aclose')
+
+        client: SimpleNamespace = SimpleNamespace(aclose=aclose)
+        drain_calls: int = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            target: scrape_upload.AssetUploadTarget = self._target(tmp)
+            settings: SimpleNamespace = self._run_settings(
+                scrape_upload_poll_seconds=0.01,
+                scrape_upload_reconcile_seconds=300.0,
+            )
+
+            async def drain(**kwargs: Any) -> None:
+                nonlocal drain_calls
+                del kwargs
+                drain_calls += 1
+                if drain_calls == 1:
+                    target.upload.release_count = 1
+                    return
+                calls.append('poll_drain')
+                entered.set()
+                await never.wait()
+
+            with contextlib.ExitStack() as stack:
+                for patcher in self._patches(client, [target]):
+                    stack.enter_context(patcher)
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_targets_round_robin', drain,
+                ))
+                stack.enter_context(patch.object(
+                    scrape_upload, 'drain_in_flight', drain_in_flight,
+                ))
+                run_task: asyncio.Task = asyncio.create_task(
+                    scrape_upload._run_with_client(settings),
+                )
+                await asyncio.wait_for(entered.wait(), 1)
+                run_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await run_task
+        self.assertEqual(
+            calls,
+            ['poll_drain', 'drain_start', 'drain_end', 'aclose'],
+        )
+
+
 if __name__ == '__main__':
     unittest.main()
