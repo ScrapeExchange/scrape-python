@@ -5,30 +5,32 @@ Manages files produced by scraping tools in a base directory and its
 Responsibilities:
 - Ensure the 'uploaded' subdirectory exists.
 - Detect when a file in the base directory has already been superseded by a
-  newer copy in 'uploaded' and delete the stale base-directory copy.
-- Detect when a lower-ranked variant of a file (e.g. video-min-*) can be
-  removed because a higher-ranked variant (e.g. video-dlp-*) for the same
-  content identifier exists and is more recent.
+  newer copy in 'uploaded'.
+- Delete older, lower-ranked variants of a file (e.g. video-min-*) when a
+  higher-ranked variant (e.g. video-dlp-*) for the same content identifier
+  is written.
+- Move, mark or delete a file only while it is still the file that the
+  caller read, see :class:`~scrape_exchange.asset_files.FileIdentity`.
 
 :maintainer : Boinko <boinko@scrape.exchange>
 :copyright  : Copyright 2026
 :license    : GPLv3
 '''
 
+import asyncio
 import os
 import logging
 import re
 import secrets
 import time
 
-import aiofiles
-import aiofiles.os
 import orjson
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from .asset_files import (  # noqa: F401 - some names are re-exported
     FAILED_SUFFIX,
@@ -36,12 +38,19 @@ from .asset_files import (  # noqa: F401 - some names are re-exported
     MARKED_DIRECTORY,
     MARKER_SUFFIXES,
     UNKNOWN_CHANNEL_SUFFIX,
+    AssetSnapshot,
+    FileIdentity,
+    FileReplacedError,
+    asset_lock,
+    check_identity,
+    install_asset,
+    read_snapshot,
+    update_asset,
 )
 from .brotli import (
     WORLD_READABLE_FILE_MODE,
     TMP_SUBDIR_NAME,
     brotli_read_async,
-    brotli_write_async,
 )
 
 VIDEO_FILE_PREFIX: str = 'video-'
@@ -168,20 +177,26 @@ class AssetFileManagement:
         base_dir: str,
         prefix_rankings: dict[str, list[str]] | None = None,
         delete_after_upload: bool = False,
+        username_prefixes: tuple[str, ...] = (),
     ) -> None:
         '''
         :param base_dir: Directory holding the scraped asset files.
         :param prefix_rankings: Filename-prefix groups; see
             ``DEFAULT_PREFIX_RANKINGS``.
         :param delete_after_upload: When ``True``,
-            :meth:`mark_uploaded` and :meth:`mark_uploaded_from` delete
-            the file instead of moving it to ``uploaded/``. Only the
-            uploader sets this. Tools that read ``uploaded/`` (the
-            derived-metadata enrichment, the channel queue tool and the
-            backfill tools) then find nothing there.
+            :meth:`mark_uploaded` deletes the file instead of moving it
+            to ``uploaded/``. Only the uploader sets this. Tools that
+            read ``uploaded/`` (the derived-metadata enrichment, the
+            channel queue tool and the backfill tools) then find
+            nothing there.
+        :param username_prefixes: Prefixes of files that are named
+            after a username. Accounts can swap usernames, so two such
+            files with the same name can belong to different accounts:
+            they are never superseded or cleaned up by name.
         '''
         self.base_dir: Path = Path(base_dir)
         self.delete_after_upload: bool = delete_after_upload
+        self.username_prefixes: tuple[str, ...] = username_prefixes
         self.uploaded_dir: Path = self.base_dir / 'uploaded'
         self.uploaded_dir.mkdir(parents=True, exist_ok=True)
         # Files the server will never accept. Kept apart from base_dir so
@@ -386,59 +401,6 @@ class AssetFileManagement:
                 result.moved += 1
         return result
 
-    def sync_with_uploaded(self, filename: str) -> bool:
-        '''
-        Check whether *filename* in the base directory has been superseded by
-        a same-named copy in the uploaded directory.
-
-        If the uploaded copy exists and its modification time is strictly more
-        recent than the base-directory copy, the base-directory copy is
-        deleted.
-
-        :param filename: Bare filename (no directory component) to inspect.
-        :returns: ``True`` if the base-directory file was deleted,
-            ``False`` otherwise.
-        '''
-        base_file: Path = self.base_dir / filename
-        uploaded_file: Path = self.uploaded_dir / filename
-
-        if not base_file.exists():
-            return False
-
-        if not uploaded_file.exists():
-            return False
-
-        try:
-            base_mtime: float = base_file.stat().st_mtime
-            uploaded_mtime: float = uploaded_file.stat().st_mtime
-        except OSError as exc:
-            logger.warning(
-                'Could not stat files for sync check',
-                exc=exc,
-                extra={'filename': filename},
-            )
-            return False
-
-        if uploaded_mtime > base_mtime:
-            try:
-                base_file.unlink()
-                logger.debug(
-                    'Deleted base file: uploaded copy is more recent',
-                    extra={
-                        'base_file': base_file,
-                        'uploaded_file': uploaded_file,
-                    },
-                )
-                return True
-            except OSError as exc:
-                logger.warning(
-                    'Failed to delete base file',
-                    exc=exc,
-                    extra={'base_file': base_file},
-                )
-
-        return False
-
     def was_uploaded(self, filename: str) -> bool:
         '''
         Return True if *filename* exists in the uploaded directory,
@@ -470,27 +432,33 @@ class AssetFileManagement:
         Equal mtimes are treated as superseded — i.e. ties go to the
         higher-ranked / uploaded variant.  Higher-ranked variants that live
         in :attr:`base_dir` (rather than ``uploaded/``) are *not* considered
-        here; for that case use :meth:`cleanup_lower_ranked`.
+        here. Files with one of the ``username_prefixes`` are never
+        superseded.
 
         :param filename: Bare filename to test.  If it does not exist in
             :attr:`base_dir`, returns ``False``.
         :returns: ``True`` if a superseding variant was found, ``False``
             otherwise.
         '''
-        base_path: Path = self.base_dir / filename
         try:
-            base_mtime: float = base_path.stat().st_mtime
+            info: os.stat_result = os.stat(self.base_dir / filename)
         except OSError:
+            return False
+        return self._superseded_since(filename, info.st_mtime_ns)
+
+    def _superseded_since(self, filename: str, mtime_ns: int) -> bool:
+        ''':meth:`is_superseded` for a base file with this mtime.'''
+        if filename.startswith(self.username_prefixes):
             return False
 
         # Check the same-name uploaded copy first.
-        same_uploaded: Path = self.uploaded_dir / filename
-        if same_uploaded.exists():
-            try:
-                if same_uploaded.stat().st_mtime >= base_mtime:
-                    return True
-            except OSError:
-                pass
+        try:
+            if os.stat(
+                self.uploaded_dir / filename,
+            ).st_mtime_ns >= mtime_ns:
+                return True
+        except OSError:
+            pass
 
         group, prefix, identifier = self._parse_filename(filename)
         if group is None or prefix is None or identifier is None:
@@ -506,118 +474,12 @@ class AssetFileManagement:
                 / self._filename_for_variant(p, identifier)
             )
             try:
-                if candidate.stat().st_mtime >= base_mtime:
+                if os.stat(candidate).st_mtime_ns >= mtime_ns:
                     return True
             except OSError:
                 continue
 
         return False
-
-    def cleanup_lower_ranked(self, filename: str) -> list[str]:
-        '''
-        Remove lower-ranked prefix variants of the same content identifier
-        when a higher-ranked variant exists and is more recent.
-
-        Given *filename*, the method determines its prefix group and
-        identifier, then searches both the base and uploaded directories for
-        all variants (all prefixes in the same group, same identifier).  Any
-        variant whose prefix rank is lower than the highest-ranked variant
-        found *and* whose modification time is older than that highest-ranked
-        variant is deleted.
-
-        Example: if ``video-dlp-ABC.json.br`` exists and is newer than
-        ``video-min-ABC.json.br``, the ``video-min`` copy is deleted
-        regardless of which directory each lives in.
-
-        :param filename: Bare filename used to determine the content group and
-            identifier.  Need not be a file that currently exists on disk.
-        :returns: List of absolute paths (as strings) of files that were
-            deleted.
-        '''
-
-        group: str | None
-        _: str | None
-        identifier: str | None
-
-        group, _, identifier = self._parse_filename(filename)
-        if group is None or identifier is None:
-            return []
-
-        group_prefixes: list[str] = self.prefix_rankings[group]
-
-        # Collect every existing variant: (prefix, dir_label) -> (Path, mtime)
-        found: dict[tuple[str, str], tuple[Path, float]] = {}
-        for p in group_prefixes:
-            candidate_name: str = self._filename_for_variant(
-                p, identifier,
-            )
-            for dir_label, directory in (
-                ('base', self.base_dir),
-                ('uploaded', self.uploaded_dir),
-            ):
-                candidate: Path = directory / candidate_name
-                if candidate.exists():
-                    try:
-                        mtime: float = candidate.stat().st_mtime
-                        found[(p, dir_label)] = (candidate, mtime)
-                    except OSError as exc:
-                        logger.warning(
-                            'Could not stat candidate',
-                            exc=exc,
-                            extra={'candidate': candidate},
-                        )
-
-        if not found:
-            return []
-
-        # Determine the highest rank present and its most recent mtime.
-        best_rank: int = -1
-        best_mtime: float = 0.0
-        for p in group_prefixes:
-            rank: int = self._prefix_info[p][1]
-            for dir_label in ('base', 'uploaded'):
-                key = (p, dir_label)
-                if key not in found:
-                    continue
-                _, mtime = found[key]
-                if (rank > best_rank
-                        or (rank == best_rank and mtime > best_mtime)):
-                    best_rank = rank
-                    best_mtime = mtime
-
-        deleted: list[str] = []
-        for p in group_prefixes:
-            rank = self._prefix_info[p][1]
-            if rank >= best_rank:
-                # Same or higher rank — never delete these.
-                continue
-            for dir_label in ('base', 'uploaded'):
-                key = (p, dir_label)
-                if key not in found:
-                    continue
-                candidate, mtime = found[key]
-                if mtime < best_mtime:
-                    try:
-                        candidate.unlink()
-                        deleted.append(str(candidate))
-                        logger.debug(
-                            'Deleted lower-ranked file because '
-                            'higher-ranked variant exists',
-                            extra={
-                                'candidate': candidate,
-                                'rank': rank,
-                                'best_rank': best_rank,
-                                'best_mtime': best_mtime,
-                            },
-                        )
-                    except OSError as exc:
-                        logger.warning(
-                            'Failed to delete lower-ranked file',
-                            exc=exc,
-                            extra={'candidate': candidate},
-                        )
-
-        return deleted
 
     def list_base(self, prefix: str | None = None,
                   suffix: str | None = None) -> list[str]:
@@ -791,7 +653,48 @@ class AssetFileManagement:
     async def _read_path(path: Path) -> dict:
         return await brotli_read_async(path)
 
-    async def write_file(self, filename: str, data: dict) -> None:
+    async def snapshot(
+        self, filename: str, *, uploaded: bool = False,
+    ) -> AssetSnapshot:
+        '''
+        Read a file together with its identity. Pass that identity as
+        ``expected`` to the methods that move or delete the file, so
+        that they leave a file alone that was written in the meantime.
+
+        :param filename: Bare filename to read.
+        :param uploaded: Read from ``uploaded/`` instead.
+        :raises FileNotFoundError: If the file does not exist.
+        '''
+        if uploaded:
+            return await asyncio.to_thread(
+                read_snapshot, self.uploaded_dir / filename,
+            )
+        return await asyncio.to_thread(
+            lambda: read_snapshot(
+                self.resolve_path(self.base_dir, filename),
+            ),
+        )
+
+    async def probe(self, filename: str) -> tuple[FileIdentity, bool]:
+        '''
+        Return the identity of *filename* in the base directory, and
+        whether :meth:`is_superseded` holds for that same file.
+
+        :raises FileNotFoundError: If the file does not exist.
+        '''
+        return await asyncio.to_thread(self._probe, filename)
+
+    def _probe(self, filename: str) -> tuple[FileIdentity, bool]:
+        identity: FileIdentity = FileIdentity.from_stat(
+            os.stat(self.base_dir / filename),
+        )
+        return identity, self._superseded_since(
+            filename, identity.mtime_ns,
+        )
+
+    async def write_file(
+        self, filename: str, data: dict, *, create_only: bool = False,
+    ) -> FileIdentity:
         '''
         Serialise *data* to JSON, compress with brotli, and write the result
         to *filename*. All recognized marker files go in marked/;
@@ -804,17 +707,60 @@ class AssetFileManagement:
         :param filename: Bare filename to write (will be created or
             overwritten).
         :param data: Dict to serialise and store.
+        :param create_only: Never replace an existing file.
+        :returns: The identity of the written file.
+        :raises FileExistsError: If *create_only* is set and the file
+            exists.
         :raises OSError: If the file cannot be written.
         '''
-        path: Path = self.storage_path(self.base_dir, filename)
-        await brotli_write_async(path, data)
-        if self.is_marker(filename):
-            # Marker files (.failed/.not_found/.unresolved) have the lowest
-            # priority and must never trigger deletion of other files.
-            return
-        await self._cleanup_stale_files(filename)
+        return await asyncio.to_thread(
+            self._write_file, filename, data, create_only,
+        )
 
-    async def _cleanup_stale_files(self, filename: str) -> None:
+    def _write_file(
+        self, filename: str, data: dict, create_only: bool,
+    ) -> FileIdentity:
+        identity: FileIdentity = install_asset(
+            self.storage_path(self.base_dir, filename), data,
+            create_only=create_only,
+        )
+        self._cleanup_stale_files(filename, identity.mtime_ns)
+        return identity
+
+    async def update_file(
+        self, filename: str,
+        merge: Callable[[dict | None, dict | None], dict],
+    ) -> FileIdentity:
+        '''
+        Replace *filename* with ``merge(pending, uploaded)``, without
+        losing a concurrent update, and clean up like
+        :meth:`write_file`.
+
+        :param merge: Gets the content of the file in the base directory
+            and in ``uploaded/``, each ``None`` if it is missing,
+            unreadable or not a JSON object. Runs in a worker thread
+            while the file is locked, so it must not touch other files.
+        :returns: The identity of the written file.
+        '''
+        return await asyncio.to_thread(self._update_file, filename, merge)
+
+    def _update_file(
+        self, filename: str,
+        merge: Callable[[dict | None, dict | None], dict],
+    ) -> FileIdentity:
+        def merge_objects(pending: Any, uploaded: Any) -> dict:
+            return merge(
+                pending if isinstance(pending, dict) else None,
+                uploaded if isinstance(uploaded, dict) else None,
+            )
+
+        identity: FileIdentity = update_asset(
+            self.storage_path(self.base_dir, filename), merge_objects,
+        )
+        self._cleanup_stale_files(filename, identity.mtime_ns)
+        return identity
+
+    def _cleanup_stale_files(self, filename: str, mtime_ns: int) -> None:
         '''
         After writing *filename* to the base directory, remove any file in
         either the base or uploaded directory whose modification time is older
@@ -824,27 +770,24 @@ class AssetFileManagement:
         Equal-priority means the same prefix (same filename) in the uploaded
         directory.  Lower-priority means a lower-ranked prefix within the same
         content-type group for the same identifier.
-        '''
-        written_path: Path = self.base_dir / filename
-        try:
-            written_mtime: float = (
-                await aiofiles.os.stat(written_path)
-            ).st_mtime
-        except OSError as exc:
-            logger.warning(
-                'Could not stat written path after write',
-                exc=exc,
-                extra={'written_path': written_path},
-            )
-            return
 
+        :param mtime_ns: The mtime of the file just written. The caller
+            no longer holds its lock.
+        '''
+        if (
+            # Marker files have the lowest priority and must never
+            # trigger deletion of other files.
+            self.is_marker(filename)
+            or filename.startswith(self.username_prefixes)
+        ):
+            return
+        written_path: Path = self.base_dir / filename
         group, prefix, identifier = self._parse_filename(filename)
 
         if group is None or identifier is None:
             # No known prefix group — only handle the equal-priority copy in
             # the uploaded directory (same filename, different location).
-            await self._delete_if_older(self.uploaded_dir / filename,
-                                        written_mtime)
+            self._delete_if_older(self.uploaded_dir / filename, mtime_ns)
             return
 
         current_rank: int = self._prefix_info[prefix][1]
@@ -861,39 +804,39 @@ class AssetFileManagement:
                 if rank < current_rank or (
                     rank == current_rank and directory == self.uploaded_dir
                 ):
-                    await self._delete_if_older(candidate, written_mtime)
+                    self._delete_if_older(candidate, mtime_ns)
 
-    async def _delete_if_older(self, path: Path, reference_mtime: float
-                               ) -> None:
+    @staticmethod
+    def _delete_if_older(path: Path, reference_ns: int) -> None:
         '''Delete *path* if it exists and its mtime is older than
-        *reference_mtime*.'''
+        *reference_ns*.'''
         try:
-            mtime: float = (await aiofiles.os.stat(path)).st_mtime
-        except OSError:
+            # Most candidates do not exist: look before locking.
+            if os.stat(path).st_mtime_ns >= reference_ns:
+                return
+            with asset_lock(path):
+                if os.stat(path).st_mtime_ns >= reference_ns:
+                    return
+                os.remove(path)
+        except FileNotFoundError:
             return
-        if mtime < reference_mtime:
-            try:
-                await aiofiles.os.remove(path)
-                logger.debug(
-                    'Deleted stale file',
-                    extra={
-                        'path': path,
-                        'mtime': mtime,
-                        'reference_mtime': reference_mtime,
-                    },
-                )
-            except OSError as exc:
-                logger.warning(
-                    'Failed to delete stale file',
-                    exc=exc,
-                    extra={'path': path},
-                )
+        except OSError as exc:
+            logger.warning(
+                'Failed to delete stale file',
+                exc=exc,
+                extra={'path': path},
+            )
+            return
+        logger.debug('Deleted stale file', extra={'path': path})
 
     # ------------------------------------------------------------------
     # Status / lifecycle helpers
     # ------------------------------------------------------------------
 
-    async def delete(self, filename: str, fail_ok: bool = True) -> None:
+    async def delete(
+        self, filename: str, fail_ok: bool = True, *,
+        expected: FileIdentity | None = None,
+    ) -> None:
         '''
         Delete an asset or retained marker, accepting legacy marker paths.
 
@@ -904,11 +847,17 @@ class AssetFileManagement:
             ``False``, any ``OSError`` (including the file not existing,
             permission errors, etc.) is caught and logged at warning level
             and the call returns normally.
+        :param expected: Only delete this file.
+        :raises FileReplacedError: If another file is there, whatever
+            *fail_ok* is.
         :raises OSError: If the underlying ``unlink`` fails and *fail_ok* is
             ``True``.
         '''
-        await self._delete_path(
-            self.resolve_path(self.base_dir, filename), fail_ok,
+        await asyncio.to_thread(
+            lambda: self._delete_path(
+                self.resolve_path(self.base_dir, filename), fail_ok,
+                expected,
+            ),
         )
 
     async def delete_uploaded(self, filename: str,
@@ -927,13 +876,21 @@ class AssetFileManagement:
         :raises OSError: If the underlying ``unlink`` fails and *fail_ok* is
             ``True``.
         '''
-        await self._delete_path(self.uploaded_dir / filename, fail_ok)
+        await asyncio.to_thread(
+            self._delete_path, self.uploaded_dir / filename, fail_ok,
+        )
 
     @staticmethod
-    async def _delete_path(path: Path, fail_ok: bool) -> None:
+    def _delete_path(
+        path: Path, fail_ok: bool, expected: FileIdentity | None = None,
+    ) -> None:
         try:
-            await aiofiles.os.remove(path)
+            with asset_lock(path):
+                check_identity(path, expected)
+                os.remove(path)
             logger.debug('Deleted path', extra={'path': path})
+        except FileReplacedError:
+            raise
         except OSError as exc:
             if fail_ok:
                 raise
@@ -964,14 +921,17 @@ class AssetFileManagement:
             'Deleted uploaded file', extra={'src': str(src)},
         )
 
-    async def mark_uploaded(self, filename: str) -> Path | None:
+    async def mark_uploaded(
+        self, filename: str, *, expected: FileIdentity | None = None,
+    ) -> Path | None:
         '''
         Move *filename* from the base directory into the uploaded
         directory, or delete it when the manager was created with
-        ``delete_after_upload=True``. Idempotent: if the source is already absent and
-        the destination exists (e.g. a concurrent uploader already
-        marked it), the call returns the destination silently
-        instead of raising. This benign-race case happens in
+        ``delete_after_upload=True``. Idempotent: if the source is
+        already absent and the destination exists (e.g. a concurrent
+        uploader already marked it), the call returns the destination
+        silently instead of raising. With *expected*, that destination
+        must be the expected file. This benign-race case happens in
         production where two YouTube scrapers share one data
         directory — the live-scrape process and the upload-only
         process — and one of them wins the race to mark a file
@@ -979,94 +939,67 @@ class AssetFileManagement:
 
         :param filename: Bare filename (no directory component) inside
             ``base_dir`` to move.
+        :param expected: Only move or delete this file.
         :returns: The new path inside the uploaded directory, or
             ``None`` when the file was deleted instead of moved.
+        :raises FileReplacedError: If another file is there; it is left
+            alone.
         :raises OSError: For any rename failure other than the
             already-marked race described above, or a failure to
             delete the file.
         '''
+        return await asyncio.to_thread(
+            self._mark_uploaded, filename, expected,
+        )
+
+    def _mark_uploaded(
+        self, filename: str, expected: FileIdentity | None,
+    ) -> Path | None:
         src: Path = self.base_dir / filename
-        if self.delete_after_upload:
-            self._discard_uploaded(src)
-            return None
         dst: Path = self.uploaded_dir / filename
-        try:
-            os.rename(src, dst)
-        except FileNotFoundError:
-            if dst.exists():
-                os.chmod(dst, WORLD_READABLE_FILE_MODE)
+        with asset_lock(src):
+            try:
+                check_identity(src, expected)
+                if self.delete_after_upload:
+                    os.remove(src)
+                else:
+                    os.rename(src, dst)
+            except FileNotFoundError:
+                if (
+                    not self.delete_after_upload
+                    and not self._is_file(dst, expected)
+                ):
+                    raise
                 logger.debug(
-                    'Source already moved to uploaded dir by '
-                    'another process; treating as success',
+                    'Source already moved or deleted by another '
+                    'process; treating as success',
                     extra={'src': str(src), 'dst': str(dst)},
                 )
-                return dst
-            raise
-        os.chmod(dst, WORLD_READABLE_FILE_MODE)
+            if self.delete_after_upload:
+                return None
+            os.chmod(dst, WORLD_READABLE_FILE_MODE)
         logger.debug(
             'Marked src as uploaded',
             extra={'src': src, 'dst': dst},
         )
         return dst
 
-    async def mark_uploaded_from(
-        self, filename: str, source_dir: Path,
-    ) -> Path | None:
-        '''
-        Move *filename* from *source_dir* into :attr:`uploaded_dir`,
-        or delete it when the manager was created with
-        ``delete_after_upload=True``.
-
-        Same idempotent semantics as :meth:`mark_uploaded` (a
-        prior mover that already placed the destination wins),
-        but the source directory is caller-supplied rather than
-        :attr:`base_dir`. Used by callers that stage assets in
-        an external "priority" directory: after the upload to
-        scrape.exchange returns 201 the bg upload worker calls
-        this method to retire the source file into
-        ``uploaded_dir`` alongside the regular ``base_dir``
-        assets.
-
-        :param filename: Bare filename (no directory component)
-            present in *source_dir* to move.
-        :param source_dir: Directory the file currently lives in.
-        :returns: The new path inside :attr:`uploaded_dir`, or ``None``
-            when the file was deleted instead of moved.
-        :raises OSError: For any rename failure other than the
-            already-marked race described above, or a failure to
-            delete the file.
-        '''
-        src: Path = source_dir / filename
-        if self.delete_after_upload:
-            self._discard_uploaded(src)
-            return None
-        dst: Path = self.uploaded_dir / filename
+    @staticmethod
+    def _is_file(path: Path, expected: FileIdentity | None) -> bool:
+        '''Whether *path* exists and, if given, is *expected*.'''
         try:
-            os.rename(src, dst)
+            identity: FileIdentity = FileIdentity.from_stat(os.stat(path))
         except FileNotFoundError:
-            if dst.exists():
-                os.chmod(dst, WORLD_READABLE_FILE_MODE)
-                logger.debug(
-                    'Source already moved to uploaded dir by '
-                    'another process; treating as success',
-                    extra={'src': str(src), 'dst': str(dst)},
-                )
-                return dst
-            raise
-        os.chmod(dst, WORLD_READABLE_FILE_MODE)
-        logger.debug(
-            'Marked src as uploaded (custom source)',
-            extra={'src': src, 'dst': dst},
-        )
-        return dst
+            return False
+        return expected is None or identity == expected
 
     async def mark_rejected(
         self, filename: str, reason: str, error_class: str,
-        job_id: str,
+        job_id: str, *, expected: FileIdentity | None = None,
     ) -> Path | None:
         '''
-        Move *filename* from the base directory into ``rejected/`` and
-        write ``<filename>.reason.json`` beside it.
+        Write ``<filename>.reason.json`` in ``rejected/`` and move
+        *filename* from the base directory to beside it.
 
         A rejected record was never accepted by the server, so the file
         is always moved, also when the manager deletes uploaded files.
@@ -1076,37 +1009,54 @@ class AssetFileManagement:
 
         Idempotent against the other uploader process on the same
         directory: when the source is already gone and the destination
-        exists, that destination is returned instead of raising.
+        exists, that destination is returned instead of raising. With
+        *expected*, a missing source changes nothing.
 
         :param filename: Bare filename inside ``base_dir``.
         :param reason: The server's failure detail, for the operator.
         :param error_class: The server's bounded failure class.
         :param job_id: The bulk job the rejection came from.
+        :param expected: Only reject this file.
         :returns: The path inside ``rejected/``, or None if neither the
-            source nor a destination file exists.
+            source nor a destination file exists, or if the source is
+            missing and *expected* is given.
+        :raises FileReplacedError: If another file is there; it is left
+            alone.
         :raises OSError: For any rename failure other than the race
             described above.
         '''
+        return await asyncio.to_thread(
+            self._mark_rejected, filename, reason, error_class, job_id,
+            expected,
+        )
+
+    def _mark_rejected(
+        self, filename: str, reason: str, error_class: str,
+        job_id: str, expected: FileIdentity | None,
+    ) -> Path | None:
         src: Path = self.base_dir / filename
         dst: Path = self.rejected_dir / filename
         now: float = time.time()
-        try:
-            os.rename(src, dst)
-        except FileNotFoundError:
-            if not dst.exists():
-                return None
-            logger.debug(
-                'Source already rejected by another process; '
-                'treating as success',
-                extra={'src': str(src), 'dst': str(dst)},
+        with asset_lock(src):
+            if not src.exists():
+                if expected is not None or not dst.exists():
+                    return None
+                logger.debug(
+                    'Source already rejected by another process; '
+                    'treating as success',
+                    extra={'src': str(src), 'dst': str(dst)},
+                )
+                os.utime(dst, (now, now))
+                return dst
+            check_identity(src, expected)
+            # Reason first: after a crash in between, the asset is still
+            # pending and the next rejection overwrites the reason.
+            self._write_rejection_reason(
+                dst, reason, error_class, job_id, now,
             )
+            os.rename(src, dst)
+            os.chmod(dst, WORLD_READABLE_FILE_MODE)
             os.utime(dst, (now, now))
-            return dst
-        os.chmod(dst, WORLD_READABLE_FILE_MODE)
-        os.utime(dst, (now, now))
-        await self._write_rejection_reason(
-            dst, reason, error_class, job_id, now,
-        )
         logger.warning(
             'Rejected asset file',
             extra={
@@ -1117,20 +1067,20 @@ class AssetFileManagement:
         )
         return dst
 
-    async def _write_rejection_reason(
-        self, dst: Path, reason: str, error_class: str,
+    @staticmethod
+    def _write_rejection_reason(
+        dst: Path, reason: str, error_class: str,
         job_id: str, now: float,
     ) -> None:
         '''Write the audit trail next to a rejected file.'''
-        reason_path: Path = dst.with_name(f'{dst.name}.reason.json')
+        reason_path: Path = dst.with_name(f'{dst.name}{_REASON_SUFFIX}')
         payload: dict[str, str] = {
             'reason': reason,
             'error_class': error_class,
             'job_id': job_id,
             'rejected_at': datetime.fromtimestamp(now, UTC).isoformat(),
         }
-        async with aiofiles.open(reason_path, mode='wb') as handle:
-            await handle.write(orjson.dumps(payload))
+        reason_path.write_bytes(orjson.dumps(payload))
         os.chmod(reason_path, WORLD_READABLE_FILE_MODE)
 
     def purge_rejected(self, max_age_seconds: float, now: float) -> int:
@@ -1138,6 +1088,7 @@ class AssetFileManagement:
         Delete rejected files, and their reason files, once they are
         older than *max_age_seconds*. Streamed with ``os.scandir`` so a
         backlog after a failure storm does not build a list in memory.
+        Blocks; call it from a worker thread.
 
         :param max_age_seconds: Retention, counted from the rejection.
         :param now: Current epoch seconds; injected for tests.
@@ -1155,26 +1106,38 @@ class AssetFileManagement:
                 if entry.name.endswith(_REASON_SUFFIX):
                     continue
                 try:
-                    age: float = now - entry.stat().st_mtime
-                except OSError:
-                    continue
-                if age < max_age_seconds:
-                    continue
-                try:
-                    os.remove(entry.path)
-                    os.remove(f'{entry.path}{_REASON_SUFFIX}')
+                    if now - entry.stat().st_mtime < max_age_seconds:
+                        continue
+                    if self._purge_one(
+                        Path(entry.path), max_age_seconds, now,
+                    ):
+                        removed += 1
                 except FileNotFoundError:
-                    pass
+                    continue
                 except OSError as exc:
                     logger.warning(
                         'Failed to purge rejected file',
                         exc=exc, extra={'path': entry.path},
                     )
-                    continue
-                removed += 1
         return removed
 
-    async def mark_unavailable(self, filename: str) -> str:
+    @staticmethod
+    def _purge_one(
+        path: Path, max_age_seconds: float, now: float,
+    ) -> bool:
+        '''Delete one rejected file, unless it was rejected anew.'''
+        with asset_lock(path):
+            if now - os.stat(path).st_mtime < max_age_seconds:
+                return False
+            os.remove(path)
+            path.with_name(f'{path.name}{_REASON_SUFFIX}').unlink(
+                missing_ok=True,
+            )
+        return True
+
+    async def mark_unavailable(
+        self, filename: str, *, expected: FileIdentity | None = None,
+    ) -> str:
         '''
         Move *filename* into marked/ with ``.unavailable`` appended
         so future runs can recognize it as a permanently unavailable item
@@ -1182,12 +1145,19 @@ class AssetFileManagement:
         otherwise no longer accessible upstream).
 
         :param filename: Bare filename inside ``base_dir`` to mark.
+        :param expected: Only mark this file.
         :returns: The new filename (``{filename}.unavailable``).
+        :raises FileReplacedError: If another file is there; it is left
+            alone.
         :raises OSError: If the rename fails.
         '''
-        return await self._rename_with_suffix(filename, '.unavailable')
+        return await asyncio.to_thread(
+            self._rename_with_suffix, filename, '.unavailable', expected,
+        )
 
-    async def mark_invalid(self, filename: str) -> str:
+    async def mark_invalid(
+        self, filename: str, *, expected: FileIdentity | None = None,
+    ) -> str:
         '''
         Move *filename* into marked/ with ``.invalid`` appended, so
         future runs recognise it as a previously
@@ -1200,17 +1170,27 @@ class AssetFileManagement:
         the offending payload before deleting the marker.
 
         :param filename: Bare filename inside ``base_dir`` to mark.
+        :param expected: Only mark this file.
         :returns: The new filename (``{filename}.invalid``).
+        :raises FileReplacedError: If another file is there; it is left
+            alone.
         :raises OSError: If the rename fails.
         '''
-        return await self._rename_with_suffix(filename, '.invalid')
+        return await asyncio.to_thread(
+            self._rename_with_suffix, filename, '.invalid', expected,
+        )
 
-    async def _rename_with_suffix(self, filename: str, suffix: str) -> str:
+    def _rename_with_suffix(
+        self, filename: str, suffix: str,
+        expected: FileIdentity | None,
+    ) -> str:
         new_name: str = f'{filename}{suffix}'
         src: Path = self.base_dir / filename
         dst: Path = self.storage_path(self.base_dir, new_name)
-        os.rename(src, dst)
-        os.chmod(dst, WORLD_READABLE_FILE_MODE)
+        with asset_lock(src):
+            check_identity(src, expected)
+            os.rename(src, dst)
+            os.chmod(dst, WORLD_READABLE_FILE_MODE)
         logger.debug(
             'Renamed file',
             extra={'src': src, 'dst': dst},

@@ -2493,8 +2493,8 @@ async def rejected_purge_loop(
     while True:
         for target in targets:
             try:
-                removed: int = target.fm.purge_rejected(
-                    retention_seconds, time.time(),
+                removed: int = await asyncio.to_thread(
+                    target.fm.purge_rejected, retention_seconds, time.time(),
                 )
             except OSError as exc:
                 logging.warning(
