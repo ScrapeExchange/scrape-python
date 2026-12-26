@@ -29,7 +29,7 @@ from pathlib import Path
 
 from jsonschema_rs import Draft202012Validator
 
-from scrape_exchange.brotli import brotli_write
+from scrape_exchange.asset_files import install_asset
 
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
 
@@ -63,11 +63,11 @@ def _load_info(info_path: Path) -> dict | None:
 
 def _validate_and_write(
     record: dict, output_path: Path, info_path: Path,
-    validator: Draft202012Validator, dry_run: bool,
+    validator: Draft202012Validator, overwrite: bool, dry_run: bool,
 ) -> str:
     '''Validate *record* against the schema and (if not dry-run)
-    write to *output_path*. Returns ``'written'`` or
-    ``'error'``.'''
+    write to *output_path*. Returns ``'written'``, ``'skipped'``
+    if a file is there that may not be replaced, or ``'error'``.'''
     try:
         validator.validate(record)
     except Exception as exc:
@@ -81,7 +81,11 @@ def _validate_and_write(
     if dry_run:
         return 'written'
     try:
-        brotli_write(output_path, record, indent=None)
+        install_asset(
+            output_path, record, create_only=not overwrite, indent=None,
+        )
+    except FileExistsError:
+        return 'skipped'
     except OSError as exc:
         print(
             f'write failed {output_path}: {exc}',
@@ -120,7 +124,7 @@ def _process_one(
         return 'error'
     return _validate_and_write(
         video.to_dict(), output_path, info_path,
-        validator, dry_run,
+        validator, overwrite, dry_run,
     )
 
 
@@ -197,7 +201,9 @@ def main() -> int:
         '--overwrite', action='store_true',
         help=(
             'replace existing output files (default behaviour '
-            'is to skip when the target file exists)'
+            'is to skip when the target file exists). Do not use '
+            'this on a directory that scrapers write to: it '
+            'replaces their newer files'
         ),
     )
     args: argparse.Namespace = parser.parse_args()

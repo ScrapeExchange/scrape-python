@@ -3,19 +3,25 @@ import unittest
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from unittest.mock import patch
+
+import fakeredis.aioredis
 
 from scrape_exchange.brotli import brotli_write_async
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.youtube.youtube_channel import YouTubeChannel
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
+from scrape_exchange.asset_files import AssetSnapshot
 from scrape_exchange.brotli import brotli_read_async
 from scrape_exchange.schema_validator import SchemaValidator
+from tools import yt_backfill_channel_category_country as backfill
 from tools.yt_backfill_channel_category_country import (
     BackfillSettings,
     CATEGORY_THRESHOLD,
     ChannelEvidence,
     FieldUpdatePlan,
+    RunSummary,
     VideoEvidence,
     _write_local_channel,
     apply_channel_updates,
@@ -309,9 +315,11 @@ class TestPartialChannelFile(unittest.IsolatedAsyncioTestCase):
             fm: AssetFileManagement = AssetFileManagement(channel_dir)
             filename: str = 'channel-UC123.json.br'
             await fm.write_file(filename, data)
+            snapshot: AssetSnapshot = await fm.snapshot(filename)
             evidence: ChannelEvidence = ChannelEvidence(
-                channel=YouTubeChannel.from_dict(await fm.read_file(filename)),
+                channel=YouTubeChannel.from_dict(snapshot.decode()),
                 source='local', filename=filename, file_manager=fm,
+                identity=snapshot.identity,
             )
             apply_channel_updates(
                 evidence.channel,
@@ -329,6 +337,167 @@ class TestPartialChannelFile(unittest.IsolatedAsyncioTestCase):
             set(channel_record(evidence.channel)),
             set(data) - {'video_ids'} | {'category'},
         )
+
+
+class TestLocalWrites(unittest.IsolatedAsyncioTestCase):
+    '''``--apply-local`` on files that a scraper also writes.'''
+
+    VIDEO_ID: str = 'aaaaaaaaaaa'
+    TIMESTAMP: str = '2026-01-02T03:04:05+00:00'
+
+    def setUp(self) -> None:
+        self.channels: Path = self._directory()
+        self.videos: Path = self._directory()
+
+    def _directory(self) -> Path:
+        tmp: TemporaryDirectory = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    async def _write(
+        self, entity: str, uploaded: bool, **extra: Any,
+    ) -> Path:
+        '''Write files of which only the *entity* one needs an
+        update. Returns its path.'''
+        video_ids: list[str] = [
+            f'{index:011d}' for index in range(CATEGORY_THRESHOLD + 1)
+        ] if entity == 'channel' else [self.VIDEO_ID]
+        channel: dict = {
+            'channel_id': 'UC123', 'channel_handle': 'handle',
+            'url': 'https://www.youtube.com/channel/UC123',
+            'title': 'Title', 'video_ids': video_ids,
+        }
+        channel_fm: AssetFileManagement = AssetFileManagement(
+            str(self.channels),
+        )
+        video_fm: AssetFileManagement = AssetFileManagement(
+            str(self.videos),
+        )
+        if entity == 'channel':
+            channel |= extra
+        else:
+            channel['country'] = 'US'
+        await channel_fm.write_file('channel-UC123.json.br', channel)
+        video_id: str
+        for video_id in video_ids:
+            video: YouTubeVideo = YouTubeVideo(video_id=video_id)
+            video.channel_id = 'UC123'
+            video.channel_handle = 'handle'
+            video.title = 'Title'
+            video.category = 'Music'
+            data: dict = video.to_dict()
+            if entity == 'video':
+                data |= extra
+            await video_fm.write_file(
+                f'video-dlp-{video_id}.json.br', data,
+            )
+        fm: AssetFileManagement
+        name: str
+        fm, name = (
+            (channel_fm, 'channel-UC123.json.br')
+            if entity == 'channel'
+            else (video_fm, f'video-dlp-{self.VIDEO_ID}.json.br')
+        )
+        if uploaded:
+            await fm.mark_uploaded(name)
+            return fm.uploaded_dir / name
+        return fm.base_dir / name
+
+    async def _run(self, before_write: Any = None) -> RunSummary:
+        async def write_counts(*args: Any) -> None:
+            # Runs after all files are read and before any is written.
+            if before_write is not None:
+                before_write()
+
+        settings: BackfillSettings = BackfillSettings(_cli_parse_args=[
+            '--include-api-channels', 'false',
+            '--redis-dsn', 'redis://localhost:6379/0',
+            '--apply-local', 'true',
+            '--channel-id', 'UC123',
+            '--channel-data-directory', str(self.channels),
+            '--video-data-directory', str(self.videos),
+        ])
+        with (
+            patch.object(
+                backfill, 'redis_from_url',
+                return_value=fakeredis.aioredis.FakeRedis(
+                    decode_responses=True,
+                ),
+            ),
+            patch.object(backfill, '_write_redis_counts', write_counts),
+            patch('builtins.print'),
+        ):
+            return await run(settings)
+
+    def _contents(self) -> dict[Path, bytes]:
+        return {
+            path: path.read_bytes()
+            for root in (self.channels, self.videos)
+            for path in root.rglob('*.json.br')
+        }
+
+    async def test_backfill_skips_replaced_or_moved_file(self) -> None:
+        entity: str
+        change: str
+        for entity in ('channel', 'video'):
+            for change in ('replaced', 'replaced uploaded', 'moved'):
+                with self.subTest(entity=entity, change=change):
+                    self.setUp()
+                    path: Path = await self._write(
+                        entity, uploaded=change == 'replaced uploaded',
+                    )
+                    contents: dict[Path, bytes] = {}
+
+                    def interfere() -> None:
+                        if change == 'moved':
+                            path.rename(path.parent / 'uploaded' / path.name)
+                        else:
+                            path.unlink()
+                            path.write_bytes(b'newer')
+                        contents.update(self._contents())
+
+                    summary: RunSummary = await self._run(interfere)
+                    self.assertEqual(summary.failures, [])
+                    self.assertEqual(summary.local_skipped, 1)
+                    self.assertEqual(summary.local_writes, 0)
+                    self.assertEqual(self._contents(), contents)
+
+    async def test_backfill_keeps_scraped_timestamp(self) -> None:
+        entity: str
+        extra: dict[str, str]
+        for entity in ('channel', 'video'):
+            for extra in ({'scraped_timestamp': self.TIMESTAMP}, {}):
+                with self.subTest(entity=entity, extra=extra):
+                    self.setUp()
+                    path: Path = await self._write(
+                        entity, uploaded=False, **extra,
+                    )
+                    summary: RunSummary = await self._run()
+                    self.assertEqual(summary.failures, [])
+                    self.assertEqual(summary.local_writes, 1)
+                    self.assertEqual(summary.local_skipped, 0)
+                    written: dict = await brotli_read_async(path)
+                    self.assertEqual(
+                        written.get('scraped_timestamp'),
+                        extra.get('scraped_timestamp'),
+                    )
+                    self.assertEqual(
+                        'scraped_timestamp' in written, bool(extra),
+                    )
+
+    async def test_local_evidence_without_identity_is_not_written(
+        self,
+    ) -> None:
+        path: Path = await self._write('channel', uploaded=False)
+        before: bytes = path.read_bytes()
+        fm: AssetFileManagement = AssetFileManagement(str(self.channels))
+        evidence: ChannelEvidence = ChannelEvidence(
+            channel=YouTubeChannel.from_dict(await fm.read_file(path.name)),
+            source='local', filename=path.name, file_manager=fm,
+        )
+        with self.assertRaises(ValueError):
+            await _write_local_channel(evidence, SchemaValidator({}))
+        self.assertEqual(path.read_bytes(), before)
 
 
 class TestStreamingRun(unittest.IsolatedAsyncioTestCase):

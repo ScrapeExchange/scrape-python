@@ -17,10 +17,10 @@ class TestRssWriteChannel(unittest.IsolatedAsyncioTestCase):
             'channel_handle': 'somehandle',
         }
         with mock.patch.object(
-            mod, 'brotli_write_async', new=mock.AsyncMock(),
+            mod, 'install_asset',
         ) as writer:
             await mod._write_channel(record, settings)
-        target: Path = writer.await_args.args[0]
+        target: Path = writer.call_args.args[0]
         self.assertEqual(
             target.name,
             'channel-rss-UCabcdefghijklmnopqrstuv.json.br',
@@ -31,12 +31,12 @@ class TestRssWriteChannel(unittest.IsolatedAsyncioTestCase):
         settings.channel_data_directory = '/tmp/scrape-test'
         record = {'channel_id': '', 'channel_handle': 'somehandle'}
         with mock.patch.object(
-            mod, 'brotli_write_async', new=mock.AsyncMock(),
+            mod, 'install_asset',
         ) as writer, mock.patch.object(
             mod, 'METRIC_RSS_FAILURES',
         ) as metric:
             await mod._write_channel(record, settings)
-        writer.assert_not_awaited()
+        writer.assert_not_called()
         metric.labels.assert_called_once()
         self.assertEqual(
             metric.labels.call_args.kwargs['reason'],
