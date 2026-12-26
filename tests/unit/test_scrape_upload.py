@@ -32,9 +32,12 @@ from scrape_exchange.bulk_upload import (
     list_bulk_states,
     write_bulk_state,
 )
+from scrape_exchange.asset_files import install_asset
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.schema_validator import SchemaValidator
 from scrape_exchange.youtube.youtube_channel import YouTubeChannel
+from scrape_exchange.youtube.youtube_thumbnail import YouTubeThumbnail
+from scrape_exchange.youtube.youtube_video import YouTubeVideo
 from tests.unit._bulk_upload_fakes import FakeBulkExchange
 from tools import scrape_upload
 
@@ -123,7 +126,7 @@ class TestScrapeUploadHelpers(unittest.TestCase):
         self.assertEqual(descriptor.entity, 'creator')
         self.assertEqual(
             descriptor.prefix_rankings,
-            {'creator': [scrape_upload.INSTAGRAM_CREATOR_PREFIX]},
+            {'creator': ['instagram-creatorid-']},
         )
 
     def test_upload_file_filter_rejects_markers(self) -> None:
@@ -752,7 +755,9 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertIsNone(record)
-        fm.mark_invalid.assert_awaited_once_with('video-min-vid123.json.br')
+        fm.mark_invalid.assert_awaited_once_with(
+            'video-min-vid123.json.br', expected=None,
+        )
         self.assertIn('rejected before schema validation', logs.output[0])
         self.assertEqual(getattr(logs.records[0], 'reason'), 'no thumbnails')
 
@@ -863,8 +868,8 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
 
             self.assertIsNotNone(result)
             assert result is not None
-            self.assertEqual(result[0], 'good')
-            self.assertEqual(result[3], record)
+            self.assertEqual(result.content_id, 'good')
+            self.assertEqual(result.record, record)
             self.assertEqual(path.read_bytes(), corrupt)
 
     async def test_tiktok_video_corrupt_file_requeues_and_deletes(
@@ -1028,6 +1033,344 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
                 ('drand', 'other', 'item', '2.0.0'),
             ],
         )
+
+
+COLLATERAL: Path = Path(__file__).parent.parent / 'collateral'
+TIMESTAMP: str = '2026-01-02T03:04:05+00:00'
+
+
+def _schema_validator(name: str) -> SchemaValidator:
+    return SchemaValidator(json.loads((COLLATERAL / name).read_text()))
+
+
+def _instagram_record(**extra: Any) -> dict[str, Any]:
+    return {
+        'username': 'alex', 'user_id': '42', 'follower_count': 5,
+        'verified': False, 'private_account': False,
+        'url': 'https://www.instagram.com/alex/',
+        'scraped_timestamp': TIMESTAMP, 'bio_links': [],
+        'pronouns': [], 'account_badges': [],
+    } | extra
+
+
+def _youtube_record(entity: str) -> dict[str, Any]:
+    if entity == 'channel':
+        return {
+            'channel_id': 'UCabc', 'channel_handle': 'handle',
+            'url': 'https://www.youtube.com/channel/UCabc',
+            'title': 'Title', 'scraped_timestamp': TIMESTAMP,
+        }
+    video: YouTubeVideo = YouTubeVideo(video_id='dQw4w9WgXcQ')
+    video.channel_id = 'UCabc'
+    video.channel_handle = 'handle'
+    video.title = 'Title'
+    video.url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+    video.thumbnails = {'default': YouTubeThumbnail({
+        'url': 'https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg',
+        'width': 120, 'height': 90, 'id': '0', 'preference': 0,
+    })}
+    return video.to_dict() | {'scraped_timestamp': TIMESTAMP}
+
+
+class TestPreparedAsset(unittest.IsolatedAsyncioTestCase):
+
+    def setUp(self) -> None:
+        tmp: tempfile.TemporaryDirectory = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root: Path = Path(tmp.name)
+
+    def _target(
+        self, platform: str, entity: str, state: Any = None,
+        owner: str = 'drand',
+    ) -> scrape_upload.AssetUploadTarget:
+        descriptor: scrape_upload.AssetDescriptor = (
+            scrape_upload.descriptor_for(platform, entity)
+        )
+        return scrape_upload.AssetUploadTarget(
+            descriptor=descriptor,
+            fm=scrape_upload.build_file_manager(
+                str(self.root), descriptor,
+            ),
+            validator=_schema_validator(
+                f'{owner}-{platform}-{entity}-schema.json',
+            ),
+            state=state,
+        )
+
+    def _youtube_target(
+        self, entity: str, *, uploaded: bool = False,
+        queue: Any = None,
+    ) -> scrape_upload.AssetUploadTarget:
+        creator_map: Any = SimpleNamespace(
+            get=AsyncMock(return_value='handle'), put=AsyncMock(),
+        )
+        if uploaded or queue is not None:
+            queue = queue or MagicMock()
+            queue.uploaded_many = AsyncMock(
+                side_effect=lambda ids: {i: uploaded for i in ids},
+            )
+        state: Any = (
+            scrape_upload.YouTubeVideoProcessorState(
+                creator_map=creator_map, scrape_queue=queue,
+            )
+            if entity == 'video' else
+            scrape_upload.YouTubeChannelProcessorState(
+                creator_map=creator_map,
+                name_map=SimpleNamespace(put=AsyncMock()),
+                scrape_queue=queue, exchange_set=None,
+            )
+        )
+        return self._target('youtube', entity, state, owner='boinko')
+
+    async def _prepare(
+        self, target: scrape_upload.AssetUploadTarget, filename: str,
+    ) -> scrape_upload.PreparedAsset | None:
+        return await scrape_upload.prepare_asset_line(
+            filename, fm=target.fm, descriptor=target.descriptor,
+            validator=target.validator, settings=_settings(),
+            client=object(), state=target.state,
+        )
+
+    def test_all_creator_name_forms_are_listed(self) -> None:
+        platform: str
+        kind: str
+        for platform in ('tiktok', 'instagram', 'twitch', 'onlyfans'):
+            for kind in ('creator', 'creatorid', 'creatorname'):
+                with self.subTest(platform=platform, kind=kind):
+                    descriptor: scrape_upload.AssetDescriptor = (
+                        scrape_upload.descriptor_for(platform, 'creator')
+                    )
+                    name: str = f'{platform}-{kind}-42.json.br'
+                    self.assertTrue(
+                        scrape_upload.is_upload_file(name, descriptor),
+                    )
+                    self.assertEqual(
+                        scrape_upload.content_id_from_filename(
+                            name, descriptor,
+                        ), '42',
+                    )
+                    self.assertEqual(
+                        scrape_upload.is_username_file(name, descriptor),
+                        kind != 'creatorid',
+                    )
+
+    async def test_numeric_username_not_retired_by_other_account(
+        self,
+    ) -> None:
+        target = self._target('instagram', 'creator')
+        name: str = 'instagram-creator-123.json.br'
+        await target.fm.write_file(name, _instagram_record())
+        other: Path = (
+            self.root / 'uploaded' / 'instagram-creatorid-123.json.br'
+        )
+        other.write_bytes(b'x')
+        os.utime(other, (2**32, 2**32))
+        self.assertIsNotNone(await self._prepare(target, name))
+
+    async def test_username_file_not_retired_by_same_name(self) -> None:
+        target = self._target('instagram', 'creator')
+        name: str = 'instagram-creator-alex.json.br'
+        await target.fm.write_file(name, _instagram_record())
+        other: Path = self.root / 'uploaded' / name
+        other.write_bytes(b'x')
+        os.utime(other, (2**32, 2**32))
+        prepared = await self._prepare(target, name)
+        self.assertIsNotNone(prepared)
+        self.assertEqual(prepared.content_id, '42')
+        self.assertEqual(
+            prepared.identity, (await target.fm.probe(name))[0],
+        )
+
+    async def test_record_without_id_has_empty_content_id(self) -> None:
+        target = self._target('instagram', 'creator')
+        name: str
+        for name in (
+            'instagram-creator-alex.json.br',
+            'instagram-creatorid-123.json.br',
+        ):
+            with self.subTest(name=name):
+                await target.fm.write_file(
+                    name, _instagram_record(user_id=None),
+                )
+                prepared = await self._prepare(target, name)
+                self.assertIsNotNone(prepared)
+                self.assertEqual(prepared.content_id, '')
+
+    async def test_youtube_timestamp_removed_before_validation(
+        self,
+    ) -> None:
+        prefix: str
+        for prefix in (
+            'channel-', 'channel-partial-', 'channel-rss-',
+            'video-min-', 'video-dlp-',
+        ):
+            with self.subTest(prefix=prefix):
+                entity: str = prefix.split('-')[0]
+                target = self._youtube_target(entity)
+                data: dict[str, Any] = _youtube_record(entity)
+                content_id: str = data[f'{entity}_id']
+                name: str = f'{prefix}{content_id}.json.br'
+                await target.fm.write_file(name, data)
+                prepared = await self._prepare(target, name)
+                self.assertEqual(os.listdir(self.root / 'marked'), [])
+                self.assertIsNotNone(prepared)
+                self.assertNotIn('scraped_timestamp', prepared.record)
+                self.assertNotIn(b'scraped_timestamp', prepared.line)
+                self.assertEqual(prepared.content_id, content_id)
+                self.assertEqual(
+                    prepared.scraped_at, datetime.fromisoformat(TIMESTAMP),
+                )
+
+    async def test_unusable_timestamp_is_none(self) -> None:
+        value: Any
+        for value in ('2026-01-02T03:04:05', 'yesterday', 12, None):
+            with self.subTest(value=value):
+                target = self._youtube_target('channel')
+                name: str = 'channel-UCabc.json.br'
+                await target.fm.write_file(
+                    name,
+                    _youtube_record('channel') | {
+                        'scraped_timestamp': value,
+                    },
+                )
+                prepared = await self._prepare(target, name)
+                self.assertIsNotNone(prepared)
+                self.assertIsNone(prepared.scraped_at)
+                self.assertNotIn('scraped_timestamp', prepared.record)
+
+    async def test_background_payload_has_no_youtube_timestamp(
+        self,
+    ) -> None:
+        target = self._youtube_target('channel')
+        await target.fm.write_file(
+            'channel-rss-UCabc.json.br', _youtube_record('channel'),
+        )
+        client: MagicMock = MagicMock()
+        await scrape_upload.drain_background_target_once(
+            settings=_settings(upload_mode='background'),
+            target=target, client=client,
+        )
+        client.enqueue_upload.assert_called_once()
+        payload: dict = client.enqueue_upload.call_args.kwargs['json']
+        self.assertEqual(payload['data']['channel_id'], 'UCabc')
+        self.assertNotIn('scraped_timestamp', payload['data'])
+
+    async def test_creator_timestamp_is_kept(self) -> None:
+        target = self._target('tiktok', 'creator')
+        name: str = 'tiktok-creator-alex.json.br'
+        await target.fm.write_file(name, {
+            'username': 'alex', 'sec_uid': 'MS4wabc', 'user_id': '42',
+            'url': 'https://www.tiktok.com/@alex',
+            'scraped_timestamp': TIMESTAMP,
+        })
+        prepared = await self._prepare(target, name)
+        self.assertIsNotNone(prepared)
+        self.assertIn('scraped_timestamp', prepared.record)
+        self.assertEqual(
+            prepared.scraped_at, datetime.fromisoformat(TIMESTAMP),
+        )
+
+    async def test_corrupt_creatorid_file_is_kept(self) -> None:
+        platform: str
+        for platform in ('tiktok', 'instagram'):
+            with self.subTest(platform=platform):
+                queue: MagicMock = MagicMock()
+                target = self._target(
+                    platform, 'creator', SimpleNamespace(queue=queue),
+                )
+                name: str = f'{platform}-creatorid-42.json.br'
+                (self.root / name).write_bytes(b'not brotli')
+                self.assertIsNone(await self._prepare(target, name))
+                self.assertTrue(
+                    (self.root / 'marked' / f'{name}.invalid').exists(),
+                )
+                queue.schedule_if_absent.assert_not_called()
+
+    async def test_file_replaced_during_preparation_is_kept(self) -> None:
+        name: str = 'video-min-dQw4w9WgXcQ.json.br'
+        path: Path = self.root / name
+        case: str
+        for case in (
+            'corrupt', 'invalid record', 'schema invalid', 'too old',
+            'uploaded',
+        ):
+            with self.subTest(case=case):
+                queue: MagicMock = MagicMock()
+                target = self._youtube_target(
+                    'video', uploaded=case == 'uploaded', queue=queue,
+                )
+                data: dict[str, Any] = _youtube_record('video')
+
+                def replace_file(*args: Any, **kwargs: Any) -> None:
+                    install_asset(path, {'new': case})
+
+                async def replace_async(*args: Any, **kwargs: Any) -> None:
+                    replace_file()
+
+                def replace_and_fail(record: dict) -> str:
+                    replace_file()
+                    return 'invalid'
+
+                async def uploaded_many(ids: list[str]) -> dict[str, bool]:
+                    if case in ('uploaded', 'invalid record'):
+                        replace_file()
+                    return {i: case == 'uploaded' for i in ids}
+
+                queue.uploaded_many = uploaded_many
+                queue.force_enqueue = replace_async
+                if case == 'too old':
+                    data['published_timestamp'] = '2001-01-01T00:00:00Z'
+                if case == 'invalid record':
+                    data['thumbnails'] = {}
+                await target.fm.write_file(name, data)
+                if case == 'corrupt':
+                    path.write_bytes(b'not brotli')
+                before: float = _conflicts('prepare')
+                with (
+                    patch.object(
+                        scrape_upload, 'mark_too_old', replace_async,
+                    ),
+                    patch.object(
+                        target.validator, 'validate',
+                        side_effect=(
+                            replace_and_fail if case == 'schema invalid'
+                            else target.validator.validate
+                        ),
+                    ),
+                ):
+                    self.assertIsNone(await self._prepare(target, name))
+                self.assertEqual(
+                    await target.fm.read_file(name), {'new': case},
+                )
+                directory: str
+                for directory in ('marked', 'uploaded'):
+                    self.assertEqual(
+                        os.listdir(self.root / directory), [],
+                    )
+                self.assertEqual(_conflicts('prepare') - before, 1)
+
+    async def test_file_gone_during_preparation_is_ignored(self) -> None:
+        target = self._youtube_target('video')
+        name: str = 'video-min-dQw4w9WgXcQ.json.br'
+        await target.fm.write_file(name, _youtube_record('video'))
+
+        def remove(record: dict) -> str:
+            os.remove(self.root / name)
+            return 'invalid'
+
+        before: float = _conflicts('prepare')
+        with patch.object(target.validator, 'validate', remove):
+            self.assertIsNone(await self._prepare(target, name))
+        self.assertEqual(os.listdir(self.root / 'marked'), [])
+        self.assertEqual(_conflicts('prepare'), before)
+
+
+def _conflicts(
+    stage: str, platform: str = 'youtube', entity: str = 'video',
+) -> float:
+    return REGISTRY.get_sample_value('asset_file_conflicts_total', {
+        'platform': platform, 'entity': entity, 'stage': stage,
+    }) or 0.0
 
 
 class TestBuildTargetsDeleteAfterUpload(unittest.IsolatedAsyncioTestCase):

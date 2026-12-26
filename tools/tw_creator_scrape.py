@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from pydantic import AliasChoices
 
+from scrape_exchange.asset_names import CREATOR_NAME_PREFIXES
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import (
     RedisCreatorQueue,
@@ -281,6 +282,9 @@ async def run_worker(ctx: ScraperRunContext) -> None:
     fm: AssetFileManagement = AssetFileManagement(
         settings.creator_data_directory,
         prefix_rankings={'creator': [PREFIX]},
+        username_prefixes=(
+            PREFIX, CREATOR_NAME_PREFIXES['twitch'],
+        ),
     )
     pool: TwitchSessionPool = TwitchSessionPool(
         list(ctx.proxies)[:settings.creator_concurrency], settings,

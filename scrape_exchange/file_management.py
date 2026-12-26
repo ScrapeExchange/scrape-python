@@ -60,6 +60,9 @@ CHANNEL_FILE_PREFIX: str = 'channel-'
 # Partial channel records the RSS scraper writes: only the stats it
 # reads, uploaded as-is so they do not overwrite the other fields.
 CHANNEL_RSS_FILE_PREFIX: str = 'channel-rss-'
+# Partial channel records the channel scraper writes when some of its
+# requests failed: they hold only the fields it fetched.
+CHANNEL_PARTIAL_FILE_PREFIX: str = 'channel-partial-'
 VIDEO_ID_FILE_PREFIX: str = '<video-id>'
 VIDEO_ID_RE: re.Pattern[str] = re.compile(r'^[A-Za-z0-9_-]{11}$')
 

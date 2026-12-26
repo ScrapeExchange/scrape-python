@@ -593,6 +593,20 @@ METRIC_WATCHDOG_TERMINATIONS: Counter = Counter(
 )
 
 # ---------------------------------------------------------------------------
+# asset_file_conflicts_total
+#   Incremented when the uploader leaves a file alone because a scraper
+#   replaced it after the uploader read it. The new file is uploaded by a
+#   later pass. ``stage`` is ``prepare`` (while building the record),
+#   ``result`` (when applying an upload result) or ``resume`` (when
+#   applying the result of a job from before a restart).
+# ---------------------------------------------------------------------------
+METRIC_ASSET_FILE_CONFLICTS: Counter = Counter(
+    'asset_file_conflicts_total',
+    'Files left alone because they were replaced after they were read',
+    ['platform', 'entity', 'stage'],
+)
+
+# ---------------------------------------------------------------------------
 # rss_circuit_transitions_total
 #   Incremented on every RSS circuit-breaker state transition. Labels
 #   capture the from/to state pair so dashboards can distinguish

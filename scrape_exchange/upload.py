@@ -16,6 +16,7 @@ from typing import Any
 
 import orjson
 
+from scrape_exchange.asset_files import FileIdentity, FileReplacedError
 from scrape_exchange.bulk_upload import (
     BulkBatchOutcome,
     finalize_bulk_batch,
@@ -48,10 +49,22 @@ async def mark_invalid_file(
     *,
     warning: str,
     log_extra: dict[str, Any] | None = None,
+    identity: FileIdentity | None = None,
 ) -> None:
+    '''Mark *filename* invalid; log *warning* if that fails.
+
+    :param identity: only mark this file.
+    :raises FileReplacedError: if another file is there.
+    :raises FileNotFoundError: if *identity* is given and the file is
+        gone.
+    '''
     try:
-        await fm.mark_invalid(filename)
+        await fm.mark_invalid(filename, expected=identity)
+    except FileReplacedError:
+        raise
     except OSError as exc:
+        if identity is not None and isinstance(exc, FileNotFoundError):
+            raise
         extra: dict[str, Any] = {'filename': filename}
         if log_extra:
             extra.update(log_extra)
@@ -67,7 +80,10 @@ async def validate_upload_record(
     invalid_log_message: str,
     mark_invalid_warning: str,
     log_extra: dict[str, Any] | None = None,
+    identity: FileIdentity | None = None,
 ) -> bool:
+    '''Whether *record* is valid. If not, mark its file invalid, see
+    :func:`mark_invalid_file`.'''
     err: str | None = validator.validate(record)
     if err is None:
         return True
@@ -83,6 +99,7 @@ async def validate_upload_record(
         filename,
         warning=mark_invalid_warning,
         log_extra=extra,
+        identity=identity,
     )
     return False
 

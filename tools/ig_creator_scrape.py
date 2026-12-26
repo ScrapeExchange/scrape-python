@@ -32,6 +32,7 @@ from pydantic import (
     model_validator,
 )
 
+from scrape_exchange.asset_names import CREATOR_NAME_PREFIXES
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import (
     DEFAULT_ORPHAN_RECOVERY_INTERVAL_SECONDS,
@@ -916,6 +917,9 @@ async def _run_worker(ctx: ScraperRunContext) -> None:
     fm: AssetFileManagement = AssetFileManagement(
         settings.creator_data_directory,
         prefix_rankings={'creator': [CREATOR_FILE_PREFIX]},
+        username_prefixes=(
+            CREATOR_FILE_PREFIX, CREATOR_NAME_PREFIXES['instagram'],
+        ),
     )
     tiers: list[TierConfig] = parse_priority_queues(
         settings.creator_priority_queues,
