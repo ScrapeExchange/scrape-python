@@ -8,10 +8,12 @@ import os
 import tempfile
 import unittest
 from collections import deque
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.schema_validator import SchemaValidator
@@ -343,6 +345,524 @@ class TestReleaseAndForcePass(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(posted, 0)
             self.assertFalse(target.upload.force_pass)
+
+
+class _FakeClock:
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now: float = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _FakeStat:
+    def __init__(self, mtimes: dict[Path, int | OSError]) -> None:
+        self.mtimes: dict[Path, int | OSError] = mtimes
+
+    def __call__(self, path: Path) -> Any:
+        value: int | OSError = self.mtimes[path]
+        if isinstance(value, OSError):
+            raise value
+        return SimpleNamespace(st_mtime_ns=value)
+
+
+def _poll_settings(**overrides: object) -> SimpleNamespace:
+    data: dict[str, object] = {
+        'scrape_upload_poll_seconds': 5.0,
+        'scrape_upload_reconcile_seconds': 300.0,
+    }
+    data.update(overrides)
+    return _settings(**data)
+
+
+class TestPoller(unittest.IsolatedAsyncioTestCase):
+
+    def _target(
+        self,
+        directory: Path,
+        *,
+        state: Any = None,
+    ) -> scrape_upload.AssetUploadTarget:
+        return scrape_upload.AssetUploadTarget(
+            descriptor=_descriptor(),
+            fm=SimpleNamespace(base_dir=directory),
+            validator=_validator(),
+            state=state,
+        )
+
+    def _fm(self, directory: str) -> AssetFileManagement:
+        return AssetFileManagement(
+            directory, prefix_rankings=_descriptor().prefix_rankings,
+        )
+
+    async def _write(
+        self, fm: AssetFileManagement, *ids: str,
+    ) -> None:
+        for asset_id in ids:
+            await fm.write_file(
+                f'asset-{asset_id}.json.br',
+                {'id': asset_id, 'url': f'https://scrape.exchange/{asset_id}'},
+            )
+
+    async def _run_polls(
+        self,
+        *,
+        clock: _FakeClock,
+        settings: SimpleNamespace,
+        targets: list[scrape_upload.AssetUploadTarget],
+        stat: Callable[[Path], Any],
+        baseline: list[scrape_upload.TargetPollState],
+        polls: int,
+        drain: Any | None = None,
+        partial_due: Any | None = None,
+        on_sleep: Callable[[], None] | None = None,
+    ) -> None:
+        iteration: int = 0
+
+        async def fake_sleep(seconds: float) -> None:
+            nonlocal iteration
+            self.assertEqual(
+                seconds, settings.scrape_upload_poll_seconds,
+            )
+            iteration += 1
+            if iteration > polls:
+                raise asyncio.CancelledError()
+            clock.advance(seconds)
+            if on_sleep is not None:
+                on_sleep()
+
+        if drain is None:
+            drain = AsyncMock()
+        if partial_due is None:
+            partial_due = MagicMock(return_value=False)
+        with (
+            patch('tools.scrape_upload.monotonic', new=clock),
+            patch(
+                'tools.scrape_upload.drain_targets_round_robin',
+                new=drain,
+            ),
+            patch(
+                'tools.scrape_upload.partial_batch_due',
+                new=partial_due,
+            ),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await scrape_upload.poll_targets(
+                settings=settings,
+                targets=targets,
+                client=object(),
+                baseline=baseline,
+                sleep=fake_sleep,
+                clock=clock,
+                stat=stat,
+            )
+
+    async def test_no_drain_when_nothing_due(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        d0: Path = Path('/tmp/poll-nothing-0')
+        d1: Path = Path('/tmp/poll-nothing-1')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0), self._target(d1),
+        ]
+        stat: _FakeStat = _FakeStat({d0: 11, d1: 22})
+        settings: SimpleNamespace = _poll_settings()
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, clock(), stat=stat,
+            )
+        )
+        drain: AsyncMock = AsyncMock()
+        await self._run_polls(
+            clock=clock, settings=settings, targets=targets,
+            stat=stat, baseline=baseline, polls=10, drain=drain,
+        )
+        self.assertEqual(drain.await_count, 0)
+
+    async def test_mtime_change_drains_once(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        d0: Path = Path('/tmp/poll-mtime-0')
+        d1: Path = Path('/tmp/poll-mtime-1')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0), self._target(d1),
+        ]
+        stat: _FakeStat = _FakeStat({d0: 11, d1: 22})
+        settings: SimpleNamespace = _poll_settings()
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, clock(), stat=stat,
+            )
+        )
+        stat.mtimes[d1] = 23
+        drain: AsyncMock = AsyncMock()
+        await self._run_polls(
+            clock=clock, settings=settings, targets=targets,
+            stat=stat, baseline=baseline, polls=10, drain=drain,
+        )
+        self.assertEqual(drain.await_count, 1)
+        self.assertFalse(drain.await_args.kwargs['resume_bulk'])
+
+    async def test_productive_drain_then_quiet(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        d0: Path = Path('/tmp/poll-productive')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0),
+        ]
+        stat: _FakeStat = _FakeStat({d0: 11})
+        settings: SimpleNamespace = _poll_settings()
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, clock(), stat=stat,
+            )
+        )
+        # The first poll sees 12 instead of 11. Its drain then changes
+        # the directory again (13), causing one quiet follow-up drain.
+        stat.mtimes[d0] = 12
+        changed: bool = False
+
+        async def drain_side_effect(*args: Any, **kwargs: Any) -> None:
+            nonlocal changed
+            del args, kwargs
+            if not changed:
+                changed = True
+                stat.mtimes[d0] = 13
+
+        drain: AsyncMock = AsyncMock(side_effect=drain_side_effect)
+        await self._run_polls(
+            clock=clock, settings=settings, targets=targets,
+            stat=stat, baseline=baseline, polls=10, drain=drain,
+        )
+        self.assertEqual(drain.await_count, 2)
+
+    async def test_release_count_wakes_once(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        d0: Path = Path('/tmp/poll-release')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0),
+        ]
+        stat: _FakeStat = _FakeStat({d0: 11})
+        settings: SimpleNamespace = _poll_settings()
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, clock(), stat=stat,
+            )
+        )
+        targets[0].upload.files_released = True
+        targets[0].upload.release_count = 1
+        drain: AsyncMock = AsyncMock()
+        await self._run_polls(
+            clock=clock, settings=settings, targets=targets,
+            stat=stat, baseline=baseline, polls=10, drain=drain,
+        )
+        self.assertEqual(drain.await_count, 1)
+
+    async def test_partial_batch_due_drains(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        d0: Path = Path('/tmp/poll-partial')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0),
+        ]
+        stat: _FakeStat = _FakeStat({d0: 11})
+        settings: SimpleNamespace = _poll_settings()
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, clock(), stat=stat,
+            )
+        )
+        calls: list[int] = []
+
+        def partial(settings_value: Any, targets_value: Any) -> bool:
+            del settings_value, targets_value
+            calls.append(1)
+            return len(calls) == 1
+
+        partial_due: MagicMock = MagicMock(side_effect=partial)
+        drain: AsyncMock = AsyncMock()
+        await self._run_polls(
+            clock=clock, settings=settings, targets=targets,
+            stat=stat, baseline=baseline, polls=10, drain=drain,
+            partial_due=partial_due,
+        )
+        self.assertEqual(drain.await_count, 1)
+
+    async def test_reconcile_per_target(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        d0: Path = Path('/tmp/poll-reconcile-busy')
+        d1: Path = Path('/tmp/poll-reconcile-idle')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0), self._target(d1),
+        ]
+        stat: _FakeStat = _FakeStat({d0: 11, d1: 22})
+        settings: SimpleNamespace = _poll_settings(
+            scrape_upload_poll_seconds=5.0,
+            scrape_upload_reconcile_seconds=20.0,
+        )
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, clock(), stat=stat,
+            )
+        )
+
+        def busy_mtime() -> None:
+            stat.mtimes[d0] = int(stat.mtimes[d0]) + 1
+
+        snapshots: list[tuple[float, bool, bool]] = []
+
+        async def drain_side_effect(*args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+            snapshots.append((
+                clock(),
+                targets[0].upload.force_pass,
+                targets[1].upload.force_pass,
+            ))
+            targets[0].upload.force_pass = False
+            targets[1].upload.force_pass = False
+
+        drain: AsyncMock = AsyncMock(side_effect=drain_side_effect)
+        await self._run_polls(
+            clock=clock, settings=settings, targets=targets,
+            stat=stat, baseline=baseline, polls=10, drain=drain,
+            on_sleep=busy_mtime,
+        )
+        # The busy sibling drains every poll. The idle target's
+        # reconcile still fires first at 1020 despite those drains and
+        # is set only on that target.
+        before: list[tuple[float, bool, bool]] = [
+            item for item in snapshots if item[0] < 1020.0
+        ]
+        self.assertTrue(before)
+        for _now, _flag0, flag1 in before:
+            self.assertFalse(flag1)
+        at_twenty: tuple[float, bool, bool] = next(
+            item for item in snapshots if item[0] == 1020.0
+        )
+        self.assertTrue(at_twenty[2])
+        # Each reconcile restarts the timer, so the idle target is
+        # forced once per interval and not on every later poll.
+        self.assertEqual(
+            [now for now, _flag0, flag1 in snapshots if flag1],
+            [1020.0, 1040.0],
+        )
+        # A changed mtime must not move the busy target's reconcile
+        # timer: without its own 20 s elapsed, only the idle target
+        # would be reconciled. A direct check pins last_forced_at.
+        states: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, 1000.0, stat=stat,
+            )
+        )
+        stat.mtimes[d0] = int(stat.mtimes[d0]) + 1
+        scrape_upload.due_targets(
+            settings, targets, states, 1010.0, stat=stat,
+        )
+        self.assertEqual(states[0].last_forced_at, 1000.0)
+        self.assertEqual(states[1].last_forced_at, 1000.0)
+
+    async def test_stat_error_not_due(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        d0: Path = Path('/tmp/poll-stat-error')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0),
+        ]
+        stat: _FakeStat = _FakeStat({d0: OSError('unreadable')})
+        settings: SimpleNamespace = _poll_settings(
+            scrape_upload_reconcile_seconds=20.0,
+        )
+        with self.assertLogs(level='WARNING') as logs:
+            baseline: list[scrape_upload.TargetPollState] = (
+                scrape_upload.take_poll_baseline(
+                    targets, clock(), stat=stat,
+                )
+            )
+            targets[0].upload.release_count = 1
+            state: scrape_upload.TargetPollState = (
+                scrape_upload.TargetPollState(
+                    mtime_ns=11,
+                    seen_release_count=0,
+                    last_forced_at=1000.0,
+                )
+            )
+            due, forced = scrape_upload.due_targets(
+                settings, targets, [state], 2000.0, stat=stat,
+            )
+            self.assertFalse(due)
+            self.assertEqual(forced, [])
+            self.assertFalse(targets[0].upload.force_pass)
+            self.assertEqual(state.last_forced_at, 1000.0)
+            self.assertEqual(baseline[0].last_forced_at, 1000.0)
+            drain: AsyncMock = AsyncMock()
+            await self._run_polls(
+                clock=clock, settings=settings, targets=targets,
+                stat=stat, baseline=baseline, polls=10, drain=drain,
+            )
+        self.assertEqual(drain.await_count, 0)
+        self.assertTrue(any(
+            'Polling upload directory failed' in line
+            for line in logs.output
+        ))
+
+    async def test_mtime_change_forces_pass(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        d0: Path = Path('/tmp/poll-force-0')
+        d1: Path = Path('/tmp/poll-force-1')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0), self._target(d1),
+        ]
+        stat: _FakeStat = _FakeStat({d0: 11, d1: 22})
+        settings: SimpleNamespace = _poll_settings()
+        states: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, clock(), stat=stat,
+            )
+        )
+        stat.mtimes[d1] = 33
+        due, forced = scrape_upload.due_targets(
+            settings, targets, states, 1050.0, stat=stat,
+        )
+        self.assertTrue(due)
+        self.assertEqual(forced, [1])
+        self.assertFalse(targets[0].upload.force_pass)
+        self.assertTrue(targets[1].upload.force_pass)
+        self.assertEqual(states[0].last_forced_at, 1000.0)
+        self.assertEqual(states[1].last_forced_at, 1000.0)
+
+    async def test_new_file_after_exhausted_pass_real_drain(self) -> None:
+        fake: FakeBulkExchange = FakeBulkExchange()
+        clock: _FakeClock = _FakeClock(1000.0)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            fake.patched(),
+        ):
+            fm: AssetFileManagement = self._fm(tmp)
+            await self._write(fm, 'a')
+            target: scrape_upload.AssetUploadTarget = (
+                scrape_upload.AssetUploadTarget(
+                    descriptor=_descriptor(),
+                    fm=fm,
+                    validator=_validator(),
+                )
+            )
+            settings: SimpleNamespace = _poll_settings(
+                bulk_batch_size=1,
+                partial_batch_interval_seconds=300.0,
+                scrape_upload_poll_seconds=5.0,
+                scrape_upload_reconcile_seconds=10000.0,
+            )
+            with patch('tools.scrape_upload.monotonic', new=clock):
+                await scrape_upload.drain_targets_round_robin(
+                    settings=settings,
+                    targets=[target],
+                    client=object(),
+                    resume_bulk=False,
+                )
+                if target.upload.in_flight_jobs:
+                    await asyncio.gather(
+                        *target.upload.in_flight_jobs,
+                        return_exceptions=True,
+                    )
+            self.assertEqual(len(fake.posts), 1)
+            self.assertTrue(target.upload.pass_ended)
+            self.assertEqual(list(target.upload.pending), [])
+            baseline: list[scrape_upload.TargetPollState] = (
+                scrape_upload.take_poll_baseline(
+                    [target], clock(), stat=lambda path: path.stat(),
+                )
+            )
+            clock.advance(301.0)
+            await self._write(fm, 'b')
+            iteration: int = 0
+
+            async def fake_sleep(seconds: float) -> None:
+                nonlocal iteration
+                iteration += 1
+                if iteration > 1:
+                    raise asyncio.CancelledError()
+                clock.advance(seconds)
+
+            with patch('tools.scrape_upload.monotonic', new=clock):
+                with self.assertRaises(asyncio.CancelledError):
+                    await scrape_upload.poll_targets(
+                        settings=settings,
+                        targets=[target],
+                        client=object(),
+                        baseline=baseline,
+                        sleep=fake_sleep,
+                        clock=clock,
+                        stat=lambda path: path.stat(),
+                    )
+                if target.upload.in_flight_jobs:
+                    await asyncio.gather(
+                        *target.upload.in_flight_jobs,
+                        return_exceptions=True,
+                    )
+            self.assertEqual(len(fake.posts), 2)
+            posted_names: list[str] = [
+                name
+                for _config, _buf, records in fake.posts
+                for _cid, name in records
+            ]
+            self.assertIn('asset-b.json.br', posted_names)
+            self.assertLess(
+                clock(),
+                baseline[0].last_forced_at + 10000.0,
+            )
+
+    async def test_shared_directory_targets(self) -> None:
+        clock: _FakeClock = _FakeClock()
+        shared: Path = Path('/tmp/poll-shared')
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(shared), self._target(shared),
+        ]
+        stat: _FakeStat = _FakeStat({shared: 11})
+        settings: SimpleNamespace = _poll_settings()
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, clock(), stat=stat,
+            )
+        )
+        self.assertEqual(len(baseline), 2)
+        self.assertIsNot(baseline[0], baseline[1])
+        self.assertEqual(
+            [state.mtime_ns for state in baseline], [11, 11],
+        )
+        self.assertEqual(
+            [state.seen_release_count for state in baseline], [0, 0],
+        )
+        targets[1].upload.release_count = 1
+        drain: AsyncMock = AsyncMock()
+        await self._run_polls(
+            clock=clock, settings=settings, targets=targets,
+            stat=stat, baseline=baseline, polls=10, drain=drain,
+        )
+        self.assertEqual(drain.await_count, 1)
+
+    async def test_index_keys_with_video_state(self) -> None:
+        d0: Path = Path('/tmp/poll-video')
+        state: scrape_upload.YouTubeVideoProcessorState = (
+            scrape_upload.YouTubeVideoProcessorState(
+                creator_map=MagicMock(),
+                scrape_queue=None,
+                uploaded_cache={'a': True},
+            )
+        )
+        targets: list[scrape_upload.AssetUploadTarget] = [
+            self._target(d0, state=state),
+        ]
+        stat: _FakeStat = _FakeStat({d0: 11})
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                targets, 1000.0, stat=stat,
+            )
+        )
+        self.assertEqual(len(baseline), 1)
+        self.assertEqual(baseline[0].mtime_ns, 11)
+        due, forced = scrape_upload.due_targets(
+            _poll_settings(), targets, baseline, 1005.0, stat=stat,
+        )
+        self.assertFalse(due)
+        self.assertEqual(forced, [])
 
 
 if __name__ == '__main__':

@@ -21,7 +21,7 @@ import os
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -2880,6 +2880,159 @@ async def watch_target(
                 client=client,
                 resume_bulk=False,
             )
+
+
+@dataclass
+class TargetPollState:
+    '''Polling baseline of one upload target, keyed by its index in
+    ``targets`` rather than by its directory path.'''
+    mtime_ns: int | None
+    seen_release_count: int
+    last_forced_at: float
+
+
+def _resolve_stat(
+    stat: Callable[[Path], os.stat_result] | None,
+) -> Callable[[Path], os.stat_result]:
+    if stat is not None:
+        return stat
+    return lambda path: Path(path).stat()
+
+
+def take_poll_baseline(
+    targets: list[AssetUploadTarget],
+    now: float,
+    previous: list[TargetPollState] | None = None,
+    stat: Callable[[Path], os.stat_result] | None = None,
+) -> list[TargetPollState]:
+    '''Current mtime and release-count baseline for every target.
+
+    ``last_forced_at`` comes from ``previous[index]`` when given, else
+    *now*. An ``OSError`` from stat gives ``mtime_ns=None`` and logs a
+    warning.
+    '''
+    stat_fn: Callable[[Path], os.stat_result] = _resolve_stat(stat)
+    states: list[TargetPollState] = []
+    target: AssetUploadTarget
+    for index, target in enumerate(targets):
+        base_dir: Path = target.fm.base_dir
+        mtime_ns: int | None
+        try:
+            mtime_ns = stat_fn(base_dir).st_mtime_ns
+        except OSError as exc:
+            logging.warning(
+                'Polling upload directory failed',
+                extra={
+                    'base_dir': str(base_dir),
+                    'error': repr(exc),
+                },
+            )
+            mtime_ns = None
+        last_forced_at: float = now
+        if previous is not None and index < len(previous):
+            last_forced_at = previous[index].last_forced_at
+        states.append(TargetPollState(
+            mtime_ns=mtime_ns,
+            seen_release_count=target.upload.release_count,
+            last_forced_at=last_forced_at,
+        ))
+    return states
+
+
+def due_targets(
+    settings: ScrapeUploadSettings,
+    targets: list[AssetUploadTarget],
+    states: list[TargetPollState],
+    now: float,
+    stat: Callable[[Path], os.stat_result] | None = None,
+) -> tuple[bool, list[int]]:
+    '''Whether a drain is due and which target indices were forced.
+
+    A changed mtime or a due reconcile sets ``force_pass`` on that
+    target; only a reconcile updates its ``last_forced_at``. An
+    ``OSError`` from stat skips every rule for that target and leaves
+    its ``last_forced_at`` alone.
+    '''
+    stat_fn: Callable[[Path], os.stat_result] = _resolve_stat(stat)
+    drain_needed: bool = False
+    indices_to_force: list[int] = []
+    target: AssetUploadTarget
+    for index, target in enumerate(targets):
+        state: TargetPollState = states[index]
+        base_dir: Path = target.fm.base_dir
+        mtime_ns: int
+        try:
+            mtime_ns = stat_fn(base_dir).st_mtime_ns
+        except OSError as exc:
+            logging.warning(
+                'Polling upload directory failed',
+                extra={
+                    'base_dir': str(base_dir),
+                    'error': repr(exc),
+                },
+            )
+            continue
+        target_due: bool = False
+        force: bool = False
+        if mtime_ns != state.mtime_ns:
+            target_due = True
+            force = True
+        if target.upload.release_count != state.seen_release_count:
+            target_due = True
+        if (
+            now - state.last_forced_at
+            >= settings.scrape_upload_reconcile_seconds
+        ):
+            target_due = True
+            force = True
+            state.last_forced_at = now
+        if force:
+            target.upload.force_pass = True
+            indices_to_force.append(index)
+        if target_due:
+            drain_needed = True
+    if not drain_needed and partial_batch_due(settings, targets):
+        drain_needed = True
+    return drain_needed, indices_to_force
+
+
+async def poll_targets(
+    *,
+    settings: ScrapeUploadSettings,
+    targets: list[AssetUploadTarget],
+    client: ExchangeClient,
+    baseline: list[TargetPollState],
+    sleep: Callable[[float], Awaitable[None]] | None = None,
+    clock: Callable[[], float] | None = None,
+    stat: Callable[[Path], os.stat_result] | None = None,
+) -> None:
+    '''Poll every target directory until cancelled, draining when any
+    target's mtime or release count changes, a partial batch is due or
+    a target's reconcile interval passes.'''
+    states: list[TargetPollState] = list(baseline)
+    while True:
+        sleep_fn: Callable[[float], Awaitable[None]] = (
+            sleep if sleep is not None else asyncio.sleep
+        )
+        clock_fn: Callable[[], float] = (
+            clock if clock is not None else monotonic
+        )
+        await sleep_fn(settings.scrape_upload_poll_seconds)
+        now: float = clock_fn()
+        drain_needed, _forced = due_targets(
+            settings, targets, states, now, stat=stat,
+        )
+        if not drain_needed:
+            continue
+        states = take_poll_baseline(
+            targets, now, previous=states, stat=stat,
+        )
+        await drain_targets_round_robin(
+            settings=settings,
+            targets=targets,
+            client=client,
+            resume_bulk=False,
+        )
 
 
 def build_file_manager(
