@@ -21,7 +21,7 @@ import os
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -30,9 +30,8 @@ from typing import Any, Literal
 
 import brotli
 import redis.asyncio as aioredis
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
-from watchfiles import Change, awatch
 
 from scrape_exchange.bulk_upload import (
     BulkBatchOutcome,
@@ -205,6 +204,9 @@ class TargetUploadState:
     # Set when a finalize released its files, so the next drain may
     # need a fresh listing pass to see them again.
     files_released: bool = False
+    # Incremented whenever a finalize releases files; pollers watch it
+    # for changes so each release wakes one drain.
+    release_count: int = 0
     # monotonic() of the last bulk POST of this target; None before
     # the first one.
     last_post_at: float | None = None
@@ -214,6 +216,9 @@ class TargetUploadState:
     # Directory metadata observed before the last candidate scan. Keep
     # partial names until files change instead of repeating a whole pass.
     candidate_mtime_ns: int | None = None
+    # Set by the poller when this target's next drain turn must start a
+    # fresh listing pass; consumed at the start of that drain turn.
+    force_pass: bool = False
 
 
 @dataclass(frozen=True)
@@ -320,7 +325,7 @@ ASSET_DESCRIPTORS: dict[tuple[str, str], AssetDescriptor] = {
         entity='creator',
         prefixes=(TIKTOK_CREATOR_PREFIX,),
         schema_owner='drand',
-        schema_version='0.0.2',
+        schema_version='0.0.1',
         filename_prefix='tiktok-creators',
         load_record=_tiktok_creator_record,
     ),
@@ -472,7 +477,39 @@ class ScrapeUploadSettings(YouTubeVideoAgeSettings, ScraperSettings):
             'ASSET_UPLOAD_WATCH',
             'scrape_upload_watch',
         ),
-        description='Watch directories for new files after initial drain.',
+        description=(
+            'Keep polling the directories for new files after the '
+            'initial drain.'
+        ),
+    )
+    scrape_upload_poll_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices(
+            'SCRAPE_UPLOAD_POLL_SECONDS',
+            'ASSET_UPLOAD_POLL_SECONDS',
+            'scrape_upload_poll_seconds',
+        ),
+        description=(
+            'Seconds between checks of the upload directories for new '
+            'files after the initial drain.'
+        ),
+    )
+    scrape_upload_reconcile_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices(
+            'SCRAPE_UPLOAD_RECONCILE_SECONDS',
+            'ASSET_UPLOAD_RECONCILE_SECONDS',
+            'scrape_upload_reconcile_seconds',
+        ),
+        description=(
+            'Seconds after which each upload directory is listed again '
+            'from scratch even if nothing seems to have changed; bounds '
+            'recovery from failed uploads and missed changes.'
+        ),
     )
     delete_after_upload: bool = Field(
         default=False,
@@ -631,6 +668,20 @@ class ScrapeUploadSettings(YouTubeVideoAgeSettings, ScraperSettings):
                 'SCRAPE_UPLOAD_LOG_FILE must be a regular log file path'
             )
         return value
+
+    @model_validator(mode='after')
+    def _validate_scrape_upload_reconcile_seconds(
+        self,
+    ) -> ScrapeUploadSettings:
+        if (
+            self.scrape_upload_reconcile_seconds
+            < self.scrape_upload_poll_seconds
+        ):
+            raise ValueError(
+                'SCRAPE_UPLOAD_RECONCILE_SECONDS must be >= '
+                'SCRAPE_UPLOAD_POLL_SECONDS'
+            )
+        return self
 
 
 @dataclass(frozen=True)
@@ -1827,6 +1878,7 @@ async def _finalize_in_background(
     finally:
         target.upload.in_flight_files -= files
         target.upload.files_released = True
+        target.upload.release_count += 1
         task: asyncio.Task | None = asyncio.current_task()
         if task is not None:
             target.upload.in_flight_jobs.discard(task)
@@ -2222,6 +2274,26 @@ class _BatchBuilder:
         return batch_buf, batch_records, companions
 
 
+def consume_force_pass(upload: TargetUploadState) -> bool:
+    '''Consume *upload*'s forced fresh-pass flag.
+
+    When set, closes any open listing, clears pending names and resets
+    the pass markers so the next listing starts from scratch. Leaves
+    ``in_flight_*``, ``files_released``, ``last_post_at`` and
+    ``partial_deferred`` alone. Returns whether the flag was set.
+    '''
+    if not upload.force_pass:
+        return False
+    upload.force_pass = False
+    if upload.listing is not None:
+        upload.listing.close()
+        upload.listing = None
+    upload.pending.clear()
+    upload.pass_ended = False
+    upload.candidate_mtime_ns = None
+    return True
+
+
 async def drain_bulk_target_once(
     *,
     settings: ScrapeUploadSettings,
@@ -2235,8 +2307,10 @@ async def drain_bulk_target_once(
     :func:`_hold_partial_batch`), the POST failed or the listing pass
     ended without eligible files. Orphaned jobs at the cap with nothing
     in flight start one background resume.'''
+    consume_force_pass(target.upload)
     upload: TargetUploadState = target.upload
     if upload.resume_task is not None:
+        upload.partial_deferred = False
         return 0
     cap: int = max(settings.max_active_bulk_jobs, 1)
     orphans: int = await _orphaned_job_count(settings, target)
@@ -2250,6 +2324,7 @@ async def drain_bulk_target_once(
                 settings=settings, target=target, client=client,
                 orphans=orphans,
             )
+        upload.partial_deferred = False
         return 0
     if await _hold_partial_batch(settings, target):
         return 0
@@ -2556,6 +2631,7 @@ async def drain_background_target_once(
     client: ExchangeClient,
     queued_files: set[tuple[str, str]] | None = None,
 ) -> int:
+    consume_force_pass(target.upload)
     descriptor: AssetDescriptor = target.descriptor
     fm: AssetFileManagement = target.fm
     processor: AssetProcessor = (
@@ -2638,32 +2714,6 @@ async def drain_background_directory(
     )
 
 
-async def drain_directory(
-    *,
-    settings: ScrapeUploadSettings,
-    descriptor: AssetDescriptor,
-    client: ExchangeClient,
-    fm: AssetFileManagement,
-    validator: SchemaValidator,
-) -> None:
-    if settings.upload_mode == 'bulk':
-        await drain_bulk_directory(
-            settings=settings,
-            descriptor=descriptor,
-            client=client,
-            fm=fm,
-            validator=validator,
-        )
-        return
-    await drain_background_directory(
-        settings=settings,
-        descriptor=descriptor,
-        client=client,
-        fm=fm,
-        validator=validator,
-    )
-
-
 async def drain_targets_round_robin(
     *,
     settings: ScrapeUploadSettings,
@@ -2715,94 +2765,157 @@ async def drain_targets_round_robin(
         )
 
 
-async def watch_directory(
-    *,
+@dataclass
+class TargetPollState:
+    '''Polling baseline of one upload target, keyed by its index in
+    ``targets`` rather than by its directory path.'''
+    mtime_ns: int | None
+    seen_release_count: int
+    last_forced_at: float
+
+
+def _resolve_stat(
+    stat: Callable[[Path], os.stat_result] | None,
+) -> Callable[[Path], os.stat_result]:
+    if stat is not None:
+        return stat
+    return lambda path: Path(path).stat()
+
+
+def take_poll_baseline(
+    targets: list[AssetUploadTarget],
+    now: float,
+    previous: list[TargetPollState] | None = None,
+    stat: Callable[[Path], os.stat_result] | None = None,
+) -> list[TargetPollState]:
+    '''Current mtime and release-count baseline for every target.
+
+    ``last_forced_at`` comes from ``previous[index]`` when given, else
+    *now*. An ``OSError`` from stat gives ``mtime_ns=None`` and logs a
+    warning.
+    '''
+    stat_fn: Callable[[Path], os.stat_result] = _resolve_stat(stat)
+    states: list[TargetPollState] = []
+    target: AssetUploadTarget
+    for index, target in enumerate(targets):
+        base_dir: Path = target.fm.base_dir
+        mtime_ns: int | None
+        try:
+            mtime_ns = stat_fn(base_dir).st_mtime_ns
+        except OSError as exc:
+            logging.warning(
+                'Polling upload directory failed',
+                extra={
+                    'base_dir': str(base_dir),
+                    'error': repr(exc),
+                },
+            )
+            mtime_ns = None
+        last_forced_at: float = now
+        if previous is not None and index < len(previous):
+            last_forced_at = previous[index].last_forced_at
+        states.append(TargetPollState(
+            mtime_ns=mtime_ns,
+            seen_release_count=target.upload.release_count,
+            last_forced_at=last_forced_at,
+        ))
+    return states
+
+
+def due_targets(
     settings: ScrapeUploadSettings,
-    descriptor: AssetDescriptor,
-    client: ExchangeClient,
-    fm: AssetFileManagement,
-    validator: SchemaValidator,
-) -> None:
-    base_dir: Path = fm.base_dir
-    logging.info(
-        'Watching asset directory',
-        extra={'base_dir': str(base_dir)},
-    )
+    targets: list[AssetUploadTarget],
+    states: list[TargetPollState],
+    now: float,
+    stat: Callable[[Path], os.stat_result] | None = None,
+) -> tuple[bool, list[int]]:
+    '''Whether a drain is due and which target indices were forced.
 
-    def _watch_filter(change: Change, raw_path: str) -> bool:
-        if change not in (Change.added, Change.modified):
-            return False
-        path: Path = Path(raw_path)
-        return (
-            path.parent == base_dir
-            and is_upload_file(path.name, descriptor)
-        )
-
-    async for changes in awatch(
-        base_dir,
-        watch_filter=_watch_filter,
-        recursive=False,
-        yield_on_timeout=True,
-    ):
-        if not changes:
+    A changed mtime or a due reconcile sets ``force_pass`` on that
+    target; only a reconcile updates its ``last_forced_at``. An
+    ``OSError`` from stat skips every rule for that target and leaves
+    its ``last_forced_at`` alone.
+    '''
+    stat_fn: Callable[[Path], os.stat_result] = _resolve_stat(stat)
+    drain_needed: bool = False
+    indices_to_force: list[int] = []
+    target: AssetUploadTarget
+    for index, target in enumerate(targets):
+        state: TargetPollState = states[index]
+        base_dir: Path = target.fm.base_dir
+        mtime_ns: int
+        try:
+            mtime_ns = stat_fn(base_dir).st_mtime_ns
+        except OSError as exc:
+            logging.warning(
+                'Polling upload directory failed',
+                extra={
+                    'base_dir': str(base_dir),
+                    'error': repr(exc),
+                },
+            )
             continue
-        await drain_directory(
-            settings=settings,
-            descriptor=descriptor,
-            client=client,
-            fm=fm,
-            validator=validator,
-        )
+        target_due: bool = False
+        force: bool = False
+        if mtime_ns != state.mtime_ns:
+            target_due = True
+            force = True
+        if target.upload.release_count != state.seen_release_count:
+            target_due = True
+        if (
+            now - state.last_forced_at
+            >= settings.scrape_upload_reconcile_seconds
+        ):
+            target_due = True
+            force = True
+            state.last_forced_at = now
+        if force:
+            target.upload.force_pass = True
+            indices_to_force.append(index)
+        if target_due:
+            drain_needed = True
+    if not drain_needed and partial_batch_due(settings, targets):
+        drain_needed = True
+    return drain_needed, indices_to_force
 
 
-async def watch_target(
+async def poll_targets(
     *,
     settings: ScrapeUploadSettings,
-    target: AssetUploadTarget,
     targets: list[AssetUploadTarget],
     client: ExchangeClient,
-    drain_lock: asyncio.Lock,
+    baseline: list[TargetPollState],
+    sleep: Callable[[float], Awaitable[None]] | None = None,
+    clock: Callable[[], float] | None = None,
+    stat: Callable[[Path], os.stat_result] | None = None,
 ) -> None:
-    base_dir: Path = target.fm.base_dir
-    descriptor: AssetDescriptor = target.descriptor
-    logging.info(
-        'Watching asset directory',
-        extra={
-            'base_dir': str(base_dir),
-            'platform': descriptor.platform,
-            'entity': descriptor.entity,
-        },
-    )
-
-    def _watch_filter(change: Change, raw_path: str) -> bool:
-        if change not in (Change.added, Change.modified):
-            return False
-        path: Path = Path(raw_path)
-        return (
-            path.parent == base_dir
-            and is_upload_file(path.name, descriptor)
+    '''Poll every target directory until cancelled, draining when any
+    target's mtime or release count changes, a partial batch is due or
+    a target's reconcile interval passes.'''
+    states: list[TargetPollState] = list(baseline)
+    while True:
+        sleep_fn: Callable[[float], Awaitable[None]] = (
+            sleep if sleep is not None else asyncio.sleep
         )
-
-    async for changes in awatch(
-        base_dir,
-        watch_filter=_watch_filter,
-        recursive=False,
-        yield_on_timeout=True,
-    ):
-        # With no file changes the watcher still wakes every few
-        # seconds; drain then only to send a held-back partial batch
-        # that is due.
-        if not changes and not partial_batch_due(settings, targets):
+        clock_fn: Callable[[], float] = (
+            clock if clock is not None else monotonic
+        )
+        await sleep_fn(settings.scrape_upload_poll_seconds)
+        now: float = clock_fn()
+        drain_needed, _forced = due_targets(
+            settings, targets, states, now, stat=stat,
+        )
+        if not drain_needed:
             continue
-        async with drain_lock:
-            if not changes and not partial_batch_due(settings, targets):
-                continue
-            await drain_targets_round_robin(
-                settings=settings,
-                targets=targets,
-                client=client,
-                resume_bulk=False,
-            )
+        states = take_poll_baseline(
+            targets, now, previous=states, stat=stat,
+        )
+        await drain_targets_round_robin(
+            settings=settings,
+            targets=targets,
+            client=client,
+            resume_bulk=False,
+        )
 
 
 def build_file_manager(
@@ -2969,6 +3082,9 @@ async def _run_with_client(settings: ScrapeUploadSettings) -> None:
                 settings.rejected_retention_days * 86400,
             ))
         try:
+            baseline: list[TargetPollState] = take_poll_baseline(
+                targets, monotonic(),
+            )
             await drain_targets_round_robin(
                 settings=settings,
                 targets=targets,
@@ -2979,17 +3095,12 @@ async def _run_with_client(settings: ScrapeUploadSettings) -> None:
                     timeout=settings.background_drain_timeout_seconds,
                 )
             if settings.scrape_upload_watch:
-                drain_lock: asyncio.Lock = asyncio.Lock()
-                await asyncio.gather(*(
-                    watch_target(
-                        settings=settings,
-                        target=target,
-                        targets=targets,
-                        client=client,
-                        drain_lock=drain_lock,
-                    )
-                    for target in targets
-                ))
+                await poll_targets(
+                    settings=settings,
+                    targets=targets,
+                    client=client,
+                    baseline=baseline,
+                )
         finally:
             for task in (count_task, purge_task):
                 if task is None:

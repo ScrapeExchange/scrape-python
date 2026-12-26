@@ -89,3 +89,7 @@ services:
     environment:
       SCRAPE_UPLOAD_MODE: bulk
       SCRAPE_UPLOAD_WATCH: "true"
+      # Seconds between checks of the upload directories for new files.
+      # SCRAPE_UPLOAD_POLL_SECONDS: "5"
+      # Seconds after which each directory is listed again from scratch.
+      # SCRAPE_UPLOAD_RECONCILE_SECONDS: "300"

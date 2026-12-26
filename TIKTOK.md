@@ -474,30 +474,32 @@ Schemas live under `tests/collateral/`:
 - `drand-tiktok-video-schema.json`
 - `drand-tiktok-hashtag-schema.json`
 
-The upload tools use schema owner `drand`, version `0.0.2` for
-creators and `0.0.1` for videos and hashtags, overridable with
-`TIKTOK_SCHEMA_OWNER` and `TIKTOK_SCHEMA_VERSION`.
+The upload tools use schema owner `drand`, version `0.0.1` for
+creators, videos and hashtags, overridable with `TIKTOK_SCHEMA_OWNER`
+and `TIKTOK_SCHEMA_VERSION`.
 
-Creator schema 0.0.2 adds three optional fields: `bio_link` (the link
-in the creator's bio), `commerce_user` and `tt_seller` (TikTok's
-commerce and TikTok Shop seller flags). Records written before 0.0.2
-still validate against it.
+Creator schema 0.0.1 was extended in place with three optional fields:
+`bio_link` (the link in the creator's bio), `commerce_user` and
+`tt_seller` (TikTok's commerce and TikTok Shop seller flags). Records
+written before the change still validate against it.
 
-### Creator schema 0.0.2 rollout
+### Rollout of the extended creator schema
 
 Roll out in this order:
 
-1. Publish creator schema 0.0.2 to scrape.exchange with
-   `tools/schema_upload.py` (needs the schema owner's approval).
+1. Update creator schema 0.0.1 on scrape.exchange, and check that the
+   API returns the three new fields for it.
 2. Deploy the new scrape-upload on every scraper host.
 3. Only then deploy the new tt-creator.
 
 Why: `commerce_user` and `tt_seller` are `false` rather than absent
 for most creators, so nearly every new record carries the new fields.
 An older scrape-upload validates creators with a model that rejects
-unknown fields, marks those files invalid and never uploads them. A
-new scrape-upload that runs before 0.0.2 is published has its uploads
-rejected by the server instead.
+unknown fields, marks those files invalid and never uploads them. The
+schema does not allow unknown fields either, so records with the new
+fields also fail validation until the published schema includes them.
+scrape-upload fetches its schemas once at startup, so restart it if
+the schema changes while it is running.
 
 ## 8. Cross-cutting observability
 

@@ -24,9 +24,11 @@ class FakeBulkExchange:
     ``posts`` records ``(config, batch_buf, batch_records)`` per POST.
     When ``hold_finalize`` is True, finalize waits on ``release``.
     ``finalize_error`` makes finalize raise it. ``post_outcome`` makes
-    POST return it as its error outcome. ``write_state`` makes POST
-    write a real ``.bulk`` state file, which a completed finalize
-    deletes (like the real one). ``finalize_status`` other than
+    POST return it as its error outcome. ``fail_posts`` makes the next
+    N POSTs return a failed outcome without raising. ``write_state``
+    makes POST write a real ``.bulk`` state file, which a completed
+    finalize deletes (like the real one). ``finalize_status`` other
+    than
     ``'completed'`` makes finalize give up with that status and keep
     the state file and the source files.
     '''
@@ -40,6 +42,7 @@ class FakeBulkExchange:
         self.finalize_error: Exception | None = None
         self.post_error: Exception | None = None
         self.post_outcome: BulkBatchOutcome | None = None
+        self.fail_posts: int = 0
         self.write_state: bool = False
         self.finalize_status: str = 'completed'
         self.in_finalize: int = 0
@@ -55,6 +58,12 @@ class FakeBulkExchange:
         if self.post_error is not None:
             raise self.post_error
         self.posts.append((config, batch_buf, list(batch_records)))
+        if self.fail_posts > 0:
+            self.fail_posts -= 1
+            return '', '', BulkBatchOutcome(
+                status='post_rejected', job_id=None,
+                success=0, failed=0, missing=0,
+            )
         if self.post_outcome is not None:
             return '', '', self.post_outcome
         number: int = len(self.posts)

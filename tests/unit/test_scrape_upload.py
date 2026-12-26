@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import brotli
+import pydantic
 from prometheus_client import REGISTRY
 
 from scrape_exchange import bulk_upload
@@ -292,6 +293,96 @@ class TestScrapeUploadHelpers(unittest.TestCase):
             )
 
         self.assertFalse(settings.scrape_upload_watch)
+
+    def test_settings_poll_defaults(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            settings = scrape_upload.ScrapeUploadSettings(
+                _env_file=None,
+            )
+
+        self.assertEqual(settings.scrape_upload_poll_seconds, 5.0)
+        self.assertEqual(settings.scrape_upload_reconcile_seconds, 300.0)
+
+    def test_settings_poll_aliases(self) -> None:
+        for alias in (
+            'SCRAPE_UPLOAD_POLL_SECONDS',
+            'ASSET_UPLOAD_POLL_SECONDS',
+        ):
+            with self.subTest(alias=alias):
+                with patch.dict(
+                    os.environ,
+                    {alias: '2.5'},
+                    clear=True,
+                ):
+                    settings = scrape_upload.ScrapeUploadSettings(
+                        _env_file=None,
+                    )
+
+                self.assertEqual(
+                    settings.scrape_upload_poll_seconds, 2.5,
+                )
+
+        for alias in (
+            'SCRAPE_UPLOAD_RECONCILE_SECONDS',
+            'ASSET_UPLOAD_RECONCILE_SECONDS',
+        ):
+            with self.subTest(alias=alias):
+                with patch.dict(
+                    os.environ,
+                    {alias: '120'},
+                    clear=True,
+                ):
+                    settings = scrape_upload.ScrapeUploadSettings(
+                        _env_file=None,
+                    )
+
+                self.assertEqual(
+                    settings.scrape_upload_reconcile_seconds, 120.0,
+                )
+
+    def test_settings_reconcile_equal_poll_accepted(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                'SCRAPE_UPLOAD_POLL_SECONDS': '10',
+                'SCRAPE_UPLOAD_RECONCILE_SECONDS': '10',
+            },
+            clear=True,
+        ):
+            settings = scrape_upload.ScrapeUploadSettings(
+                _env_file=None,
+            )
+
+        self.assertEqual(settings.scrape_upload_poll_seconds, 10.0)
+        self.assertEqual(settings.scrape_upload_reconcile_seconds, 10.0)
+
+    def test_settings_poll_rejects_invalid(self) -> None:
+        invalid_environments: list[tuple[str, dict[str, str]]] = []
+        for value in ('0', '-1', 'inf', 'nan'):
+            invalid_environments.append((
+                f'poll={value}',
+                {'SCRAPE_UPLOAD_POLL_SECONDS': value},
+            ))
+        for value in ('0', '-1', 'inf', 'nan'):
+            invalid_environments.append((
+                f'reconcile={value}',
+                {'SCRAPE_UPLOAD_RECONCILE_SECONDS': value},
+            ))
+        invalid_environments.append((
+            'reconcile<poll',
+            {
+                'SCRAPE_UPLOAD_POLL_SECONDS': '10',
+                'SCRAPE_UPLOAD_RECONCILE_SECONDS': '5',
+            },
+        ))
+
+        for label, environment in invalid_environments:
+            with self.subTest(label):
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    self.assertRaises(pydantic.ValidationError),
+                ):
+                    scrape_upload.ScrapeUploadSettings(_env_file=None)
 
     def test_settings_load_scrape_upload_metrics_port_env(self) -> None:
         with patch.dict(
@@ -1899,6 +1990,9 @@ class TestShutdown(unittest.IsolatedAsyncioTestCase):
                 scrape_upload, 'rejected_purge_loop', AsyncMock(),
             ),
             patch.object(scrape_upload, 'drain_targets_round_robin', block),
+            patch.object(scrape_upload, 'take_poll_baseline', MagicMock(
+                return_value=[],
+            )),
             patch.object(scrape_upload, 'drain_in_flight', drain),
         ):
             task: asyncio.Task = asyncio.create_task(
