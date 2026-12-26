@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 import brotli
 import redis.asyncio as aioredis
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 from watchfiles import Change, awatch
 
@@ -472,7 +472,39 @@ class ScrapeUploadSettings(YouTubeVideoAgeSettings, ScraperSettings):
             'ASSET_UPLOAD_WATCH',
             'scrape_upload_watch',
         ),
-        description='Watch directories for new files after initial drain.',
+        description=(
+            'Keep polling the directories for new files after the '
+            'initial drain.'
+        ),
+    )
+    scrape_upload_poll_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices(
+            'SCRAPE_UPLOAD_POLL_SECONDS',
+            'ASSET_UPLOAD_POLL_SECONDS',
+            'scrape_upload_poll_seconds',
+        ),
+        description=(
+            'Seconds between checks of the upload directories for new '
+            'files after the initial drain.'
+        ),
+    )
+    scrape_upload_reconcile_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices(
+            'SCRAPE_UPLOAD_RECONCILE_SECONDS',
+            'ASSET_UPLOAD_RECONCILE_SECONDS',
+            'scrape_upload_reconcile_seconds',
+        ),
+        description=(
+            'Seconds after which each upload directory is listed again '
+            'from scratch even if nothing seems to have changed; bounds '
+            'recovery from failed uploads and missed changes.'
+        ),
     )
     delete_after_upload: bool = Field(
         default=False,
@@ -631,6 +663,20 @@ class ScrapeUploadSettings(YouTubeVideoAgeSettings, ScraperSettings):
                 'SCRAPE_UPLOAD_LOG_FILE must be a regular log file path'
             )
         return value
+
+    @model_validator(mode='after')
+    def _validate_scrape_upload_reconcile_seconds(
+        self,
+    ) -> ScrapeUploadSettings:
+        if (
+            self.scrape_upload_reconcile_seconds
+            < self.scrape_upload_poll_seconds
+        ):
+            raise ValueError(
+                'SCRAPE_UPLOAD_RECONCILE_SECONDS must be >= '
+                'SCRAPE_UPLOAD_POLL_SECONDS'
+            )
+        return self
 
 
 @dataclass(frozen=True)
