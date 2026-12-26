@@ -8,13 +8,19 @@ import os
 import tempfile
 import unittest
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from scrape_exchange.bulk_upload import (
+    BulkUploadState,
+    delete_bulk_state,
+    list_bulk_states,
+    write_bulk_state,
+)
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.schema_validator import SchemaValidator
 from tests.unit._bulk_upload_fakes import FakeBulkExchange
@@ -1220,6 +1226,780 @@ class TestRunWithClient(unittest.IsolatedAsyncioTestCase):
             calls,
             ['poll_drain', 'drain_start', 'drain_end', 'aclose'],
         )
+
+
+class _PostRecording:
+    '''Records every POST attempt of a FakeBulkExchange with clock time.'''
+
+    def __init__(
+        self, fake: FakeBulkExchange, clock: _FakeClock,
+    ) -> None:
+        self.attempts: list[tuple[float, list[str], bool]] = []
+        self.successes: list[tuple[float, list[str]]] = []
+        original = fake.post
+
+        async def post(
+            batch_buf: bytes,
+            batch_records: list[tuple[str, str]],
+            config: Any,
+            client: Any,
+            fm: AssetFileManagement,
+            companions: dict[str, list[str]] | None = None,
+        ) -> tuple[str, str, Any]:
+            result: tuple[str, str, Any] = await original(
+                batch_buf, batch_records, config, client, fm, companions,
+            )
+            names: list[str] = [
+                name for _cid, name in batch_records
+            ]
+            ok: bool = result[2] is None
+            self.attempts.append((clock(), names, ok))
+            if ok:
+                self.successes.append((clock(), names))
+            return result
+
+        fake.post = post  # type: ignore[method-assign]
+
+    def posted(self, name: str) -> bool:
+        return any(name in names for _when, names in self.successes)
+
+    def success_time(self, name: str) -> float:
+        for when, names in self.successes:
+            if name in names:
+                return when
+        raise AssertionError(f'{name} was not posted successfully')
+
+
+class TestRecoveryBounds(unittest.IsolatedAsyncioTestCase):
+
+    def _fm(self, directory: str) -> AssetFileManagement:
+        return AssetFileManagement(
+            directory, prefix_rankings=_descriptor().prefix_rankings,
+        )
+
+    def _target(
+        self, fm: AssetFileManagement,
+    ) -> scrape_upload.AssetUploadTarget:
+        return scrape_upload.AssetUploadTarget(
+            descriptor=_descriptor(), fm=fm, validator=_validator(),
+        )
+
+    async def _write(
+        self, fm: AssetFileManagement, *ids: str,
+    ) -> None:
+        for asset_id in ids:
+            await fm.write_file(
+                f'asset-{asset_id}.json.br',
+                {'id': asset_id, 'url': f'https://scrape.exchange/{asset_id}'},
+            )
+
+    async def _write_orphan(
+        self, fm: AssetFileManagement, job_id: str = 'orphan1',
+    ) -> None:
+        await write_bulk_state(fm, BulkUploadState(
+            job_id=job_id, batch_id=f'batch-{job_id}',
+            schema_owner='owner', schema_version='1.0.0',
+            platform='example', entity='thing',
+            upload_filename=f'{job_id}.jsonl',
+        ))
+
+    async def _gather(
+        self, target: scrape_upload.AssetUploadTarget,
+    ) -> None:
+        tasks: set[asyncio.Task] = set(target.upload.in_flight_jobs)
+        if tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True), 1.0,
+            )
+
+    def _bump_mtime(self, directory: Path) -> None:
+        current: int = directory.stat().st_mtime_ns
+        ns: int = current + 1_000_000
+        os.utime(directory, ns=(ns, ns))
+
+    @contextlib.contextmanager
+    def _count_passes(self) -> Iterator[dict[Path, int]]:
+        counts: dict[Path, int] = {}
+        real_next = scrape_upload.StreamingListing.next_chunk
+
+        async def counting(
+            listing: scrape_upload.StreamingListing,
+        ) -> tuple[list[str], bool]:
+            chunk: list[str]
+            ended: bool
+            chunk, ended = await real_next(listing)
+            if ended:
+                path: Path = Path(listing._directory)
+                counts[path] = counts.get(path, 0) + 1
+            return chunk, ended
+
+        with patch.object(
+            scrape_upload.StreamingListing, 'next_chunk', counting,
+        ):
+            yield counts
+
+    async def _poll(
+        self,
+        *,
+        clock: _FakeClock,
+        settings: SimpleNamespace,
+        targets: list[scrape_upload.AssetUploadTarget],
+        baseline: list[scrape_upload.TargetPollState],
+        polls: int = 100,
+        on_sleep: Callable[[], None] | None = None,
+        stop: Callable[[], bool] | None = None,
+        drain_times: list[float] | None = None,
+    ) -> None:
+        iteration: int = 0
+        real_drain: Any = scrape_upload.drain_targets_round_robin
+
+        async def counting_drain(**kwargs: Any) -> None:
+            if drain_times is not None:
+                drain_times.append(clock())
+            await real_drain(**kwargs)
+
+        async def fake_sleep(seconds: float) -> None:
+            nonlocal iteration
+            if stop is not None and stop():
+                raise asyncio.CancelledError()
+            iteration += 1
+            if iteration > polls:
+                raise asyncio.CancelledError()
+            clock.advance(seconds)
+            if on_sleep is not None:
+                on_sleep()
+
+        with (
+            patch('tools.scrape_upload.monotonic', new=clock),
+            patch(
+                'tools.scrape_upload.drain_targets_round_robin',
+                new=counting_drain,
+            ),
+            patch(
+                'tools.scrape_upload.ROUND_ROBIN_POLL_SECONDS', 0.01,
+                create=True,
+            ),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await scrape_upload.poll_targets(
+                    settings=settings,
+                    targets=targets,
+                    client=object(),
+                    baseline=baseline,
+                    sleep=fake_sleep,
+                    clock=clock,
+                    stat=lambda path: path.stat(),
+                )
+            tasks: set[asyncio.Task] = scrape_upload.in_flight_tasks(targets)
+            if tasks:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True), 1.0,
+                )
+
+    async def test_failed_full_batch_post_recovers_within_reconcile(
+        self,
+    ) -> None:
+        fake: FakeBulkExchange = FakeBulkExchange()
+        clock: _FakeClock = _FakeClock(1000.0)
+        poll: float = 5.0
+        reconcile: float = 300.0
+        settings: SimpleNamespace = _poll_settings(
+            bulk_batch_size=2,
+            partial_batch_interval_seconds=300.0,
+            scrape_upload_poll_seconds=poll,
+            scrape_upload_reconcile_seconds=reconcile,
+        )
+        recorder: _PostRecording = _PostRecording(fake, clock)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            fake.patched(),
+            patch('tools.scrape_upload.monotonic', new=clock),
+        ):
+            fm: AssetFileManagement = self._fm(tmp)
+            await self._write(fm, 'a', 'b')
+            target: scrape_upload.AssetUploadTarget = self._target(fm)
+            fake.fail_posts = 1
+            await scrape_upload.drain_bulk_target_once(
+                settings=settings, target=target, client=object(),
+            )
+            await self._gather(target)
+            self.assertEqual(len(recorder.attempts), 1)
+            self.assertFalse(recorder.attempts[0][2])
+            self.assertEqual(recorder.attempts[0][0], 1000.0)
+            baseline: list[scrape_upload.TargetPollState] = (
+                scrape_upload.take_poll_baseline(
+                    [target], clock(), stat=lambda path: path.stat(),
+                )
+            )
+            await self._poll(
+                clock=clock,
+                settings=settings,
+                targets=[target],
+                baseline=baseline,
+                polls=100,
+                stop=lambda: bool(recorder.successes),
+            )
+        self.assertTrue(recorder.successes)
+        when: float = recorder.success_time('asset-a.json.br')
+        self.assertGreaterEqual(when, 1000.0 + reconcile)
+        self.assertLessEqual(when, 1000.0 + reconcile + poll)
+
+    async def test_failed_partial_post_recovers_within_partial_interval(
+        self,
+    ) -> None:
+        fake: FakeBulkExchange = FakeBulkExchange()
+        clock: _FakeClock = _FakeClock(1000.0)
+        poll: float = 5.0
+        interval: float = 300.0
+        reconcile: float = 60.0
+        round_robin: float = 0.01
+        settings: SimpleNamespace = _poll_settings(
+            bulk_batch_size=1000,
+            partial_batch_interval_seconds=interval,
+            scrape_upload_poll_seconds=poll,
+            scrape_upload_reconcile_seconds=reconcile,
+        )
+        recorder: _PostRecording = _PostRecording(fake, clock)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            fake.patched(),
+            patch('tools.scrape_upload.monotonic', new=clock),
+        ):
+            fm: AssetFileManagement = self._fm(tmp)
+            await self._write(fm, 'a')
+            target: scrape_upload.AssetUploadTarget = self._target(fm)
+            fake.fail_posts = 1
+            await scrape_upload.drain_bulk_target_once(
+                settings=settings, target=target, client=object(),
+            )
+            await self._gather(target)
+            baseline: list[scrape_upload.TargetPollState] = (
+                scrape_upload.take_poll_baseline(
+                    [target], clock(), stat=lambda path: path.stat(),
+                )
+            )
+            await self._poll(
+                clock=clock,
+                settings=settings,
+                targets=[target],
+                baseline=baseline,
+                polls=100,
+                stop=lambda: bool(recorder.successes),
+            )
+        self.assertGreaterEqual(len(recorder.attempts), 2)
+        self.assertFalse(recorder.attempts[0][2])
+        for when, _names, _ok in recorder.attempts[1:]:
+            self.assertGreaterEqual(when, 1000.0 + interval)
+        when = recorder.success_time('asset-a.json.br')
+        self.assertLessEqual(
+            when,
+            1000.0 + interval + max(poll, round_robin),
+        )
+
+    async def test_release_at_cap_does_not_relist_every_poll(
+        self,
+    ) -> None:
+        clock: _FakeClock = _FakeClock(1000.0)
+        poll: float = 5.0
+        reconcile: float = 300.0
+        polls: int = 10
+        settings: SimpleNamespace = _poll_settings(
+            max_active_bulk_jobs=1,
+            partial_batch_interval_seconds=300.0,
+            scrape_upload_poll_seconds=poll,
+            scrape_upload_reconcile_seconds=reconcile,
+        )
+        with (
+            tempfile.TemporaryDirectory() as dir_a,
+            tempfile.TemporaryDirectory() as dir_b,
+            patch('tools.scrape_upload.monotonic', new=clock),
+        ):
+            fm_a: AssetFileManagement = self._fm(dir_a)
+            fm_b: AssetFileManagement = self._fm(dir_b)
+            target_a: scrape_upload.AssetUploadTarget = self._target(fm_a)
+            target_b: scrape_upload.AssetUploadTarget = self._target(fm_b)
+            await self._write_orphan(fm_a)
+            target_a.upload.resume_retry_at = clock() + 10000.0
+            target_a.upload.files_released = True
+            baseline: list[scrape_upload.TargetPollState] = (
+                scrape_upload.take_poll_baseline(
+                    [target_a, target_b], clock(),
+                    stat=lambda path: path.stat(),
+                )
+            )
+            target_a.upload.release_count = 1
+            drains: list[float] = []
+            with self._count_passes() as passes:
+                await self._poll(
+                    clock=clock,
+                    settings=settings,
+                    targets=[target_a, target_b],
+                    baseline=baseline,
+                    polls=polls,
+                    drain_times=drains,
+                )
+            b_passes: int = passes.get(Path(dir_b), 0)
+        self.assertEqual(len(drains), 1)
+        due_reconciles: int = int(
+            polls * poll // reconcile,
+        )
+        self.assertLessEqual(b_passes, 1 + due_reconciles)
+        self.assertEqual(b_passes, 1)
+
+    async def test_partial_due_while_other_target_in_flight(self) -> None:
+        fake: FakeBulkExchange = FakeBulkExchange()
+        clock: _FakeClock = _FakeClock(1000.0)
+        poll: float = 5.0
+        interval: float = 300.0
+        settings: SimpleNamespace = _poll_settings(
+            bulk_batch_size=1000,
+            partial_batch_interval_seconds=interval,
+            max_active_bulk_jobs=2,
+            scrape_upload_poll_seconds=poll,
+            scrape_upload_reconcile_seconds=10000.0,
+        )
+        original_post = fake.post
+        original_finalize = fake.finalize
+        attempts: list[tuple[float, list[str], bool]] = []
+        b_posts: list[float] = []
+        in_finalize_at_b: list[int] = []
+        advanced: list[bool] = [False]
+
+        async def post(
+            batch_buf: bytes,
+            batch_records: list[tuple[str, str]],
+            config: Any,
+            client: Any,
+            fm: AssetFileManagement,
+            companions: dict[str, list[str]] | None = None,
+        ) -> tuple[str, str, Any]:
+            result: tuple[str, str, Any] = await original_post(
+                batch_buf, batch_records, config, client, fm, companions,
+            )
+            names: list[str] = [
+                name for _cid, name in batch_records
+            ]
+            ok: bool = result[2] is None
+            attempts.append((clock(), names, ok))
+            if ok and 'asset-b.json.br' in names:
+                b_posts.append(clock())
+                in_finalize_at_b.append(fake.in_finalize)
+                fake.release.set()
+            return result
+
+        async def finalize(
+            job_id: str,
+            batch_id: str,
+            err: Any,
+            batch_records: list[tuple[str, str]],
+            config: Any,
+            client: Any,
+            fm: AssetFileManagement,
+            companions: dict[str, list[str]] | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            names: list[str] = [
+                name for _cid, name in batch_records
+            ]
+            if 'asset-c.json.br' in names and not advanced[0]:
+                advanced[0] = True
+                clock.advance(interval - poll)
+            return await original_finalize(
+                job_id, batch_id, err, batch_records, config, client, fm,
+                companions, **kwargs,
+            )
+
+        fake.post = post  # type: ignore[method-assign]
+        fake.finalize = finalize  # type: ignore[method-assign]
+        with (
+            tempfile.TemporaryDirectory() as dir_a,
+            tempfile.TemporaryDirectory() as dir_b,
+            fake.patched(),
+            patch('tools.scrape_upload.monotonic', new=clock),
+        ):
+            fm_a: AssetFileManagement = self._fm(dir_a)
+            fm_b: AssetFileManagement = self._fm(dir_b)
+            target_a: scrape_upload.AssetUploadTarget = self._target(fm_a)
+            target_b: scrape_upload.AssetUploadTarget = self._target(fm_b)
+            await self._write(fm_b, 'a')
+            await scrape_upload.drain_bulk_target_once(
+                settings=settings, target=target_b, client=object(),
+            )
+            await self._gather(target_b)
+            await self._write(fm_b, 'b')
+            await scrape_upload.drain_bulk_target_once(
+                settings=settings, target=target_b, client=object(),
+            )
+            self.assertTrue(target_b.upload.partial_deferred)
+            self.assertEqual(target_b.upload.last_post_at, clock())
+            baseline: list[scrape_upload.TargetPollState] = (
+                scrape_upload.take_poll_baseline(
+                    [target_a, target_b], clock(),
+                    stat=lambda path: path.stat(),
+                )
+            )
+            await self._write(fm_a, 'c')
+            fake.hold_finalize = True
+            await self._poll(
+                clock=clock,
+                settings=settings,
+                targets=[target_a, target_b],
+                baseline=baseline,
+                polls=100,
+                stop=lambda: bool(b_posts),
+            )
+        self.assertEqual(len(b_posts), 1)
+        self.assertGreaterEqual(b_posts[0], 1000.0 + interval)
+        self.assertLessEqual(
+            b_posts[0],
+            1000.0 + interval + max(poll, 0.01),
+        )
+        self.assertGreaterEqual(in_finalize_at_b[0], 1)
+
+    async def test_partial_deferred_at_cap_not_busy(self) -> None:
+        clock: _FakeClock = _FakeClock(1000.0)
+        poll: float = 5.0
+        reconcile: float = 300.0
+        polls: int = 10
+        settings: SimpleNamespace = _poll_settings(
+            max_active_bulk_jobs=1,
+            partial_batch_interval_seconds=300.0,
+            scrape_upload_poll_seconds=poll,
+            scrape_upload_reconcile_seconds=reconcile,
+        )
+        with (
+            tempfile.TemporaryDirectory() as dir_a,
+            tempfile.TemporaryDirectory() as dir_b,
+            patch('tools.scrape_upload.monotonic', new=clock),
+        ):
+            fm_a: AssetFileManagement = self._fm(dir_a)
+            fm_b: AssetFileManagement = self._fm(dir_b)
+            target_a: scrape_upload.AssetUploadTarget = self._target(fm_a)
+            target_b: scrape_upload.AssetUploadTarget = self._target(fm_b)
+            await self._write_orphan(fm_a)
+            target_a.upload.resume_retry_at = clock() + 10000.0
+            target_a.upload.partial_deferred = True
+            target_a.upload.last_post_at = clock() - 400.0
+            baseline: list[scrape_upload.TargetPollState] = (
+                scrape_upload.take_poll_baseline(
+                    [target_a, target_b], clock(),
+                    stat=lambda path: path.stat(),
+                )
+            )
+            drains: list[float] = []
+            with self._count_passes() as passes:
+                await self._poll(
+                    clock=clock,
+                    settings=settings,
+                    targets=[target_a, target_b],
+                    baseline=baseline,
+                    polls=polls,
+                    drain_times=drains,
+                )
+            b_passes: int = passes.get(Path(dir_b), 0)
+        self.assertEqual(len(drains), 1)
+        self.assertFalse(target_a.upload.partial_deferred)
+        due_reconciles: int = int(
+            polls * poll // reconcile,
+        )
+        self.assertLessEqual(b_passes, 1 + due_reconciles)
+        self.assertEqual(b_passes, 1)
+
+    async def test_release_idle_with_resume_and_held_partial(
+        self,
+    ) -> None:
+        for case in ('resume', 'held_partial'):
+            with self.subTest(case=case):
+                fake: FakeBulkExchange = FakeBulkExchange()
+                clock: _FakeClock = _FakeClock(1000.0)
+                poll: float = 5.0
+                reconcile: float = 300.0
+                settings: SimpleNamespace = _poll_settings(
+                    bulk_batch_size=1000,
+                    partial_batch_interval_seconds=300.0,
+                    scrape_upload_poll_seconds=poll,
+                    scrape_upload_reconcile_seconds=reconcile,
+                )
+                task: asyncio.Task | None = None
+                try:
+                    with (
+                        tempfile.TemporaryDirectory() as tmp,
+                        fake.patched(),
+                        patch(
+                            'tools.scrape_upload.monotonic', new=clock,
+                        ),
+                    ):
+                        fm: AssetFileManagement = self._fm(tmp)
+                        target: scrape_upload.AssetUploadTarget = (
+                            self._target(fm)
+                        )
+                        if case == 'resume':
+                            task = asyncio.create_task(asyncio.sleep(60))
+                            target.upload.resume_task = task
+                        else:
+                            await self._write(fm, 'a')
+                            target.upload.last_post_at = clock()
+                        target.upload.files_released = True
+                        baseline: list[scrape_upload.TargetPollState] = (
+                            scrape_upload.take_poll_baseline(
+                                [target], clock(),
+                                stat=lambda path: path.stat(),
+                            )
+                        )
+                        target.upload.release_count = 1
+                        drains: list[float] = []
+                        await self._poll(
+                            clock=clock,
+                            settings=settings,
+                            targets=[target],
+                            baseline=baseline,
+                            polls=10,
+                            drain_times=drains,
+                        )
+                        if case == 'held_partial':
+                            self.assertTrue(
+                                target.upload.partial_deferred,
+                            )
+                        self.assertTrue(target.upload.files_released)
+                        self.assertEqual(target.upload.release_count, 1)
+                    self.assertEqual(len(drains), 1)
+                finally:
+                    if task is not None:
+                        task.cancel()
+                        with contextlib.suppress(
+                            asyncio.CancelledError,
+                        ):
+                            await task
+
+    async def test_busy_sibling_stale_target_recovers(self) -> None:
+        poll: float = 5.0
+        reconcile: float = 60.0
+        for case in ('stale', 'failed_post', 'orphan_cooldown'):
+            with self.subTest(case=case):
+                fake: FakeBulkExchange = FakeBulkExchange()
+                clock: _FakeClock = _FakeClock(1000.0)
+                recorder: _PostRecording = _PostRecording(fake, clock)
+                batch_size: int = 2 if case == 'failed_post' else 1
+                settings: SimpleNamespace = _poll_settings(
+                    bulk_batch_size=batch_size,
+                    partial_batch_interval_seconds=300.0,
+                    max_active_bulk_jobs=1,
+                    scrape_upload_poll_seconds=poll,
+                    scrape_upload_reconcile_seconds=reconcile,
+                )
+                with (
+                    tempfile.TemporaryDirectory() as dir0,
+                    tempfile.TemporaryDirectory() as dir1,
+                    fake.patched(),
+                    patch(
+                        'tools.scrape_upload.monotonic', new=clock,
+                    ),
+                ):
+                    fm0: AssetFileManagement = self._fm(dir0)
+                    fm1: AssetFileManagement = self._fm(dir1)
+                    target0: scrape_upload.AssetUploadTarget = (
+                        self._target(fm0)
+                    )
+                    target1: scrape_upload.AssetUploadTarget = (
+                        self._target(fm1)
+                    )
+                    path0: Path = Path(dir0)
+                    path1: Path = Path(dir1)
+                    if case == 'stale':
+                        before: int = path1.stat().st_mtime_ns
+                        target1.upload.listing = _StaleListing([])
+                        target1.upload.pass_ended = True
+                        target1.upload.candidate_mtime_ns = before
+                        await self._write(fm1, 'late')
+                        os.utime(path1, ns=(before, before))
+                    elif case == 'failed_post':
+                        await self._write(fm1, 'a', 'b')
+                        fake.fail_posts = 1
+                        await scrape_upload.drain_bulk_target_once(
+                            settings=settings,
+                            target=target1,
+                            client=object(),
+                        )
+                        await self._gather(target1)
+                        self.assertEqual(len(recorder.attempts), 1)
+                        self.assertFalse(recorder.attempts[0][2])
+                    else:
+                        await self._write(fm1, 'a')
+                        await self._write_orphan(fm1)
+                        target1.upload.resume_retry_at = clock() + 30.0
+                    baseline: list[scrape_upload.TargetPollState] = (
+                        scrape_upload.take_poll_baseline(
+                            [target0, target1], clock(),
+                            stat=lambda path: path.stat(),
+                        )
+                    )
+                    if case == 'failed_post':
+                        expected: str = 'asset-b.json.br'
+                    elif case == 'stale':
+                        expected = 'asset-late.json.br'
+                    else:
+                        expected = 'asset-a.json.br'
+
+                    def bump(directory: Path = path0) -> None:
+                        self._bump_mtime(directory)
+
+                    def is_posted(
+                        rec: _PostRecording = recorder,
+                        name: str = expected,
+                    ) -> bool:
+                        return rec.posted(name)
+
+                    async def resume(
+                        fm: AssetFileManagement, *args: Any,
+                        **kwargs: Any,
+                    ) -> None:
+                        del args, kwargs
+                        for state in list_bulk_states(fm):
+                            await delete_bulk_state(fm, state.job_id)
+
+                    with contextlib.ExitStack() as stack:
+                        if case == 'orphan_cooldown':
+                            stack.enter_context(patch(
+                                'tools.scrape_upload'
+                                '.resume_pending_bulk_uploads',
+                                side_effect=resume,
+                            ))
+                        await self._poll(
+                            clock=clock,
+                            settings=settings,
+                            targets=[target0, target1],
+                            baseline=baseline,
+                            polls=100,
+                            on_sleep=bump,
+                            stop=is_posted,
+                        )
+                when: float = recorder.success_time(expected)
+                self.assertLessEqual(
+                    when, 1000.0 + reconcile + poll,
+                )
+                if case == 'orphan_cooldown':
+                    self.assertGreaterEqual(when, 1000.0 + 30.0)
+                else:
+                    self.assertGreaterEqual(when, 1000.0 + reconcile)
+
+    async def test_reconcile_idle_target_one_pass(self) -> None:
+        clock: _FakeClock = _FakeClock(1000.0)
+        poll: float = 5.0
+        reconcile: float = 20.0
+        settings: SimpleNamespace = _poll_settings(
+            scrape_upload_poll_seconds=poll,
+            scrape_upload_reconcile_seconds=reconcile,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch('tools.scrape_upload.monotonic', new=clock),
+        ):
+            fm: AssetFileManagement = self._fm(tmp)
+            target: scrape_upload.AssetUploadTarget = self._target(fm)
+            baseline: list[scrape_upload.TargetPollState] = (
+                scrape_upload.take_poll_baseline(
+                    [target], clock(), stat=lambda path: path.stat(),
+                )
+            )
+            drains: list[float] = []
+            with self._count_passes() as passes:
+                await self._poll(
+                    clock=clock,
+                    settings=settings,
+                    targets=[target],
+                    baseline=baseline,
+                    polls=10,
+                    drain_times=drains,
+                )
+            target_passes: int = passes.get(Path(tmp), 0)
+        self.assertEqual(drains, [1020.0, 1040.0])
+        self.assertEqual(target_passes, 2)
+        self.assertFalse(target.upload.force_pass)
+
+    async def test_partial_batch_through_poller(self) -> None:
+        for case in ('partial', 'full'):
+            with self.subTest(case=case):
+                fake: FakeBulkExchange = FakeBulkExchange()
+                clock: _FakeClock = _FakeClock(1000.0)
+                poll: float = 5.0
+                interval: float = 300.0
+                batch_size: int = 1000 if case == 'partial' else 2
+                settings: SimpleNamespace = _poll_settings(
+                    bulk_batch_size=batch_size,
+                    partial_batch_interval_seconds=interval,
+                    scrape_upload_poll_seconds=poll,
+                    scrape_upload_reconcile_seconds=10000.0,
+                )
+                recorder: _PostRecording = _PostRecording(fake, clock)
+                with (
+                    tempfile.TemporaryDirectory() as tmp,
+                    fake.patched(),
+                    patch(
+                        'tools.scrape_upload.monotonic', new=clock,
+                    ),
+                ):
+                    fm: AssetFileManagement = self._fm(tmp)
+                    await self._write(fm, 'a')
+                    target: scrape_upload.AssetUploadTarget = (
+                        self._target(fm)
+                    )
+                    await scrape_upload.drain_bulk_target_once(
+                        settings=settings,
+                        target=target,
+                        client=object(),
+                    )
+                    await self._gather(target)
+                    self.assertEqual(len(recorder.attempts), 1)
+                    baseline: list[scrape_upload.TargetPollState] = (
+                        scrape_upload.take_poll_baseline(
+                            [target], clock(),
+                            stat=lambda path: path.stat(),
+                        )
+                    )
+                    if case == 'partial':
+                        await self._write(fm, 'b')
+                        expected: str = 'asset-b.json.br'
+                    else:
+                        await self._write(fm, 'b', 'c')
+                        expected = 'asset-c.json.br'
+
+                    def is_posted(
+                        rec: _PostRecording = recorder,
+                        name: str = expected,
+                    ) -> bool:
+                        return rec.posted(name)
+
+                    await self._poll(
+                        clock=clock,
+                        settings=settings,
+                        targets=[target],
+                        baseline=baseline,
+                        polls=100,
+                        stop=is_posted,
+                    )
+                when: float = recorder.success_time(expected)
+                self.assertEqual(len(recorder.attempts), 2)
+                names: list[str] = [
+                    name
+                    for ts, batch in recorder.successes
+                    if ts == when
+                    for name in batch
+                ]
+                if case == 'partial':
+                    self.assertGreaterEqual(
+                        when, 1000.0 + interval,
+                    )
+                    self.assertLessEqual(
+                        when, 1000.0 + interval + poll,
+                    )
+                    self.assertEqual(names, ['asset-b.json.br'])
+                else:
+                    self.assertGreaterEqual(when, 1000.0 + poll)
+                    self.assertLessEqual(when, 1000.0 + poll)
+                    self.assertEqual(
+                        set(names),
+                        {'asset-b.json.br', 'asset-c.json.br'},
+                    )
 
 
 if __name__ == '__main__':
