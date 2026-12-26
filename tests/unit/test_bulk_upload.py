@@ -25,6 +25,7 @@ import websockets.frames
 
 from prometheus_client import REGISTRY
 
+from scrape_exchange.asset_files import FileIdentity
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange import bulk_upload
 from scrape_exchange.bulk_upload import (
@@ -108,7 +109,7 @@ class TestApplyBulkResults(unittest.IsolatedAsyncioTestCase):
         )
         # index 1 (UCxyz) failed -> left; index 0 (UCabc) uploaded.
         fm.mark_uploaded.assert_awaited_once_with(
-            'channel-UCabc.json.br',
+            'channel-UCabc.json.br', expected=None,
         )
 
     async def test_incomplete_total_left_for_retry(self) -> None:
@@ -519,6 +520,10 @@ def _fake_state(job_id: str = 'abc123') -> BulkUploadState:
             ('UCxyz', 'channel-UCxyz.json.br'),
         ],
         created_at=datetime.now(UTC).isoformat(),
+        identities={
+            'channel-UCabc.json.br': FileIdentity(1, 2, 3, 4),
+            'channel-UCxyz.json.br': FileIdentity(1, 5, 6, 2**63),
+        },
     )
 
 
@@ -533,7 +538,7 @@ class TestBulkUploadStatePersistence(
     unittest.IsolatedAsyncioTestCase,
 ):
 
-    async def test_write_and_list_round_trip(self) -> None:
+    async def test_state_round_trip_keeps_identities(self) -> None:
         '''A written state file can be loaded back identically.'''
         with tempfile.TemporaryDirectory() as base:
             fm = _fake_fm(Path(base))
@@ -678,9 +683,129 @@ class TestResumePendingBulkUploads(
             )
 
             self.assertEqual(client.get.await_count, 2)
-            fm.mark_uploaded.assert_any_await('channel-UCabc.json.br')
-            fm.mark_uploaded.assert_any_await('channel-UCxyz.json.br')
+            fm.mark_uploaded.assert_any_await(
+                'channel-UCabc.json.br',
+                expected=FileIdentity(1, 2, 3, 4),
+            )
+            fm.mark_uploaded.assert_any_await(
+                'channel-UCxyz.json.br',
+                expected=FileIdentity(1, 5, 6, 2**63),
+            )
             self.assertEqual(list_bulk_states(fm), [])
+
+    async def test_resume_of_old_state_releases_files(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            fm: AssetFileManagement = AssetFileManagement(base)
+            names: list[str] = [
+                'channel-UCabc.json.br', 'channel-UCxyz.json.br',
+            ]
+            for name in names:
+                await fm.write_file(name, {'v': 1})
+            data: dict = _fake_state('old').to_dict()
+            del data['identities']
+            path: Path = Path(base) / BULK_STATE_DIR_NAME / 'old.json'
+            path.parent.mkdir()
+            path.write_bytes(orjson.dumps(data))
+            client = MagicMock()
+            client.get = AsyncMock()
+
+            await resume_pending_bulk_uploads(
+                fm, client, 'http://test', max_age=_MAX_AGE,
+            )
+
+            client.get.assert_not_called()
+            self.assertFalse(path.exists())
+            self.assertCountEqual(fm.list_base(suffix='.json.br'), names)
+
+    async def test_resume_uses_stored_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            fm: AssetFileManagement = AssetFileManagement(base)
+            names: list[str] = [
+                'tiktok-creator-alex.json.br',
+                'tiktok-creator-bo.json.br',
+            ]
+            state: BulkUploadState = _fake_state('tt')
+            state.platform, state.entity = 'tiktok', 'creator'
+            state.batch_records = [
+                ('MS4alex', names[0]), ('MS4bo', names[1]),
+            ]
+            state.identities = {
+                name: await fm.write_file(name, {'v': 1})
+                for name in names
+            }
+            await write_bulk_state(fm, state)
+            client = MagicMock()
+            client.get = AsyncMock(side_effect=[
+                _resp(200, {'status': 'completed'}),
+                _resp(200, {
+                    'total': 2, 'succeeded': 1, 'failed': 1,
+                    'duplicate': 0,
+                    'results': [{
+                        'platform_content_id': 'MS4bo',
+                        'status': 'failed', 'retryable': False,
+                        'error_class': 'MALFORMED_RECORD',
+                    }],
+                }),
+            ])
+
+            await resume_pending_bulk_uploads(
+                fm, client, 'http://test', max_age=_MAX_AGE,
+            )
+
+            self.assertEqual(fm.list_uploaded(), [names[0]])
+            self.assertTrue((fm.rejected_dir / names[1]).exists())
+            self.assertEqual(list_bulk_states(fm), [])
+
+    async def test_replaced_file_stays_pending_after_restart(
+        self,
+    ) -> None:
+        primary: str = 'channel-rss-UC1.json.br'
+        companion: str = 'channel-UC1.json.br'
+        replaced: str
+        for replaced in (primary, companion):
+            with (
+                self.subTest(replaced=replaced),
+                tempfile.TemporaryDirectory() as base,
+            ):
+                fm: AssetFileManagement = AssetFileManagement(base)
+                identities: dict[str, FileIdentity] = {
+                    name: await fm.write_file(name, {'v': 'old'})
+                    for name in (companion, primary)
+                }
+                response: MagicMock = _resp(201, {'job_id': 'job'})
+                client = MagicMock()
+                client.post = AsyncMock(return_value=response)
+                await bulk_upload.post_bulk_batch(
+                    b'{}', [('UC1', primary)], schema_owner='boinko',
+                    schema_version='0.0.2', platform='youtube',
+                    entity='channel', exchange_url='http://test',
+                    client=client, fm=fm, filename_prefix='channels',
+                    companions={primary: [companion]},
+                    identities=identities,
+                )
+                await fm.write_file(replaced, {'v': 'newer'})
+                client.get = AsyncMock(side_effect=[
+                    _resp(200, {'status': 'completed'}),
+                    _resp(200, {
+                        'total': 1, 'succeeded': 1, 'failed': 0,
+                        'duplicate': 0, 'results': [],
+                    }),
+                ])
+                restarted: AssetFileManagement = AssetFileManagement(base)
+
+                await resume_pending_bulk_uploads(
+                    restarted, client, 'http://test', max_age=_MAX_AGE,
+                )
+
+                self.assertEqual(
+                    restarted.list_base(suffix='.json.br'), [replaced],
+                )
+                self.assertEqual(
+                    await restarted.read_file(replaced), {'v': 'newer'},
+                )
+                self.assertEqual(restarted.list_uploaded(), [
+                    companion if replaced == primary else primary,
+                ])
 
     async def test_non_200_non_404_leaves_state(self) -> None:
         '''Server-side hiccups → state file kept for next start.'''
@@ -739,6 +864,96 @@ class TestResumePendingBulkUploads(
 
             touch.assert_called()
             self.assertEqual(len(list_bulk_states(fm)), 1)
+
+
+class ReplacedFileTest(unittest.IsolatedAsyncioTestCase):
+    '''A file written after its batch was built was never uploaded.'''
+
+    PRIMARY: str = 'channel-rss-UC1.json.br'
+    COMPANION: str = 'channel-UC1.json.br'
+
+    def setUp(self) -> None:
+        tmp: tempfile.TemporaryDirectory = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.fm: AssetFileManagement = AssetFileManagement(tmp.name)
+
+    async def _write(self) -> dict[str, FileIdentity]:
+        return {
+            name: await self.fm.write_file(name, {'v': 'old'})
+            for name in (self.COMPANION, self.PRIMARY)
+        }
+
+    async def _apply(
+        self, identities: dict[str, FileIdentity],
+        failures: list[dict] | None = None,
+    ) -> tuple[int, int, int, set[str]]:
+        failed: int = len(failures or [])
+        return await apply_bulk_results(
+            [('UC1', self.PRIMARY)],
+            BulkResults(
+                total=1, succeeded=1 - failed, failed=failed,
+                duplicate=0, failures=failures or [],
+            ),
+            self.fm, 'b', 'j', platform='youtube', entity='channel',
+            companions={self.PRIMARY: [self.COMPANION]},
+            identities=identities,
+        )
+
+    @staticmethod
+    def _conflicts() -> float:
+        return REGISTRY.get_sample_value('asset_file_conflicts_total', {
+            'platform': 'youtube', 'entity': 'channel', 'stage': 'result',
+        }) or 0.0
+
+    async def test_replaced_file_stays_pending_after_success(
+        self,
+    ) -> None:
+        replaced: str
+        for replaced in (self.PRIMARY, self.COMPANION):
+            with self.subTest(replaced=replaced):
+                identities: dict[str, FileIdentity] = await self._write()
+                await self.fm.write_file(replaced, {'v': 'newer'})
+                before: float = self._conflicts()
+                self.assertEqual(
+                    await self._apply(identities), (1, 0, 0, {'UC1'}),
+                )
+                self.assertEqual(
+                    self.fm.list_base(suffix='.json.br'), [replaced],
+                )
+                self.assertEqual(
+                    await self.fm.read_file(replaced), {'v': 'newer'},
+                )
+                self.assertEqual(self._conflicts() - before, 1)
+
+    async def test_vanished_file_counts_as_success(self) -> None:
+        identities: dict[str, FileIdentity] = await self._write()
+        await self.fm.delete(self.PRIMARY)
+        self.assertEqual(
+            await self._apply(identities), (1, 0, 0, {'UC1'}),
+        )
+
+    async def test_file_without_identity_is_left_in_place(self) -> None:
+        identities: dict[str, FileIdentity] = await self._write()
+        del identities[self.COMPANION]
+        with self.assertLogs(level='WARNING'):
+            await self._apply(identities)
+        self.assertEqual(
+            self.fm.list_base(suffix='.json.br'), [self.COMPANION],
+        )
+
+    async def test_replaced_file_stays_pending_after_rejection(
+        self,
+    ) -> None:
+        identities: dict[str, FileIdentity] = await self._write()
+        await self.fm.write_file(self.PRIMARY, {'v': 'newer'})
+        await self._apply(identities, [{
+            'platform_content_id': 'UC1', 'status': 'failed',
+            'retryable': False, 'error_class': 'MALFORMED_RECORD',
+        }])
+        self.assertEqual(
+            await self.fm.read_file(self.PRIMARY), {'v': 'newer'},
+        )
+        self.assertEqual(list(self.fm.rejected_dir.iterdir()), [])
 
 
 class RejectedRecordsTest(unittest.IsolatedAsyncioTestCase):

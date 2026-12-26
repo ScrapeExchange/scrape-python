@@ -10,17 +10,13 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
 
+from scrape_exchange.asset_files import FileIdentity
 from scrape_exchange.bulk_upload import (
     BulkResults,
     BulkUploadState,
     apply_bulk_results,
-    list_bulk_states,
-    resume_pending_bulk_uploads,
-    write_bulk_state,
 )
 from scrape_exchange.file_management import (
     CHANNEL_FILE_PREFIX,
@@ -40,7 +36,9 @@ class _StubFM:
     def __init__(self) -> None:
         self.uploaded: list[str] = []
 
-    async def mark_uploaded(self, filename: str) -> None:
+    async def mark_uploaded(
+        self, filename: str, *, expected: FileIdentity | None = None,
+    ) -> None:
         self.uploaded.append(filename)
 
 
@@ -68,15 +66,6 @@ class TestChannelContentId(unittest.TestCase):
         self.assertEqual(
             _channel_descriptor().prefix_rankings,
             {'channel': [CHANNEL_FILE_PREFIX]},
-        )
-
-    def test_bulk_id_from_filename_is_canonical(self) -> None:
-        context = MagicMock()
-        context.descriptor = _channel_descriptor()
-        kwargs = scrape_upload.AssetProcessor().bulk_kwargs(context)
-        self.assertEqual(
-            kwargs['id_from_filename']('channel-rss-UCabc.json.br'),
-            'UCabc',
         )
 
 
@@ -133,61 +122,6 @@ class TestRssFailureReconcile(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((success, failed, missing), (0, 0, 3))
         self.assertEqual(fm.uploaded, [])
-
-
-def _resp(status_code: int, body: dict | None = None) -> MagicMock:
-    r = MagicMock()
-    r.status_code = status_code
-    r.json = MagicMock(return_value=body or {})
-    r.text = ''
-    return r
-
-
-class TestResumeRewritesLegacyKeys(unittest.IsolatedAsyncioTestCase):
-
-    async def test_resume_matches_failure_on_legacy_rss_key(
-        self,
-    ) -> None:
-        '''State written before the fix keys RSS files as rss-<id>;
-        resume re-derives the keys so the failure still matches.'''
-        descriptor = _channel_descriptor()
-        with tempfile.TemporaryDirectory() as base:
-            fm = MagicMock()
-            fm.base_dir = Path(base)
-            fm.mark_uploaded = AsyncMock()
-            await write_bulk_state(fm, BulkUploadState(
-                job_id='legacy', batch_id='b', schema_owner='boinko',
-                schema_version='0.0.2', platform='youtube',
-                entity='channel', upload_filename='channels-legacy.jsonl',
-                batch_records=[
-                    ('rss-UC1', 'channel-rss-UC1.json.br'),
-                    ('rss-UC2', 'channel-rss-UC2.json.br'),
-                ],
-                created_at=datetime.now(UTC).isoformat(),
-            ))
-            client = MagicMock()
-            client.get = AsyncMock(side_effect=[
-                _resp(200, {'status': 'completed'}),
-                _resp(200, {
-                    'total': 2, 'succeeded': 1, 'failed': 1,
-                    'duplicate': 0,
-                    'results': [{'platform_content_id': 'UC2',
-                                 'status': 'failed'}],
-                }),
-            ])
-
-            await resume_pending_bulk_uploads(
-                fm, client, 'http://test',
-                max_age=timedelta(hours=3),
-                id_from_filename=lambda f: (
-                    scrape_upload.content_id_from_filename(f, descriptor)
-                ),
-            )
-
-            fm.mark_uploaded.assert_awaited_once_with(
-                'channel-rss-UC1.json.br',
-            )
-            self.assertEqual(list_bulk_states(fm), [])
 
 
 class TestCompanionsReconcile(unittest.IsolatedAsyncioTestCase):

@@ -20,11 +20,13 @@ from typing import Any, Awaitable, Callable, Self, TYPE_CHECKING
 from httpx2 import AsyncClient, Limits, Response, URL
 from prometheus_client import Counter, Gauge, Histogram
 
+from scrape_exchange.asset_files import FileIdentity, FileReplacedError
 from scrape_exchange.scrape_exchange_rate_limiter import (
     ScrapeExchangeCallType,
     ScrapeExchangeRateLimiter,
     DEFAULT_429_PENALTY_SECONDS,
 )
+from scrape_exchange.scraper_metrics import METRIC_ASSET_FILE_CONFLICTS
 from scrape_exchange.worker_id import get_worker_id
 
 if TYPE_CHECKING:
@@ -162,6 +164,8 @@ class _UploadJob:
     json: dict[str, Any]
     file_manager: 'AssetFileManagement | None' = None
     filename: str | None = None
+    # The file that json was read from, None for whatever is there.
+    identity: FileIdentity | None = None
     platform: str = 'unknown'
     entity: str = 'unknown'
     log_extra: dict[str, Any] = field(default_factory=dict)
@@ -750,6 +754,7 @@ class ExchangeClient(AsyncClient):
         json: dict[str, Any],
         file_manager: 'AssetFileManagement | None' = None,
         filename: str | None = None,
+        identity: FileIdentity | None = None,
         platform: str = 'unknown',
         entity: str = 'unknown',
         log_extra: dict[str, Any] | None = None,
@@ -778,6 +783,8 @@ class ExchangeClient(AsyncClient):
             file whose successful upload should be marked.
         :param filename: Bare filename (relative to ``base_dir``) to
             mark as uploaded on success.
+        :param identity: Only mark this file. A file that replaced it
+            stays in ``base_dir``, and the upload is still a success.
         :param platform: Platform label for background upload metrics.
         :param entity: Entity label for background upload metrics.
         :param log_extra: Additional structured fields to attach to
@@ -796,6 +803,7 @@ class ExchangeClient(AsyncClient):
             json=json,
             file_manager=file_manager,
             filename=filename,
+            identity=identity,
             platform=platform,
             entity=entity,
             log_extra=dict(log_extra or {}),
@@ -962,7 +970,24 @@ class ExchangeClient(AsyncClient):
             if (job.file_manager is not None
                     and job.filename is not None):
                 try:
-                    await job.file_manager.mark_uploaded(job.filename)
+                    await job.file_manager.mark_uploaded(
+                        job.filename, expected=job.identity,
+                    )
+                except (FileReplacedError, FileNotFoundError) as exc:
+                    if isinstance(exc, FileReplacedError):
+                        METRIC_ASSET_FILE_CONFLICTS.labels(
+                            platform=job.platform, entity=job.entity,
+                            stage='result',
+                        ).inc()
+                    _LOGGER.info(
+                        'Uploaded file was replaced or removed in the '
+                        'meantime',
+                        extra={
+                            'filename': job.filename,
+                            'error': str(exc),
+                            **job.log_extra,
+                        },
+                    )
                 except OSError as exc:
                     METRIC_BACKGROUND_UPLOADS.labels(
                         platform=job.platform,

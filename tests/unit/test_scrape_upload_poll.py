@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from scrape_exchange.asset_files import FileIdentity
 from scrape_exchange.bulk_upload import (
     BulkUploadState,
     delete_bulk_state,
@@ -1245,9 +1246,11 @@ class _PostRecording:
             client: Any,
             fm: AssetFileManagement,
             companions: dict[str, list[str]] | None = None,
+            identities: dict[str, FileIdentity] | None = None,
         ) -> tuple[str, str, Any]:
             result: tuple[str, str, Any] = await original(
                 batch_buf, batch_records, config, client, fm, companions,
+                identities,
             )
             names: list[str] = [
                 name for _cid, name in batch_records
@@ -1572,9 +1575,11 @@ class TestRecoveryBounds(unittest.IsolatedAsyncioTestCase):
             client: Any,
             fm: AssetFileManagement,
             companions: dict[str, list[str]] | None = None,
+            identities: dict[str, FileIdentity] | None = None,
         ) -> tuple[str, str, Any]:
             result: tuple[str, str, Any] = await original_post(
                 batch_buf, batch_records, config, client, fm, companions,
+                identities,
             )
             names: list[str] = [
                 name for _cid, name in batch_records

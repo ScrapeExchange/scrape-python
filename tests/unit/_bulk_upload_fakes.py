@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from typing import Any
 from unittest.mock import patch
 
+from scrape_exchange.asset_files import FileIdentity
 from scrape_exchange.bulk_upload import (
     BulkBatchOutcome,
     BulkUploadState,
@@ -36,6 +37,7 @@ class FakeBulkExchange:
     def __init__(self, *, hold_finalize: bool = False) -> None:
         self.posts: list[tuple[Any, bytes, list[tuple[str, str]]]] = []
         self.post_companions: list[dict[str, list[str]]] = []
+        self.post_identities: list[dict[str, FileIdentity]] = []
         self.finalized: list[str] = []
         self.hold_finalize: bool = hold_finalize
         self.release: asyncio.Event = asyncio.Event()
@@ -52,9 +54,11 @@ class FakeBulkExchange:
         self, batch_buf: bytes, batch_records: list[tuple[str, str]],
         config: Any, client: Any, fm: AssetFileManagement,
         companions: dict[str, list[str]] | None = None,
+        identities: dict[str, FileIdentity] | None = None,
     ) -> tuple[str, str, BulkBatchOutcome | None]:
         del client
         self.post_companions.append(dict(companions or {}))
+        self.post_identities.append(dict(identities or {}))
         if self.post_error is not None:
             raise self.post_error
         self.posts.append((config, batch_buf, list(batch_records)))
@@ -77,6 +81,7 @@ class FakeBulkExchange:
                 upload_filename=f'{job_id}.jsonl',
                 batch_records=list(batch_records),
                 companions=dict(companions or {}),
+                identities=dict(identities or {}),
             ))
         return job_id, f'batch{number}', None
 

@@ -111,6 +111,7 @@ async def post_prepared_bulk_batch(
     client: ExchangeClient,
     fm: AssetFileManagement,
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
 ) -> tuple[str, str, BulkBatchOutcome | None]:
     '''POST one prepared batch (see :func:`post_bulk_batch`) using the
     schema identity and URL in *config*. Returns ``(job_id, batch_id,
@@ -127,6 +128,7 @@ async def post_prepared_bulk_batch(
         fm=fm,
         filename_prefix=config.filename_prefix,
         companions=companions,
+        identities=identities,
     )
 
 
@@ -140,8 +142,8 @@ async def finalize_prepared_bulk_batch(
     fm: AssetFileManagement,
     *,
     exchange_set: Any | None = None,
-    id_from_filename: Callable[[str], str] | None = None,
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
 ) -> BulkBatchOutcome:
     '''Wait for *job_id*, fetch and apply its results (see
     :func:`finalize_bulk_batch`) using *config*'s URL and timeout.
@@ -158,10 +160,10 @@ async def finalize_prepared_bulk_batch(
         fm=fm,
         progress_timeout_seconds=config.progress_timeout_seconds,
         exchange_set=exchange_set,
-        id_from_filename=id_from_filename,
         platform=config.platform,
         entity=config.entity,
         companions=companions,
+        identities=identities,
     )
 
 

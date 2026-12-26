@@ -34,7 +34,6 @@ class TestChannelIdNamingE2E(unittest.IsolatedAsyncioTestCase):
             }],
             fm=fm, batch_id='b', job_id='j',
             exchange_set=ex,
-            id_from_filename=_channel_id_from_filename,
         )
         membership = await ex.contains_many([cid])
         self.assertTrue(membership[cid])

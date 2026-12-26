@@ -802,13 +802,8 @@ class AssetProcessor:
         self,
         context: AssetProcessingContext,
     ) -> dict[str, Any]:
-        return {
-            'id_from_filename': (
-                lambda filename: content_id_from_filename(
-                    filename, context.descriptor,
-                )
-            ),
-        }
+        del context
+        return {}
 
     def background_kwargs(
         self,
@@ -1997,6 +1992,7 @@ async def _finalize_in_background(
     batch_id: str,
     batch_records: list[tuple[str, str]],
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
 ) -> None:
     '''Wait for one POSTed job, apply its results and emit metrics.
     Always frees its files, even on error or cancellation.'''
@@ -2014,6 +2010,7 @@ async def _finalize_in_background(
             client=client,
             fm=target.fm,
             companions=companions,
+            identities=identities,
             **processor.bulk_kwargs(context),
         )
         await _emit_batch_outcome(
@@ -2072,6 +2069,7 @@ async def _post_batch(
     batch_buf: bytearray,
     batch_records: list[tuple[str, str]],
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
 ) -> int:
     '''POST one batch and hand its finalize to a background task.
     Returns the number of records POSTed; 0 for an empty batch or a
@@ -2092,6 +2090,7 @@ async def _post_batch(
         client=client,
         fm=target.fm,
         companions=companions,
+        identities=identities,
     )
     # Also after a failed POST, so a failing API is not sent a small
     # batch on every drain.
@@ -2112,6 +2111,7 @@ async def _post_batch(
         batch_id=batch_id,
         batch_records=list(batch_records),
         companions=companions,
+        identities=identities,
     ))
     target.upload.in_flight_jobs.add(task)
     target.upload.in_flight_job_ids[task] = job_id
@@ -2328,15 +2328,22 @@ def partial_batch_due(
 @dataclass
 class _BatchSlot:
     '''One record of a batch being built: every file for its content
-    id as ``(mtime, filename, record)``, oldest first, and the NDJSON
-    line of their merged record.'''
-    files: list[tuple[float, str, dict[str, Any]]]
+    id, oldest first, and the NDJSON line of their merged record.'''
+    content_id: str
+    files: list[PreparedAsset]
     line: bytes
 
     @property
     def primary(self) -> str:
         '''The newest file: the one the batch records name.'''
-        return self.files[-1][1]
+        return self.files[-1].filename
+
+
+def _oldest_first(files: list[PreparedAsset]) -> list[PreparedAsset]:
+    '''Sort by scrape time if every file has one, else by mtime.'''
+    if all(asset.scraped_at is not None for asset in files):
+        return sorted(files, key=lambda a: (a.scraped_at, a.filename))
+    return sorted(files, key=lambda a: (a.identity.mtime_ns, a.filename))
 
 
 class _BatchBuilder:
@@ -2349,95 +2356,102 @@ class _BatchBuilder:
     oldest file first, so where files disagree the newest value wins.
     The newest file is the batch record; the others are its
     companions, marked uploaded with it.
+
+    A file whose record has no content id gets a record of its own:
+    nothing says that it belongs to the same account as another file.
+    The API reports its failure by position.
     '''
 
-    def __init__(self, fm: AssetFileManagement) -> None:
-        self.fm: AssetFileManagement = fm
-        self.slots: dict[str, _BatchSlot] = {}
+    def __init__(self) -> None:
+        # By content id, or by filename for a record without one.
+        self.slots: dict[tuple[str, str], _BatchSlot] = {}
         self.size: int = 0
 
-    def _mtime(self, filename: str) -> float:
-        try:
-            return (self.fm.base_dir / filename).stat().st_mtime
-        except OSError:
-            return 0.0
+    def _slot(self, asset: PreparedAsset) -> _BatchSlot | None:
+        return self.slots.get(self._key(asset))
 
+    @staticmethod
+    def _key(asset: PreparedAsset) -> tuple[str, str]:
+        if asset.content_id:
+            return asset.content_id, ''
+        return '', asset.filename
+
+    @staticmethod
     def _merged(
-        self, slot: _BatchSlot, filename: str, record: dict[str, Any],
-    ) -> tuple[list[tuple[float, str, dict[str, Any]]], bytes]:
-        files: list[tuple[float, str, dict[str, Any]]] = sorted(
-            slot.files + [(self._mtime(filename), filename, record)],
-            key=lambda item: (item[0], item[1]),
-        )
+        slot: _BatchSlot, asset: PreparedAsset,
+    ) -> tuple[list[PreparedAsset], bytes]:
+        files: list[PreparedAsset] = _oldest_first([*slot.files, asset])
         merged: dict[str, Any] = {}
-        for _mtime, _name, data in files:
-            merged.update(data)
+        file: PreparedAsset
+        for file in files:
+            merged.update(file.record)
         return files, ndjson_line(merged)
 
     def fits(
-        self, content_id: str, filename: str, line: bytes,
-        record: dict[str, Any], *, max_records: int, max_bytes: int,
+        self, asset: PreparedAsset, *, max_records: int, max_bytes: int,
     ) -> bool:
         '''Whether adding this file keeps the batch within its caps.
         An empty batch always takes it.'''
         if not self.slots:
             return True
-        slot: _BatchSlot | None = self.slots.get(content_id)
+        slot: _BatchSlot | None = self._slot(asset)
         if slot is None:
             return (
                 len(self.slots) < max_records
-                and self.size + len(line) <= max_bytes
+                and self.size + len(asset.line) <= max_bytes
             )
-        if any(name == filename for _m, name, _r in slot.files):
+        if any(file.filename == asset.filename for file in slot.files):
             return True
-        _files, merged = self._merged(slot, filename, record)
+        _files, merged = self._merged(slot, asset)
         return self.size - len(slot.line) + len(merged) <= max_bytes
 
-    def add(
-        self, content_id: str, filename: str, line: bytes,
-        record: dict[str, Any],
-    ) -> None:
-        slot: _BatchSlot | None = self.slots.get(content_id)
+    def add(self, asset: PreparedAsset) -> None:
+        slot: _BatchSlot | None = self._slot(asset)
         if slot is None:
-            self.slots[content_id] = _BatchSlot(
-                files=[(self._mtime(filename), filename, record)],
-                line=line,
+            self.slots[self._key(asset)] = _BatchSlot(
+                content_id=asset.content_id, files=[asset],
+                line=asset.line,
             )
-            self.size += len(line)
+            self.size += len(asset.line)
             return
-        if any(name == filename for _m, name, _r in slot.files):
+        if any(file.filename == asset.filename for file in slot.files):
             return
-        files: list[tuple[float, str, dict[str, Any]]]
+        files: list[PreparedAsset]
         merged: bytes
-        files, merged = self._merged(slot, filename, record)
+        files, merged = self._merged(slot, asset)
         logging.debug(
             'Merging asset files with the same content id',
             extra={
-                'content_id': content_id,
-                'filenames': [name for _m, name, _r in files],
+                'content_id': asset.content_id,
+                'filenames': [file.filename for file in files],
             },
         )
         self.size += len(merged) - len(slot.line)
         slot.files = files
         slot.line = merged
 
-    def build(
-        self,
-    ) -> tuple[bytearray, list[tuple[str, str]], dict[str, list[str]]]:
-        '''Return ``(batch_buf, batch_records, companions)``.'''
+    def build(self) -> tuple[
+        bytearray, list[tuple[str, str]], dict[str, list[str]],
+        dict[str, FileIdentity],
+    ]:
+        '''Return ``(batch_buf, batch_records, companions,
+        identities)``.'''
         batch_buf: bytearray = bytearray()
         batch_records: list[tuple[str, str]] = []
         companions: dict[str, list[str]] = {}
-        content_id: str
+        identities: dict[str, FileIdentity] = {}
         slot: _BatchSlot
-        for content_id, slot in self.slots.items():
+        for slot in self.slots.values():
             batch_buf.extend(slot.line)
-            batch_records.append((content_id, slot.primary))
+            batch_records.append((slot.content_id, slot.primary))
             if len(slot.files) > 1:
                 companions[slot.primary] = [
-                    name for _m, name, _r in slot.files[:-1]
+                    file.filename for file in slot.files[:-1]
                 ]
-        return batch_buf, batch_records, companions
+            identities.update(
+                (file.filename, file.identity) for file in slot.files
+            )
+        return batch_buf, batch_records, companions, identities
 
 
 def consume_force_pass(upload: TargetUploadState) -> bool:
@@ -2497,7 +2511,7 @@ async def drain_bulk_target_once(
     processor: AssetProcessor
     processor, _context = _processing(settings, target, client)
     concurrency: int = max(settings.scrape_upload_concurrency, 1)
-    batch: _BatchBuilder = _BatchBuilder(target.fm)
+    batch: _BatchBuilder = _BatchBuilder()
     # A pass can end right after earlier turns consumed its names, while
     # a finalize released files back to the directory (e.g. after it
     # failed). Then try one fresh pass before reporting "nothing to
@@ -2537,30 +2551,23 @@ async def drain_bulk_target_once(
         for index, entry in enumerate(prepared):
             if entry is None:
                 continue
-            filename: str = entry.filename
-            line: bytes = entry.line
-            record: dict[str, Any] = entry.record
-            content_id: str = (
-                entry.content_id
-                or content_id_from_filename(filename, target.descriptor)
-            )
-            if len(line) > settings.bulk_max_batch_bytes:
+            if len(entry.line) > settings.bulk_max_batch_bytes:
                 logging.warning(
                     'Asset record exceeds bulk-batch byte cap',
                     extra={
-                        'filename': filename,
-                        'content_id': content_id,
-                        'record_bytes': len(line),
+                        'filename': entry.filename,
+                        'content_id': entry.content_id,
+                        'record_bytes': len(entry.line),
                         'max_bytes': settings.bulk_max_batch_bytes,
                     },
                 )
                 continue
             if batch.fits(
-                content_id, filename, line, record,
+                entry,
                 max_records=settings.bulk_batch_size,
                 max_bytes=settings.bulk_max_batch_bytes,
             ):
-                batch.add(content_id, filename, line, record)
+                batch.add(entry)
                 continue
             # Batch full: this name and the rest of the chunk go
             # back to the front of the queue for the next turn.
@@ -2586,11 +2593,12 @@ async def _post_built_batch(
     batch_buf: bytearray
     batch_records: list[tuple[str, str]]
     companions: dict[str, list[str]]
-    batch_buf, batch_records, companions = batch.build()
+    identities: dict[str, FileIdentity]
+    batch_buf, batch_records, companions, identities = batch.build()
     return await _post_batch(
         settings=settings, target=target, client=client,
         batch_buf=batch_buf, batch_records=batch_records,
-        companions=companions,
+        companions=companions, identities=identities,
     )
 
 
@@ -2745,6 +2753,7 @@ async def enqueue_background_asset(
     content_id: str,
     source_filename: str,
     record: dict[str, Any],
+    identity: FileIdentity,
 ) -> bool:
     descriptor: AssetDescriptor = target.descriptor
     processor: AssetProcessor = (
@@ -2770,6 +2779,7 @@ async def enqueue_background_asset(
         },
         file_manager=fm,
         filename=source_filename,
+        identity=identity,
         platform=descriptor.platform,
         entity=descriptor.entity,
         log_extra={
@@ -2851,6 +2861,7 @@ async def drain_background_target_once(
                 content_id=entry.content_id,
                 source_filename=entry.filename,
                 record=entry.record,
+                identity=entry.identity,
             ):
                 accepted_count += 1
                 if queued_files is not None:

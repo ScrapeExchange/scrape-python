@@ -103,7 +103,8 @@ class TestTwitchUpload(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(fake.posts), 1)
                     config, batch_buf, records = fake.posts[0]
                     self.assertEqual(json.loads(batch_buf), record)
-                    self.assertEqual(records, [('example', filename)])
+                    # The username is not an id.
+                    self.assertEqual(records, [('', filename)])
                     self.assertEqual(config.platform, 'twitch')
                     self.assertEqual(config.schema_owner, 'drand')
                     self.assertTrue(

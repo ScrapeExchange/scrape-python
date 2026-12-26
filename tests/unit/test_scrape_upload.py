@@ -32,7 +32,7 @@ from scrape_exchange.bulk_upload import (
     list_bulk_states,
     write_bulk_state,
 )
-from scrape_exchange.asset_files import install_asset
+from scrape_exchange.asset_files import FileIdentity, install_asset
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.schema_validator import SchemaValidator
 from scrape_exchange.youtube.youtube_channel import YouTubeChannel
@@ -1365,6 +1365,141 @@ class TestPreparedAsset(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_conflicts('prepare'), before)
 
 
+    async def _build(
+        self, target: scrape_upload.AssetUploadTarget,
+        files: dict[str, dict[str, Any]],
+    ) -> tuple[list[dict], list[tuple[str, str]], dict, dict]:
+        batch: scrape_upload._BatchBuilder = scrape_upload._BatchBuilder()
+        expected: dict[str, FileIdentity] = {}
+        name: str
+        data: dict[str, Any]
+        for name, data in files.items():
+            mtime: int | None = data.pop('mtime', None)
+            await target.fm.write_file(name, data)
+            if mtime is not None:
+                os.utime(self.root / name, (mtime, mtime))
+        for name in files:
+            asset = await self._prepare(target, name)
+            self.assertIsNotNone(asset)
+            self.assertTrue(
+                batch.fits(asset, max_records=10, max_bytes=10**6),
+            )
+            batch.add(asset)
+            expected[name] = asset.identity
+        buf, records, companions, identities = batch.build()
+        self.assertEqual(identities, expected)
+        self.assertEqual(batch.size, len(buf))
+        lines: list[dict] = [json.loads(x) for x in buf.splitlines()]
+        return lines, records, companions, identities
+
+    async def test_records_without_id_are_not_merged(self) -> None:
+        by_name: str = 'instagram-creator-123.json.br'
+        by_id: str = 'instagram-creatorid-123.json.br'
+        ids: tuple[str | None, str | None]
+        for ids in ((None, '123'), ('123', None), (None, None)):
+            with self.subTest(ids=ids):
+                lines, records, companions, _ = await self._build(
+                    self._target('instagram', 'creator'), {
+                        by_name: _instagram_record(user_id=ids[0]),
+                        by_id: _instagram_record(user_id=ids[1]),
+                    },
+                )
+                self.assertEqual(records, [
+                    (ids[0] or '', by_name), (ids[1] or '', by_id),
+                ])
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(companions, {})
+
+    async def test_merge_prefers_newest_scrape_over_mtime(self) -> None:
+        lines, records, companions, _ = await self._build(
+            self._youtube_target('channel'), {
+                'channel-UCabc.json.br': _youtube_record('channel') | {
+                    'title': 'older',
+                    'scraped_timestamp': '2026-01-01T00:00:00Z',
+                    'mtime': 2000,
+                },
+                'channel-rss-UCabc.json.br': _youtube_record('channel') | {
+                    'title': 'newer',
+                    'scraped_timestamp': '2026-01-01T01:30:00+01:00',
+                    'mtime': 1000,
+                },
+            },
+        )
+        self.assertEqual([line['title'] for line in lines], ['newer'])
+        self.assertEqual(records, [('UCabc', 'channel-rss-UCabc.json.br')])
+        self.assertEqual(companions, {
+            'channel-rss-UCabc.json.br': ['channel-UCabc.json.br'],
+        })
+
+    async def test_merge_uses_mtime_if_a_timestamp_is_missing(
+        self,
+    ) -> None:
+        lines, _, _, _ = await self._build(
+            self._youtube_target('channel'), {
+                'channel-UCabc.json.br': _youtube_record('channel') | {
+                    'title': 'newer file', 'scraped_timestamp': None,
+                    'mtime': 2000,
+                },
+                'channel-rss-UCabc.json.br': _youtube_record('channel') | {
+                    'title': 'older file', 'mtime': 1000,
+                },
+            },
+        )
+        self.assertEqual([line['title'] for line in lines], ['newer file'])
+
+    async def test_full_and_partial_channel_files_merge(self) -> None:
+        full: str = 'channel-UCabc.json.br'
+        partial: str = 'channel-partial-UCabc.json.br'
+        lines, records, companions, _ = await self._build(
+            self._youtube_target('channel'), {
+                full: _youtube_record('channel') | {
+                    'title': 'old', 'description': 'About',
+                    'scraped_timestamp': '2026-01-01T00:00:00Z',
+                },
+                partial: _youtube_record('channel') | {'title': 'new'},
+            },
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]['title'], 'new')
+        self.assertEqual(lines[0]['description'], 'About')
+        self.assertEqual(records, [('UCabc', partial)])
+        self.assertEqual(companions, {partial: [full]})
+
+    async def test_batch_carries_identities(self) -> None:
+        fake: FakeBulkExchange = FakeBulkExchange()
+        target = self._target('instagram', 'creator')
+        name: str = 'instagram-creatorid-42.json.br'
+        identity: FileIdentity = await target.fm.write_file(
+            name, _instagram_record(),
+        )
+        finalize: AsyncMock = AsyncMock(side_effect=fake.finalize)
+        with fake.patched(), patch.object(
+            scrape_upload, 'finalize_prepared_bulk_batch', finalize,
+        ):
+            await scrape_upload.drain_targets_round_robin(
+                settings=_settings(), targets=[target], client=object(),
+                resume_bulk=False,
+            )
+        self.assertEqual(fake.post_identities, [{name: identity}])
+        self.assertEqual(
+            finalize.await_args.kwargs['identities'], {name: identity},
+        )
+
+    async def test_background_upload_carries_identity(self) -> None:
+        target = self._target('instagram', 'creator')
+        identity: FileIdentity = await target.fm.write_file(
+            'instagram-creatorid-42.json.br', _instagram_record(),
+        )
+        client: MagicMock = MagicMock()
+        await scrape_upload.drain_background_target_once(
+            settings=_settings(upload_mode='background'),
+            target=target, client=client,
+        )
+        self.assertEqual(
+            client.enqueue_upload.call_args.kwargs['identity'], identity,
+        )
+
+
 def _conflicts(
     stage: str, platform: str = 'youtube', entity: str = 'video',
 ) -> float:
@@ -1855,10 +1990,11 @@ class TestOverlappingBulkUpload(unittest.IsolatedAsyncioTestCase):
                 batch_buf: bytes, batch_records: list[tuple[str, str]],
                 config: object, client: object, fm: AssetFileManagement,
                 companions: dict[str, list[str]] | None = None,
+                identities: dict[str, FileIdentity] | None = None,
             ) -> tuple[str, str, BulkBatchOutcome | None]:
                 result = await real_post(
                     batch_buf, batch_records, config, client, fm,
-                    companions,
+                    companions, identities,
                 )
                 await write_bulk_state(fm, BulkUploadState(
                     job_id=result[0], batch_id=result[1],
