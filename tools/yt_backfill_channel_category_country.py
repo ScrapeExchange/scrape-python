@@ -33,6 +33,8 @@ from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.file_management import (
     AssetFileManagement,
     CHANNEL_FILE_PREFIX,
+    CHANNEL_PARTIAL_FILE_PREFIX,
+    CHANNEL_RSS_FILE_PREFIX,
     COMPRESSED_JSON_SUFFIX,
     VIDEO_MIN_FILE_PREFIX,
     VIDEO_YTDLP_FILE_PREFIX,
@@ -403,8 +405,13 @@ def _redis_counts_key(channel_id: str) -> str:
 
 
 def _is_channel_file(filename: str) -> bool:
+    '''Whether this is a complete channel record: the backfill writes
+    whole records, which a partial or RSS one is not.'''
     return (
         filename.startswith(CHANNEL_FILE_PREFIX)
+        and not filename.startswith(
+            (CHANNEL_PARTIAL_FILE_PREFIX, CHANNEL_RSS_FILE_PREFIX),
+        )
         and filename.endswith(COMPRESSED_JSON_SUFFIX)
     )
 

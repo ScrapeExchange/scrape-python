@@ -37,7 +37,6 @@ from scrape_exchange.backlog_channel_queue import (
     ChannelServerUnavailable,
     ChannelStoreFull,
 )
-from scrape_exchange.brotli import brotli_read_async
 from scrape_exchange.channel_list_parsing import (
     dedupe_preserving_case,
     parse_channel_handle,
@@ -116,6 +115,10 @@ from scrape_exchange.youtube.channel_identity import (
     is_valid_channel_handle,
     resolve_channel_handle,
     resolve_channel_id,
+)
+from scrape_exchange.youtube.channel_record import (
+    LocalChannelRecord,
+    iter_local_channel_records,
 )
 from scrape_exchange.youtube.channel_video_refresh import (
     FilterQueryError,
@@ -4089,30 +4092,24 @@ class ExchangeVideoIds:
 
 async def _union_previous_video_ids(
     fm: AssetFileManagement,
-    filename: str,
     channel: YouTubeChannel,
     exchange_video_ids: ExchangeVideoIds,
 ) -> None:
     '''Restore the full video_ids list after an incomplete
     enumeration, so the written record never drops a stored ID.
 
-    Adds to the newly scraped IDs the video_ids of the channel's
-    previous local record (current copy, else the uploaded copy) and
-    the exchange's video IDs for the channel. Uploads never carry
+    Adds to the newly scraped IDs the video_ids of all of the channel's
+    local records, complete and partial, pending and uploaded, and the
+    exchange's video IDs for the channel. Uploads never carry
     video_ids, so the exchange's channel records cannot supply them,
     and the union only keeps the local record whole: when the
     exchange's video IDs cannot be read, the local record's IDs are
     kept and the scrape carries on.
     '''
     previous: set[str] = set()
-    reader: Callable[[str], Awaitable[dict]]
-    for reader in (fm.read_file, fm.read_uploaded):
-        try:
-            data: dict = await reader(filename)
-        except Exception:
-            continue
-        previous = set(data.get('video_ids') or [])
-        break
+    record: LocalChannelRecord
+    async for record in iter_local_channel_records(fm, channel.channel_id):
+        previous.update(record.data.get('video_ids') or [])
     exchange_ids: set[str]
     try:
         exchange_ids = await exchange_video_ids.get()
@@ -4498,7 +4495,7 @@ async def _do_scrape_channel_to_disk_typed(
 
     if not channel.video_ids_complete:
         await _union_previous_video_ids(
-            fm, filename, channel, exchange_video_ids,
+            fm, channel, exchange_video_ids,
         )
 
     # A scrape whose content fetch failed is written even without
@@ -4569,38 +4566,21 @@ async def _do_scrape_channel_to_disk_typed(
 async def _local_subscribers(
     fm: AssetFileManagement, channel_id: str,
 ) -> tuple[bool, int | None]:
-    '''Return whether a matching saved record exists and the subscriber
-    count from the newest readable copy, including parked records.'''
-    filename: str = get_channel_filename(channel_id)
-    names: tuple[str, ...] = (
-        filename, f'{filename}{LOW_SUBS_SUFFIX}',
-    )
-    candidates: list[tuple[float, Path]] = []
-    name: str
-    for candidate_name in names:
-        for directory in (fm.base_dir, fm.uploaded_dir):
-            name = candidate_name
-            path: Path = fm.resolve_path(directory, name)
-            try:
-                if not path.is_file():
-                    continue
-                mtime: float = path.stat().st_mtime
-            except OSError:
-                continue
-            candidates.append((mtime, path))
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    mtime, path = 0.0, Path()
-    for mtime, path in candidates:
-        try:
-            data: object = await brotli_read_async(path)
-        except Exception:  # noqa: BLE001 - corrupt record is skipped
+    '''Return whether a matching saved record exists and the newest
+    subscriber count, from complete, partial and parked records. The
+    count is ``None`` if no record has one.'''
+    known: bool = False
+    record: LocalChannelRecord
+    async for record in iter_local_channel_records(
+        fm, channel_id, include_parked=True,
+    ):
+        if record.data.get('channel_id') != channel_id:
             continue
-        if not isinstance(data, dict):
-            continue
-        if data.get('channel_id') != channel_id:
-            continue
-        return True, parse_count(data.get('subscriber_count'))
-    return False, None
+        known = True
+        count: int | None = parse_count(record.data.get('subscriber_count'))
+        if count is not None:
+            return True, count
+    return known, None
 
 
 async def _local_rescrape_defers(
@@ -4851,6 +4831,8 @@ async def _filter_unscraped_candidates(
         if not channel_id or channel_id in seen:
             continue
         seen.add(channel_id)
+        # Complete records only: a channel with just a partial record
+        # still has to be scraped.
         filename: str = get_channel_filename(channel_id)
         scraped_path: Path = fm.base_dir / filename
         handle: str | None = (

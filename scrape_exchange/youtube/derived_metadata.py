@@ -216,6 +216,7 @@ async def local_channel_country(
     if not channel_data_directory:
         return None
     fm: AssetFileManagement = AssetFileManagement(channel_data_directory)
+    # Complete records only: a partial one may lack the country.
     filename: str = _channel_filename(channel_id)
     for uploaded in (False, True):
         path: Path = (

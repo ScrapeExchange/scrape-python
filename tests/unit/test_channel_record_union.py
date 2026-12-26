@@ -43,7 +43,7 @@ class TestUnionPreviousVideoIds(unittest.IsolatedAsyncioTestCase):
 
     async def _union(self, exchange_ids: set[str] | None = None) -> None:
         await scraper._union_previous_video_ids(
-            self.fm, FILENAME, self.channel,
+            self.fm, self.channel,
             scraper.ExchangeVideoIds(
                 AsyncMock(), EXCHANGE_URL, CHANNEL_ID, known=exchange_ids,
             ),
