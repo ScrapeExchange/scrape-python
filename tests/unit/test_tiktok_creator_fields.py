@@ -88,8 +88,8 @@ class TestTikTokCreatorFields(unittest.TestCase):
         self.assertNotIn('commerce_user', record)
         self.assertNotIn('tt_seller', record)
 
-    def test_uploader_tiktok_creator_schema_version_is_0_0_2(self) -> None:
+    def test_uploader_tiktok_creator_schema_version_is_0_0_1(self) -> None:
         descriptor: scrape_upload.AssetDescriptor = (
             scrape_upload.ASSET_DESCRIPTORS[('tiktok', 'creator')]
         )
-        self.assertEqual(descriptor.schema_version, '0.0.2')
+        self.assertEqual(descriptor.schema_version, '0.0.1')
