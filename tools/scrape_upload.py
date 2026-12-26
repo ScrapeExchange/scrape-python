@@ -205,6 +205,9 @@ class TargetUploadState:
     # Set when a finalize released its files, so the next drain may
     # need a fresh listing pass to see them again.
     files_released: bool = False
+    # Incremented whenever a finalize releases files; pollers watch it
+    # for changes so each release wakes one drain.
+    release_count: int = 0
     # monotonic() of the last bulk POST of this target; None before
     # the first one.
     last_post_at: float | None = None
@@ -214,6 +217,9 @@ class TargetUploadState:
     # Directory metadata observed before the last candidate scan. Keep
     # partial names until files change instead of repeating a whole pass.
     candidate_mtime_ns: int | None = None
+    # Set by the poller when this target's next drain turn must start a
+    # fresh listing pass; consumed at the start of that drain turn.
+    force_pass: bool = False
 
 
 @dataclass(frozen=True)
@@ -1873,6 +1879,7 @@ async def _finalize_in_background(
     finally:
         target.upload.in_flight_files -= files
         target.upload.files_released = True
+        target.upload.release_count += 1
         task: asyncio.Task | None = asyncio.current_task()
         if task is not None:
             target.upload.in_flight_jobs.discard(task)
@@ -2268,6 +2275,26 @@ class _BatchBuilder:
         return batch_buf, batch_records, companions
 
 
+def consume_force_pass(upload: TargetUploadState) -> bool:
+    '''Consume *upload*'s forced fresh-pass flag.
+
+    When set, closes any open listing, clears pending names and resets
+    the pass markers so the next listing starts from scratch. Leaves
+    ``in_flight_*``, ``files_released``, ``last_post_at`` and
+    ``partial_deferred`` alone. Returns whether the flag was set.
+    '''
+    if not upload.force_pass:
+        return False
+    upload.force_pass = False
+    if upload.listing is not None:
+        upload.listing.close()
+        upload.listing = None
+    upload.pending.clear()
+    upload.pass_ended = False
+    upload.candidate_mtime_ns = None
+    return True
+
+
 async def drain_bulk_target_once(
     *,
     settings: ScrapeUploadSettings,
@@ -2281,8 +2308,10 @@ async def drain_bulk_target_once(
     :func:`_hold_partial_batch`), the POST failed or the listing pass
     ended without eligible files. Orphaned jobs at the cap with nothing
     in flight start one background resume.'''
+    consume_force_pass(target.upload)
     upload: TargetUploadState = target.upload
     if upload.resume_task is not None:
+        upload.partial_deferred = False
         return 0
     cap: int = max(settings.max_active_bulk_jobs, 1)
     orphans: int = await _orphaned_job_count(settings, target)
@@ -2296,6 +2325,7 @@ async def drain_bulk_target_once(
                 settings=settings, target=target, client=client,
                 orphans=orphans,
             )
+        upload.partial_deferred = False
         return 0
     if await _hold_partial_batch(settings, target):
         return 0
@@ -2602,6 +2632,7 @@ async def drain_background_target_once(
     client: ExchangeClient,
     queued_files: set[tuple[str, str]] | None = None,
 ) -> int:
+    consume_force_pass(target.upload)
     descriptor: AssetDescriptor = target.descriptor
     fm: AssetFileManagement = target.fm
     processor: AssetProcessor = (
