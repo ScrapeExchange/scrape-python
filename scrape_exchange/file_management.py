@@ -30,6 +30,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .asset_files import (  # noqa: F401 - some names are re-exported
+    FAILED_SUFFIX,
+    LOW_SUBS_SUFFIX,
+    MARKED_DIRECTORY,
+    MARKER_SUFFIXES,
+    UNKNOWN_CHANNEL_SUFFIX,
+)
 from .brotli import (
     WORLD_READABLE_FILE_MODE,
     TMP_SUBDIR_NAME,
@@ -127,31 +134,10 @@ DEFAULT_PREFIX_RANKINGS: dict[str, list[str]] = {
     'channel': ['channel-'],
 }
 
-FAILED_SUFFIX: str = '.failed'
-
-# Records kept on disk but never uploaded, to protect the privacy of
-# tiny YouTube channels (below CHANNEL_MIN_SUBSCRIBERS) and of videos
-# whose channel is not known to the channel scrape queue.
-LOW_SUBS_SUFFIX: str = '.low_subs'
-UNKNOWN_CHANNEL_SUFFIX: str = '.unknown_channel'
-
 COMPRESSED_JSON_SUFFIX: str = '.json.br'
-
-# Marker files live outside the upload directory's nonrecursive scans.
-MARKED_DIRECTORY: str = 'marked'
 
 # Why a rejected asset was rejected, written beside it in rejected/.
 _REASON_SUFFIX: str = '.reason.json'
-
-# Suffixes that mark a file as a status indicator (failure, not-found,
-# unresolved, unavailable).  Marker files always have the lowest priority:
-# writing a marker file never causes another file to be deleted, and the
-# regular write/cleanup logic does not consider marker files as variants of
-# any other file.
-MARKER_SUFFIXES: tuple[str, ...] = (
-    FAILED_SUFFIX, '.not_found', '.unresolved', '.unavailable',
-    '.invalid', LOW_SUBS_SUFFIX, UNKNOWN_CHANNEL_SUFFIX,
-)
 
 
 @dataclass

@@ -13,9 +13,9 @@ Public API:
 * :func:`brotli_read` -- brotli-decompress *path* and parse the
   JSON. On :class:`brotli.error`, try to salvage the bytes
   (chunked decoder), then close any truncated JSON
-  (brace/bracket balancing), and -- if recovery worked --
-  atomically rewrite the file with the recovered value before
-  returning it.
+  (brace/bracket balancing). The file itself is left as it is.
+* :func:`brotli_encode` / :func:`brotli_decode` -- the same
+  without file access.
 
 The recovery path is conservative: it returns *something* only
 when at least one structural form of recovery parses. Unrelated
@@ -47,6 +47,33 @@ DEFAULT_QUALITY: int = 9
 
 TMP_SUBDIR_NAME: str = '.tmp'
 WORLD_READABLE_FILE_MODE: int = 0o644
+
+
+def brotli_encode(
+    data: Any,
+    *,
+    quality: int = DEFAULT_QUALITY,
+    mode: int = brotli.MODE_TEXT,
+    indent: int | None = 2,
+    sort_keys: bool = True,
+) -> bytes:
+    '''Serialize *data* to JSON and compress it. See
+    :func:`brotli_write` for the parameters.'''
+    option: int = 0
+    if indent == 2:
+        option |= orjson.OPT_INDENT_2
+    elif indent is not None and indent != 0:
+        raise ValueError(
+            'orjson only supports indent=2 or indent=None/0; '
+            f'got indent={indent}',
+        )
+    if sort_keys:
+        option |= orjson.OPT_SORT_KEYS
+    return brotli.compress(
+        orjson.dumps(data, option=option),
+        quality=quality,
+        mode=mode,
+    )
 
 
 def brotli_write(
@@ -83,20 +110,9 @@ def brotli_write(
     :param sort_keys: stable key ordering for diff-friendly output.
     '''
     target: Path = Path(path)
-    option: int = 0
-    if indent == 2:
-        option |= orjson.OPT_INDENT_2
-    elif indent is not None and indent != 0:
-        raise ValueError(
-            'orjson only supports indent=2 or indent=None/0; '
-            f'got indent={indent}',
-        )
-    if sort_keys:
-        option |= orjson.OPT_SORT_KEYS
-    encoded: bytes = brotli.compress(
-        orjson.dumps(data, option=option),
-        quality=quality,
-        mode=mode,
+    encoded: bytes = brotli_encode(
+        data, quality=quality, mode=mode, indent=indent,
+        sort_keys=sort_keys,
     )
     tmp_dir: Path = target.parent / TMP_SUBDIR_NAME
     tmp_dir.mkdir(exist_ok=True)
@@ -130,15 +146,20 @@ def brotli_read(path: Path | str) -> Any:
     3. If that fails, try :func:`_close_truncated_json` --
        brace/bracket-balances the salvaged prefix and closes the
        structure (handles mid-write truncation).
-    4. If anything recovered, rewrite the file via
-       :func:`brotli_write` so subsequent readers take the fast
-       path and the corrupted bytes don't persist on disk.
+
+    The file is never rewritten: a writer may have replaced it since
+    it was read, and a rewrite would then destroy the newer file.
 
     Re-raises ``brotli.error`` only when no recovery strategy
     yielded a parseable value.
     '''
     target: Path = Path(path)
-    raw: bytes = target.read_bytes()
+    return brotli_decode(target.read_bytes(), source=str(target))
+
+
+def brotli_decode(raw: bytes, *, source: str = '') -> Any:
+    '''Decompress and parse *raw*, with the recovery described in
+    :func:`brotli_read`. *source* names the origin in log messages.'''
     try:
         return orjson.loads(brotli.decompress(raw))
     except brotli.error as exc:
@@ -152,21 +173,19 @@ def brotli_read(path: Path | str) -> Any:
                 'brotli decompression failed and no JSON '
                 'could be recovered from the salvaged bytes',
                 extra={
-                    'path': str(target),
+                    'path': source,
                     'salvaged_bytes': len(salvaged),
                 },
             )
             raise
         logging.warning(
-            'Recovered corrupted brotli file; rewriting '
-            'compressed copy in place',
+            'Recovered data from a corrupted brotli file',
             extra={
-                'path': str(target),
+                'path': source,
                 'salvaged_bytes': len(salvaged),
                 'brotli_error': str(exc),
             },
         )
-        brotli_write(target, recovered)
         return recovered
 
 
@@ -199,7 +218,7 @@ async def brotli_write_async(
 async def brotli_read_async(path: Path | str) -> Any:
     '''Async wrapper for :func:`brotli_read`.
 
-    Runs decompress + parse (and any recovery + rewrite) on a
+    Runs decompress + parse (and any recovery) on a
     worker thread so the caller's event loop is not blocked.
     '''
     return await asyncio.to_thread(brotli_read, path)

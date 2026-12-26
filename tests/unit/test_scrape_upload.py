@@ -834,7 +834,7 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
                 Path(tmp, 'marked', 'asset-bad.json.br.invalid').exists(),
             )
 
-    async def test_recoverable_corrupt_file_uploads_and_rewrites(
+    async def test_recoverable_corrupt_file_uploads_without_rewrite(
         self,
     ) -> None:
         descriptor: scrape_upload.AssetDescriptor = _descriptor()
@@ -849,9 +849,10 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
                 prefix_rankings=descriptor.prefix_rankings,
             )
             path: Path = Path(tmp) / 'asset-good.json.br'
-            path.write_bytes(
-                brotli.compress(json.dumps(record).encode()) + b'garbage',
+            corrupt: bytes = (
+                brotli.compress(json.dumps(record).encode()) + b'garbage'
             )
+            path.write_bytes(corrupt)
 
             result = await scrape_upload.prepare_asset_line(
                 'asset-good.json.br',
@@ -864,10 +865,7 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
             assert result is not None
             self.assertEqual(result[0], 'good')
             self.assertEqual(result[3], record)
-            rewritten: dict = json.loads(
-                brotli.decompress(path.read_bytes()).decode(),
-            )
-            self.assertEqual(rewritten, record)
+            self.assertEqual(path.read_bytes(), corrupt)
 
     async def test_tiktok_video_corrupt_file_requeues_and_deletes(
         self,

@@ -65,7 +65,7 @@ class TestBrotliReadFastPath(unittest.TestCase):
 
 class TestBrotliReadRecovery(unittest.TestCase):
 
-    def test_truncation_recovered_and_rewritten(self) -> None:
+    def test_read_does_not_rewrite_corrupt_file(self) -> None:
         alphabet = string.ascii_letters + string.digits
         # Put video_ids first so they survive in salvage even if
         # later fields don't.
@@ -85,15 +85,16 @@ class TestBrotliReadRecovery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p: Path = Path(d) / 'corrupt.json.br'
             p.write_bytes(corrupt)
+            mtime: int = p.stat().st_mtime_ns
             recovered: dict = brotli_read(p)
             self.assertEqual(
                 len(recovered.get('video_ids', [])), 50,
             )
-            # Subsequent read takes the fast path:
-            re_read: dict = brotli_read(p)
-            self.assertEqual(recovered, re_read)
+            # A rewrite could replace a newer file written meanwhile.
+            self.assertEqual(p.read_bytes(), corrupt)
+            self.assertEqual(p.stat().st_mtime_ns, mtime)
 
-    def test_small_trailing_junk_recovered_and_rewritten(self) -> None:
+    def test_small_trailing_junk_recovered_without_rewrite(self) -> None:
         data: dict = {
             'id': 'good',
             'url': 'https://scrape.exchange/good',
@@ -106,10 +107,7 @@ class TestBrotliReadRecovery(unittest.TestCase):
             p.write_bytes(corrupt)
 
             self.assertEqual(brotli_read(p), data)
-            self.assertEqual(
-                json.loads(brotli.decompress(p.read_bytes()).decode()),
-                data,
-            )
+            self.assertEqual(p.read_bytes(), corrupt)
 
     def test_unrecoverable_raises(self) -> None:
         with tempfile.TemporaryDirectory() as d:
