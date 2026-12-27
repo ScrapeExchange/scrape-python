@@ -10,7 +10,7 @@ It needs two things from the scrapers it covers: an output file named by a stabl
 
 | Target | Checked | Reason |
 | --- | --- | --- |
-| YouTube channel, RSS | yes | scraped again after an hour at the earliest |
+| YouTube channel, RSS | from 100,000 subscribers by default | scraped again after an hour at the earliest; one version per channel would take too much memory, see Freshness record |
 | YouTube channel, full | yes | scraped again after 7 days at the earliest |
 | TikTok, Instagram, Twitch and OnlyFans creators | yes | scraped again after 1 to 7 days at the earliest |
 | YouTube channel, partial | no | holds only some fields, so a newer scrape does not replace it |
@@ -111,19 +111,21 @@ The state that the queues already keep cannot be used instead. The channel serve
 
 **Margin.** A version supersedes a file only if it is more than 10 minutes newer. That is well below the shortest time between two scrapes, and well above the clock difference between hosts that synchronize their time. Hosts must run NTP or similar.
 
-**Lifetime.** Begin with no per-key expiry, size Dragonfly for one entry per channel, RSS feed and creator, and measure memory growth. A missing record is never evidence for deletion.
+**Lifetime and memory.** A version expires after 60 days by default. That must be longer than the longest backlog. A missing record is never evidence for deletion, so an expired one only means that the file is uploaded.
+
+Complete channel scrapes and creators need few keys. RSS covers tens of millions of channels, so its versions are published only for channels with at least a configured number of subscribers. RSS files of other channels are uploaded as before, also after a backlog. Measure the memory per key before lowering the limit.
 
 **Timeouts.** The shared Redis client has no read timeout by default and waits for a free connection. Give freshness calls their own client settings and a deadline that covers connecting, waiting and the command. Never hold a file lock during a Dragonfly call.
 
 ## Upload path
 
-1. **Select.** While preparing a file, look up its version only if its scrape timestamp is more than an hour old. Bulk and background uploads share this path. Use pipelined, bounded lookups.
+1. **Select.** While preparing a file, look up its version only if its scrape timestamp is more than an hour old. Bulk and background uploads share this path. The upload concurrency limits the number of simultaneous lookups. After a timeout or connection error, skip lookups for a minute, so that an outage does not slow uploads down.
 2. **Decide.** A version newer by more than the margin suppresses the file. Missing or malformed records, lookup failures and timeouts leave it eligible, so a Dragonfly outage does not stop uploads.
 3. **Delete.** Delete the file through `AssetFileManagement`, only if it still has the identity recorded when it was read. If it changed, treat it as a new candidate. If the deletion fails, keep the file for retry but do not upload it in this pass.
 
 There is one check, while preparing the batch. A newer scrape that is published between the check and the upload is missed, and the old record is then uploaded as it is today. The window is short compared to the backlogs this is for. Closing it completely would need version-aware writes in the receiving API.
 
-**Watch the backlog itself.** Publish the age of the oldest pending file per target, and alert when it passes a few hours. The check limits the damage of a backlog but does not prevent one.
+**Watch the backlog itself.** Publish the age of the oldest pending file per target, from a sample if the directory is very large, and alert when it passes a few hours. The check limits the damage of a backlog but does not prevent one.
 
 ### File locking
 
