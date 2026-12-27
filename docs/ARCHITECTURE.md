@@ -112,6 +112,28 @@ scraper to its uploader.
      deleted with `SCRAPE_UPLOAD_DELETE_AFTER_UPLOAD=true`); Redis
      queue state and Prometheus metrics preserve operational progress.
 
+### Skipping superseded scrapes
+
+If uploads on one host fall behind, other hosts can scrape and upload the
+same channels and creators meanwhile. Uploading the old files afterwards
+would replace newer data. With `REDIS_DSN` set:
+
+- After saving a complete channel, RSS or creator scrape, the scraper
+  records its time in Redis under the account ID. For RSS this is limited
+  to channels with at least `FRESHNESS_RSS_MIN_SUBSCRIBERS`.
+- Before uploading a file from a scrape of more than an hour ago,
+  `scrape_upload.py` looks up that time. If it is more than 10 minutes
+  newer, `SCRAPE_UPLOAD_FRESHNESS_MODE` decides: `log` (default) reports
+  the file but uploads it, `delete` deletes it.
+- If Redis gives no clear answer, the file is uploaded.
+
+Clocks must be synchronized: a host whose clock differs more than 5
+minutes from that of Redis does not take part. Watch
+`freshness_checks_total`, `freshness_publications_total`,
+`freshness_lookup_failures_total` and `oldest_pending_file_age_seconds`.
+See [scrape-upload-freshness.md](scrape-upload-freshness.md) for the
+design and the steps to enable deletion.
+
 ## 4) Ingestion paths and authoritative fields
 
 Multiple acquisition paths can represent overlapping entities:

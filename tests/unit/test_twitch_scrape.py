@@ -188,7 +188,8 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
     async def test_write_failure_does_not_mark_success(self) -> None:
         with patch('tools.tw_creator_scrape.fetch_profile',
                    AsyncMock(return_value=self.creator)), patch.object(
-            self.fm, 'write_scrape', AsyncMock(side_effect=OSError('disk full')),
+            self.fm, 'write_scrape',
+            AsyncMock(side_effect=OSError('disk full')),
         ):
             self.assertEqual(await self.process(), 'storage')
         state: dict = await self.queue.get_scrape_state('example')

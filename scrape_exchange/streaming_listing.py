@@ -5,8 +5,8 @@ Upload directories hold millions of files. Building the full name list
 costs ~1 GB of strings and ~18 s per listing; :class:`StreamingListing`
 keeps one ``os.scandir`` iterator open and hands out a few thousand
 names at a time, so memory stays at about one chunk and the first batch
-can start immediately. :func:`count_matching_files` counts without
-keeping any names.
+can start immediately. :func:`scan_matching_files` counts the files
+and finds the oldest, without keeping all names.
 
 :maintainer : Boinko <boinko@scrape.exchange>
 :copyright  : Copyright 2026
@@ -15,7 +15,9 @@ keeping any names.
 
 import asyncio
 import os
+import random
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 LISTING_CHUNK_SIZE: int = 5_000
@@ -71,15 +73,50 @@ class StreamingListing:
             iterator.close()
 
 
-def count_matching_files(
-    directory: str | Path, predicate: Callable[[str], bool],
-) -> int:
-    '''Number of regular files in *directory* whose name matches
-    *predicate*. Keeps no names; run it in a worker thread.'''
+@dataclass(frozen=True)
+class PendingFiles:
+    count: int
+    # None if there are no files.
+    oldest_mtime: float | None
+
+
+def _mtime(entry: os.DirEntry) -> float:
+    return entry.stat().st_mtime
+
+
+def scan_matching_files(
+    directory: str | Path, predicate: Callable[[str], bool], *,
+    age_sample: int = 10_000,
+) -> PendingFiles:
+    '''Count the regular files in *directory* whose name matches
+    *predicate*, and find the oldest. Run it in a worker thread.
+
+    :param age_sample: read the mtime of at most this many files, picked
+        at random. If there are more, the oldest of the sample is
+        reported, which can miss a few old files among many new ones.
+    '''
     count: int = 0
+    sample: list[os.DirEntry] = []
     entry: os.DirEntry
     with os.scandir(directory) as iterator:
         for entry in iterator:
-            if predicate(entry.name) and entry.is_file():
-                count += 1
-    return count
+            if not predicate(entry.name) or not entry.is_file():
+                continue
+            count += 1
+            # Reservoir sampling: every file is equally likely to stay.
+            if len(sample) < age_sample:
+                sample.append(entry)
+                continue
+            position: int = random.randrange(count)
+            if position < age_sample:
+                sample[position] = entry
+    oldest: float | None = None
+    for entry in sample:
+        try:
+            mtime: float = _mtime(entry)
+        except FileNotFoundError:
+            # Uploaded meanwhile.
+            continue
+        if oldest is None or mtime < oldest:
+            oldest = mtime
+    return PendingFiles(count=count, oldest_mtime=oldest)

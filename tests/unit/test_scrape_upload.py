@@ -2427,6 +2427,30 @@ class TestOverlappingBulkUpload(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(value, 2.0)
 
+    async def test_oldest_age_gauge(self) -> None:
+        def age() -> float:
+            return REGISTRY.get_sample_value(
+                'oldest_pending_file_age_seconds', {
+                    'platform': 'example', 'entity': 'thing',
+                    'scraper': scrape_upload.SCRAPER_LABEL,
+                    'worker_id': scrape_upload.get_worker_id(),
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fm = AssetFileManagement(
+                tmp, prefix_rankings=_descriptor().prefix_rankings,
+            )
+            await self._write(fm, 'a', 'b')
+            old: float = datetime.now(UTC).timestamp() - 7200
+            os.utime(Path(tmp, 'asset-a.json.br'), (old, old))
+            await scrape_upload.publish_pending_counts([self._target(fm)])
+            self.assertAlmostEqual(age(), 7200, delta=10)
+            Path(tmp, 'asset-a.json.br').unlink()
+            Path(tmp, 'asset-b.json.br').unlink()
+            await scrape_upload.publish_pending_counts([self._target(fm)])
+            self.assertEqual(age(), 0)
+
     async def test_drain_in_flight_cancels_after_timeout(self) -> None:
         fake: FakeBulkExchange = FakeBulkExchange(hold_finalize=True)
         with tempfile.TemporaryDirectory() as tmp, fake.patched():

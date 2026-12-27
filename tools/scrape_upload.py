@@ -106,6 +106,7 @@ from scrape_exchange.scraper_metrics import (
     METRIC_BULK_UPLOAD_DUPLICATES,
     METRIC_FILES_PENDING_UPLOAD,
     METRIC_FRESHNESS_CHECKS,
+    METRIC_OLDEST_PENDING_FILE_AGE,
     METRIC_UPLOAD_BATCHES,
     METRIC_UPLOADS_FAILED,
     METRIC_UPLOADS_MISSING_RESULT,
@@ -114,8 +115,9 @@ from scrape_exchange.scraper_metrics import (
 from scrape_exchange.settings import ScraperSettings, normalize_log_level
 from scrape_exchange.streaming_listing import (
     LISTING_CHUNK_SIZE,
+    PendingFiles,
     StreamingListing,
-    count_matching_files,
+    scan_matching_files,
 )
 from scrape_exchange.tiktok import (
     TikTokCreator,
@@ -693,8 +695,9 @@ class ScrapeUploadSettings(YouTubeVideoAgeSettings, ScraperSettings):
         gt=0,
         validation_alias='SCRAPE_UPLOAD_PENDING_COUNT_INTERVAL',
         description=(
-            'Seconds between counts of files waiting to upload, which '
-            'set the files_pending_upload gauge.'
+            'Seconds between scans of the files waiting to upload, '
+            'which set the files_pending_upload and '
+            'oldest_pending_file_age_seconds gauges.'
         ),
     )
     freshness_mode: Literal['off', 'log', 'delete'] = Field(
@@ -2764,28 +2767,36 @@ def in_flight_tasks(
 async def publish_pending_counts(
     targets: list[AssetUploadTarget],
 ) -> None:
-    '''Count each target's upload files (without keeping names), set
-    ``files_pending_upload`` and log the count.'''
+    '''Count each target's upload files, find the oldest, set
+    ``files_pending_upload`` and ``oldest_pending_file_age_seconds``,
+    and log both.'''
     target: AssetUploadTarget
     for target in targets:
         descriptor: AssetDescriptor = target.descriptor
-        count: int = await asyncio.to_thread(
-            count_matching_files,
+        pending: PendingFiles = await asyncio.to_thread(
+            scan_matching_files,
             target.fm.base_dir,
             lambda name, d=descriptor: _is_target_upload_file(name, d),
         )
-        METRIC_FILES_PENDING_UPLOAD.labels(
-            platform=descriptor.platform,
-            scraper=SCRAPER_LABEL,
-            entity=descriptor.entity,
-            worker_id=get_worker_id(),
-        ).set(count)
+        labels: dict[str, str] = {
+            'platform': descriptor.platform,
+            'scraper': SCRAPER_LABEL,
+            'entity': descriptor.entity,
+            'worker_id': get_worker_id(),
+        }
+        METRIC_FILES_PENDING_UPLOAD.labels(**labels).set(pending.count)
+        age: float = (
+            0 if pending.oldest_mtime is None
+            else max(0, time.time() - pending.oldest_mtime)
+        )
+        METRIC_OLDEST_PENDING_FILE_AGE.labels(**labels).set(age)
         logging.info(
             'Files pending upload',
             extra={
                 'platform': descriptor.platform,
                 'entity': descriptor.entity,
-                'count': count,
+                'count': pending.count,
+                'oldest_age_seconds': round(age),
             },
         )
 

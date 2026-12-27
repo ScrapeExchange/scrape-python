@@ -340,6 +340,19 @@ METRIC_FILES_PENDING_UPLOAD: Gauge = Gauge(
 )
 
 # ---------------------------------------------------------------------------
+# oldest_pending_file_age_seconds
+#   How long the oldest of these files has been waiting; 0 without files.
+#   A value of more than a few hours means that uploads fall behind.
+# ---------------------------------------------------------------------------
+METRIC_OLDEST_PENDING_FILE_AGE: Gauge = Gauge(
+    'oldest_pending_file_age_seconds',
+    'Age of the oldest file waiting to upload; from a random sample of '
+    '10,000 files if there are more, so a few old files can be missed',
+    ['platform', 'scraper', 'entity', 'worker_id'],
+    multiprocess_mode='livemostrecent',
+)
+
+# ---------------------------------------------------------------------------
 # worker_sleep_seconds
 #   Seconds the worker is sleeping before its next processing round.
 #   Set to 0 when active.
