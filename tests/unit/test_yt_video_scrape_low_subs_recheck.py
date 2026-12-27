@@ -5,13 +5,18 @@ local index so files are opened only once.
 '''
 
 import os
+import shutil
 import tempfile
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis.aioredis
 
+from scrape_exchange import file_management
+from scrape_exchange.asset_files import asset_lock, install_asset
 from scrape_exchange.file_management import (
     VIDEO_MIN_FILE_PREFIX,
     VIDEO_YTDLP_FILE_PREFIX,
@@ -133,10 +138,9 @@ class TestRecheckLowSubsVideos(unittest.IsolatedAsyncioTestCase):
         await self._meta('50')
         await self._low_subs_file()
         await self._run()
-        reader: AsyncMock = AsyncMock()
-        with patch.object(yt_video_scrape, 'brotli_read_async', reader):
+        with patch.object(yt_video_scrape, 'read_snapshot') as reader:
             summary: VideoRecheckSummary = await self._run()
-        reader.assert_not_awaited()
+        reader.assert_not_called()
         self.assertEqual(summary.scanned_new, 0)
 
     async def test_released_set_releases_indexed_files(self) -> None:
@@ -190,6 +194,116 @@ class TestRecheckLowSubsVideos(unittest.IsolatedAsyncioTestCase):
             VIDEO_ID, self.dir, VIDEO_MIN_FILE_PREFIX,
         )
         self.assertEqual(saved.description, 'newer scrape')
+
+    async def _plain_copy(
+        self, prefix: str = VIDEO_MIN_FILE_PREFIX,
+    ) -> str:
+        plain: YouTubeVideo = YouTubeVideo(video_id=VIDEO_ID)
+        plain.channel_id = CHANNEL_ID
+        return await plain.to_file(self.dir, prefix)
+
+    async def test_release_keeps_marker_when_only_other_variant_exists(
+        self,
+    ) -> None:
+        await self._meta('5000')
+        low_subs: str = await self._low_subs_file()
+        await self._plain_copy(VIDEO_YTDLP_FILE_PREFIX)
+        summary: VideoRecheckSummary = await self._run()
+        self.assertEqual(summary.already_exists, 1)
+        self.assertTrue(os.path.exists(low_subs))
+        self.assertFalse(os.path.exists(self._plain()))
+
+    async def test_release_keeps_marker_when_copy_is_older(self) -> None:
+        await self._meta('5000')
+        low_subs: str = await self._low_subs_file()
+        os.utime(await self._plain_copy(), (1000, 1000))
+        summary: VideoRecheckSummary = await self._run()
+        self.assertEqual(summary.already_exists, 1)
+        self.assertTrue(os.path.exists(low_subs))
+
+    async def test_release_keeps_marker_when_copy_goes_away(self) -> None:
+        # The uploader rejects the regular copy just before the release
+        # deletes the marker as redundant.
+        await self._meta('5000')
+        low_subs: str = await self._low_subs_file()
+        plain: Path = Path(await self._plain_copy())
+
+        @contextmanager
+        def lock(path: Path) -> Iterator[None]:
+            plain.unlink(missing_ok=True)
+            with asset_lock(path):
+                yield
+
+        with (
+            patch.object(file_management, 'asset_lock', lock),
+            patch.object(
+                yt_video_scrape, 'asset_lock', lock, create=True,
+            ),
+        ):
+            await self._run()
+        self.assertFalse(plain.exists())
+        self.assertTrue(os.path.exists(low_subs))
+
+    async def test_release_drops_marker_when_same_variant_is_newer(
+        self,
+    ) -> None:
+        await self._meta('5000')
+        low_subs: str = await self._low_subs_file()
+        uploaded: Path = Path(self.dir, 'uploaded')
+        uploaded.mkdir()
+        shutil.move(await self._plain_copy(), uploaded)
+        summary: VideoRecheckSummary = await self._run()
+        self.assertEqual(summary.already_exists, 1)
+        self.assertFalse(os.path.exists(low_subs))
+        self.assertFalse(os.path.exists(self._plain()))
+
+    async def test_release_keeps_marker_replaced_during_release(
+        self,
+    ) -> None:
+        indexed: bool
+        for indexed in (False, True):
+            with self.subTest(during=(
+                'release_channels' if indexed else 'scan_batch'
+            )):
+                low_subs: Path = Path(await self._low_subs_file())
+                if indexed:
+                    await self._meta('50')
+                    await self._run()
+                await self._meta('500')
+                await self.redis.sadd(LOW_SUBS_RELEASED_KEY, CHANNEL_ID)
+                mask = yt_video_scrape.mask_video
+
+                def replace_marker(
+                    video: YouTubeVideo, domains: frozenset[str],
+                ) -> None:
+                    mask(video, domains)
+                    newer: YouTubeVideo = YouTubeVideo(video_id=VIDEO_ID)
+                    newer.channel_id = CHANNEL_ID
+                    newer.title = 'newer'
+                    install_asset(low_subs, newer.to_dict())
+
+                with patch.object(
+                    yt_video_scrape, 'mask_video', replace_marker,
+                ):
+                    summary: VideoRecheckSummary = await self._run()
+                self.assertEqual(summary.released_masked, 0)
+                self.assertTrue(low_subs.exists())
+                self.assertFalse(os.path.exists(self._plain()))
+                self.assertTrue(await self.redis.sismember(
+                    LOW_SUBS_RELEASED_KEY, CHANNEL_ID,
+                ))
+
+                summary = await self._run()
+                self.assertEqual(summary.released_masked, 1)
+                self.assertFalse(low_subs.exists())
+                saved: YouTubeVideo = await YouTubeVideo.from_file(
+                    VIDEO_ID, self.dir, VIDEO_MIN_FILE_PREFIX,
+                )
+                self.assertEqual(saved.title, 'newer')
+                self.assertFalse(await self.redis.sismember(
+                    LOW_SUBS_RELEASED_KEY, CHANNEL_ID,
+                ))
+                os.remove(self._plain())
 
     async def test_corrupt_file_counted(self) -> None:
         await self._meta('5000')

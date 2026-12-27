@@ -7,10 +7,25 @@ import stat
 import json
 import time
 import asyncio
+import threading
 import unittest
 import tempfile
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
+import brotli
+
+from scrape_exchange import asset_files, file_management
+from scrape_exchange.asset_files import (
+    AssetSnapshot,
+    FileIdentity,
+    FileReplacedError,
+    asset_lock,
+)
 from scrape_exchange.file_management import (
     AssetFileManagement,
     DEFAULT_PREFIX_RANKINGS,
@@ -47,232 +62,6 @@ class TestAssetFileManagementInit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as base:
             fm = AssetFileManagement(base, prefix_rankings=custom)
             self.assertEqual(fm.prefix_rankings, custom)
-
-
-class TestSyncWithUploaded(unittest.TestCase):
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.base = self._tmp.name
-        self.fm = AssetFileManagement(self.base)
-        self.uploaded = os.path.join(self.base, 'uploaded')
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def _write(self, directory: str, filename: str, mtime: float) -> str:
-        path = os.path.join(directory, filename)
-        with open(path, 'w') as f:
-            f.write('x')
-        os.utime(path, (mtime, mtime))
-        return path
-
-    def test_returns_false_when_base_file_missing(self):
-        result = self.fm.sync_with_uploaded('video-dlp-ABC.json.br')
-        self.assertFalse(result)
-
-    def test_returns_false_when_uploaded_file_missing(self):
-        self._write(self.base, 'video-dlp-ABC.json.br', 1000.0)
-        result = self.fm.sync_with_uploaded('video-dlp-ABC.json.br')
-        self.assertFalse(result)
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-dlp-ABC.json.br')
-        ))
-
-    def test_deletes_base_when_uploaded_is_newer(self):
-        self._write(self.base, 'video-dlp-ABC.json.br', 1000.0)
-        self._write(self.uploaded, 'video-dlp-ABC.json.br', 2000.0)
-        result = self.fm.sync_with_uploaded('video-dlp-ABC.json.br')
-        self.assertTrue(result)
-        self.assertFalse(os.path.exists(
-            os.path.join(self.base, 'video-dlp-ABC.json.br')
-        ))
-
-    def test_keeps_base_when_uploaded_is_older(self):
-        self._write(self.base, 'video-dlp-ABC.json.br', 2000.0)
-        self._write(self.uploaded, 'video-dlp-ABC.json.br', 1000.0)
-        result = self.fm.sync_with_uploaded('video-dlp-ABC.json.br')
-        self.assertFalse(result)
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-dlp-ABC.json.br')
-        ))
-
-    def test_keeps_base_when_mtimes_are_equal(self):
-        self._write(self.base, 'video-dlp-ABC.json.br', 1000.0)
-        self._write(self.uploaded, 'video-dlp-ABC.json.br', 1000.0)
-        result = self.fm.sync_with_uploaded('video-dlp-ABC.json.br')
-        self.assertFalse(result)
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-dlp-ABC.json.br')
-        ))
-
-
-class TestCleanupLowerRanked(unittest.TestCase):
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.base = self._tmp.name
-        self.fm = AssetFileManagement(self.base)
-        self.uploaded = os.path.join(self.base, 'uploaded')
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def _write(self, directory: str, filename: str, mtime: float) -> str:
-        path = os.path.join(directory, filename)
-        with open(path, 'w') as f:
-            f.write('x')
-        os.utime(path, (mtime, mtime))
-        return path
-
-    def test_returns_empty_for_unknown_prefix(self):
-        self._write(self.base, 'unknown-ABC.json.br', 1000.0)
-        deleted = self.fm.cleanup_lower_ranked('unknown-ABC.json.br')
-        self.assertEqual(deleted, [])
-
-    def test_no_op_when_only_lower_ranked_exists(self):
-        # Only video-min exists; no video-dlp to supersede it.
-        self._write(self.base, 'video-min-ABC.json.br', 1000.0)
-        deleted = self.fm.cleanup_lower_ranked('video-min-ABC.json.br')
-        self.assertEqual(deleted, [])
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-min-ABC.json.br')
-        ))
-
-    def test_deletes_lower_ranked_in_base_when_higher_ranked_is_newer(self):
-        self._write(self.base, 'video-min-ABC.json.br', 1000.0)
-        self._write(self.base, 'video-dlp-ABC.json.br', 2000.0)
-        deleted = self.fm.cleanup_lower_ranked('video-dlp-ABC.json.br')
-        self.assertEqual(len(deleted), 1)
-        self.assertFalse(os.path.exists(
-            os.path.join(self.base, 'video-min-ABC.json.br')
-        ))
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-dlp-ABC.json.br')
-        ))
-
-    def test_deletes_lower_ranked_in_uploaded_when_higher_ranked_is_newer(
-        self
-    ):
-        self._write(self.uploaded, 'video-min-ABC.json.br', 1000.0)
-        self._write(self.base, 'video-dlp-ABC.json.br', 2000.0)
-        deleted = self.fm.cleanup_lower_ranked('video-dlp-ABC.json.br')
-        self.assertEqual(len(deleted), 1)
-        self.assertFalse(os.path.exists(
-            os.path.join(self.uploaded, 'video-min-ABC.json.br')
-        ))
-
-    def test_keeps_lower_ranked_when_higher_ranked_is_older(self):
-        self._write(self.base, 'video-min-ABC.json.br', 2000.0)
-        self._write(self.base, 'video-dlp-ABC.json.br', 1000.0)
-        deleted = self.fm.cleanup_lower_ranked('video-min-ABC.json.br')
-        self.assertEqual(deleted, [])
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-min-ABC.json.br')
-        ))
-
-    def test_keeps_lower_ranked_when_mtime_equal_to_higher_ranked(self):
-        self._write(self.base, 'video-min-ABC.json.br', 1000.0)
-        self._write(self.base, 'video-dlp-ABC.json.br', 1000.0)
-        deleted = self.fm.cleanup_lower_ranked('video-min-ABC.json.br')
-        self.assertEqual(deleted, [])
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-min-ABC.json.br')
-        ))
-
-    def test_deletes_multiple_lower_ranked_files_across_dirs(self):
-        # video-min in both base and uploaded, video-dlp newer in base
-        self._write(self.base, 'video-min-ABC.json.br', 500.0)
-        self._write(self.uploaded, 'video-min-ABC.json.br', 800.0)
-        self._write(self.base, 'video-dlp-ABC.json.br', 2000.0)
-        deleted = self.fm.cleanup_lower_ranked('video-dlp-ABC.json.br')
-        self.assertEqual(len(deleted), 2)
-        self.assertFalse(os.path.exists(
-            os.path.join(self.base, 'video-min-ABC.json.br')
-        ))
-        self.assertFalse(os.path.exists(
-            os.path.join(self.uploaded, 'video-min-ABC.json.br')
-        ))
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-dlp-ABC.json.br')
-        ))
-
-    def test_does_not_delete_higher_ranked_files(self):
-        # Even when called with the lower-ranked filename, higher-ranked
-        # must survive.
-        self._write(self.base, 'video-min-ABC.json.br', 1000.0)
-        self._write(self.base, 'video-dlp-ABC.json.br', 2000.0)
-        self.fm.cleanup_lower_ranked('video-min-ABC.json.br')
-        # video-min should be deleted since video-dlp is newer
-        self.assertFalse(os.path.exists(
-            os.path.join(self.base, 'video-min-ABC.json.br')
-        ))
-        # video-dlp must NOT be deleted
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-dlp-ABC.json.br')
-        ))
-
-    def test_custom_three_tier_ranking(self):
-        custom = {'item': ['item-raw-', 'item-mid-', 'item-full-']}
-        fm = AssetFileManagement(self.base, prefix_rankings=custom)
-
-        self._write(self.base, 'item-raw-X.json', 100.0)
-        self._write(self.base, 'item-mid-X.json', 200.0)
-        self._write(self.base, 'item-full-X.json', 300.0)
-
-        deleted = fm.cleanup_lower_ranked('item-full-X.json')
-        self.assertEqual(len(deleted), 2)
-        self.assertFalse(
-            os.path.exists(os.path.join(self.base, 'item-raw-X.json'))
-        )
-        self.assertFalse(
-            os.path.exists(os.path.join(self.base, 'item-mid-X.json'))
-        )
-        self.assertTrue(
-            os.path.exists(os.path.join(self.base, 'item-full-X.json'))
-        )
-
-    def test_different_identifiers_not_affected(self):
-        # Files for a different video ID must never be touched.
-        self._write(self.base, 'video-min-AAA.json.br', 1000.0)
-        self._write(self.base, 'video-dlp-BBB.json.br', 2000.0)
-        deleted = self.fm.cleanup_lower_ranked('video-dlp-BBB.json.br')
-        self.assertEqual(deleted, [])
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'video-min-AAA.json.br')
-        ))
-
-    def test_bare_video_id_is_lowest_ranked_video_variant(self):
-        self._write(self.base, 'dQw4w9WgXcQ', 1000.0)
-        self._write(self.base, 'video-min-dQw4w9WgXcQ.json.br', 2000.0)
-
-        deleted = self.fm.cleanup_lower_ranked(
-            'video-min-dQw4w9WgXcQ.json.br',
-        )
-
-        self.assertEqual(len(deleted), 1)
-        self.assertFalse(os.path.exists(
-            os.path.join(self.base, 'dQw4w9WgXcQ')
-        ))
-        self.assertTrue(os.path.exists(
-            os.path.join(
-                self.base, 'video-min-dQw4w9WgXcQ.json.br',
-            )
-        ))
-
-    def test_bare_video_id_does_not_match_arbitrary_unknown_file(self):
-        self._write(self.base, 'not-a-video-id-file', 1000.0)
-        self._write(self.base, 'video-dlp-not-a-video-id-file.json.br',
-                    2000.0)
-
-        deleted = self.fm.cleanup_lower_ranked(
-            'video-dlp-not-a-video-id-file.json.br',
-        )
-
-        self.assertEqual(deleted, [])
-        self.assertTrue(os.path.exists(
-            os.path.join(self.base, 'not-a-video-id-file')
-        ))
 
 
 class TestReadWriteFile(unittest.IsolatedAsyncioTestCase):
@@ -564,19 +353,6 @@ class TestMarkerHelpers(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(_file_mode(dst), WORLD_READABLE_FILE_MODE)
 
-    async def test_mark_uploaded_from_moves_world_readable_file(self):
-        with tempfile.TemporaryDirectory() as source:
-            src = os.path.join(source, 'channel-foo.json.br')
-            with open(src, 'w') as f:
-                f.write('x')
-            os.chmod(src, 0o600)
-            dst = await self.fm.mark_uploaded_from(
-                'channel-foo.json.br',
-                Path(source),
-            )
-        self.assertTrue(os.path.exists(dst))
-        self.assertEqual(_file_mode(dst), WORLD_READABLE_FILE_MODE)
-
     async def test_mark_uploaded_deletes_when_configured(self):
         fm = AssetFileManagement(self.base, delete_after_upload=True)
         src = os.path.join(self.base, 'channel-foo.json.br')
@@ -588,27 +364,11 @@ class TestMarkerHelpers(unittest.IsolatedAsyncioTestCase):
             os.path.join(self.uploaded, 'channel-foo.json.br')
         ))
 
-    async def test_mark_uploaded_from_deletes_when_configured(self):
-        fm = AssetFileManagement(self.base, delete_after_upload=True)
-        with tempfile.TemporaryDirectory() as source:
-            src = os.path.join(source, 'channel-foo.json.br')
-            Path(src).write_text('x')
-            result = await fm.mark_uploaded_from(
-                'channel-foo.json.br', Path(source),
-            )
-            self.assertFalse(os.path.exists(src))
-        self.assertIsNone(result)
-        self.assertEqual(os.listdir(self.uploaded), [])
-
     async def test_delete_mode_missing_source_is_success(self):
         # The upload succeeded; a file another process already removed
         # must not turn that into a failure.
         fm = AssetFileManagement(self.base, delete_after_upload=True)
         self.assertIsNone(await fm.mark_uploaded('already-gone.json.br'))
-        with tempfile.TemporaryDirectory() as source:
-            self.assertIsNone(
-                await fm.mark_uploaded_from('gone.json.br', Path(source))
-            )
 
     async def test_delete_mode_is_off_by_default(self):
         self.assertFalse(self.fm.delete_after_upload)
@@ -661,7 +421,7 @@ class TestMarkerHelpers(unittest.IsolatedAsyncioTestCase):
         # An OSError other than FileNotFoundError must also be swallowed.
         import unittest.mock as mock
         with mock.patch(
-            'aiofiles.os.remove',
+            'scrape_exchange.file_management.os.remove',
             side_effect=PermissionError('nope'),
         ):
             with self.assertLogs(
@@ -674,7 +434,7 @@ class TestMarkerHelpers(unittest.IsolatedAsyncioTestCase):
     async def test_delete_fail_ok_true_propagates_oserror(self):
         import unittest.mock as mock
         with mock.patch(
-            'aiofiles.os.remove',
+            'scrape_exchange.file_management.os.remove',
             side_effect=PermissionError('nope'),
         ):
             with self.assertRaises(PermissionError):
@@ -780,7 +540,7 @@ class TestIsSuperseded(unittest.TestCase):
 
     def test_higher_ranked_in_base_does_not_count(self):
         # is_superseded() only checks the uploaded directory for higher
-        # variants — base→base supersession is cleanup_lower_ranked's job.
+        # variants.
         self._write(self.base, 'video-min-ABC.json.br', 1000.0)
         self._write(self.base, 'video-dlp-ABC.json.br', 2000.0)
         self.assertFalse(self.fm.is_superseded('video-min-ABC.json.br'))
@@ -1223,6 +983,254 @@ class MarkRejectedTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(removed, 1)
             self.assertFalse(old.exists())
+
+
+class TestConditionalOperations(unittest.IsolatedAsyncioTestCase):
+    '''Operations on a file that another process may have replaced.'''
+
+    NAME: str = 'video-min-ABC.json.br'
+
+    def setUp(self) -> None:
+        tmp: tempfile.TemporaryDirectory = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root: Path = Path(tmp.name)
+        self.path: Path = self.root / self.NAME
+        self.fm: AssetFileManagement = AssetFileManagement(tmp.name)
+
+    def operations(
+        self, fm: AssetFileManagement,
+    ) -> dict[str, Callable[..., Awaitable[Any]]]:
+        return {
+            'delete': partial(fm.delete, self.NAME),
+            'delete_quiet': partial(fm.delete, self.NAME, fail_ok=False),
+            'mark_uploaded': partial(fm.mark_uploaded, self.NAME),
+            'mark_rejected': partial(
+                fm.mark_rejected, self.NAME, 'why', 'cls', 'job',
+            ),
+            'mark_invalid': partial(fm.mark_invalid, self.NAME),
+            'mark_unavailable': partial(fm.mark_unavailable, self.NAME),
+        }
+
+    async def test_operations_leave_a_replaced_file(self) -> None:
+        name: str
+        operation: Callable[..., Awaitable[Any]]
+        for name, operation in self.operations(self.fm).items():
+            with self.subTest(operation=name):
+                await self.fm.write_file(self.NAME, {'v': 'a'})
+                old: FileIdentity = (
+                    await self.fm.snapshot(self.NAME)
+                ).identity
+                await self.fm.write_file(self.NAME, {'v': 'bb'})
+                with self.assertRaises(FileReplacedError):
+                    await operation(expected=old)
+                self.assertEqual(
+                    await self.fm.read_file(self.NAME), {'v': 'bb'},
+                )
+                self.assertEqual(os.listdir(self.root / 'rejected'), [])
+
+    async def test_delete_after_upload_leaves_a_replaced_file(
+        self,
+    ) -> None:
+        fm: AssetFileManagement = AssetFileManagement(
+            str(self.root), delete_after_upload=True,
+        )
+        old: FileIdentity = await fm.write_file(self.NAME, {'v': 'a'})
+        await fm.write_file(self.NAME, {'v': 'bb'})
+        with self.assertRaises(FileReplacedError):
+            await fm.mark_uploaded(self.NAME, expected=old)
+        self.assertEqual(await fm.read_file(self.NAME), {'v': 'bb'})
+
+    async def test_operations_accept_matching_identity(self) -> None:
+        name: str
+        operation: Callable[..., Awaitable[Any]]
+        for name, operation in self.operations(self.fm).items():
+            with self.subTest(operation=name):
+                current: FileIdentity = await self.fm.write_file(
+                    self.NAME, {'v': name},
+                )
+                await operation(expected=current)
+                self.assertFalse(self.path.exists())
+
+    async def test_mark_uploaded_is_idempotent_with_identity(
+        self,
+    ) -> None:
+        current: FileIdentity = await self.fm.write_file(
+            self.NAME, {'v': 1},
+        )
+        first: Path | None = await self.fm.mark_uploaded(
+            self.NAME, expected=current,
+        )
+        second: Path | None = await self.fm.mark_uploaded(
+            self.NAME, expected=current,
+        )
+        self.assertEqual(first, self.root / 'uploaded' / self.NAME)
+        self.assertEqual(second, first)
+
+    async def test_missing_source_leaves_other_destination(self) -> None:
+        old: FileIdentity = await self.fm.write_file(
+            self.NAME, {'v': 'a'},
+        )
+        await self.fm.delete(self.NAME)
+        directory: str
+        for directory in ('uploaded', 'rejected'):
+            with self.subTest(directory=directory):
+                other: Path = self.root / directory / self.NAME
+                reason: Path = other.with_name(
+                    f'{other.name}.reason.json',
+                )
+                for path in (other, reason):
+                    path.write_bytes(b'other')
+                    path.chmod(0o600)
+                    os.utime(path, (1000, 1000))
+                if directory == 'uploaded':
+                    with self.assertRaises(FileNotFoundError):
+                        await self.fm.mark_uploaded(
+                            self.NAME, expected=old,
+                        )
+                else:
+                    self.assertIsNone(await self.fm.mark_rejected(
+                        self.NAME, 'why', 'cls', 'job', expected=old,
+                    ))
+                for path in (other, reason):
+                    self.assertEqual(path.read_bytes(), b'other')
+                    self.assertEqual(_file_mode(path), 0o600)
+                    self.assertEqual(path.stat().st_mtime, 1000)
+
+    async def test_purge_keeps_newly_rejected_file(self) -> None:
+        rejected: Path = self.root / 'rejected' / self.NAME
+        reason: Path = rejected.with_name(f'{self.NAME}.reason.json')
+        rejected.write_bytes(b'old')
+        reason.write_bytes(b'old')
+        os.utime(rejected, (1000, 1000))
+
+        @contextmanager
+        def lock_after_new_rejection(path: Path) -> Iterator[None]:
+            rejected.write_bytes(b'new')
+            reason.write_bytes(b'new')
+            with asset_lock(path):
+                yield
+
+        with patch.object(
+            file_management, 'asset_lock', lock_after_new_rejection,
+        ):
+            removed: int = self.fm.purge_rejected(3600, time.time())
+        self.assertEqual(removed, 0)
+        self.assertEqual(rejected.read_bytes(), b'new')
+        self.assertEqual(reason.read_bytes(), b'new')
+
+    async def test_username_files_are_never_retired_by_name(
+        self,
+    ) -> None:
+        name: str = 'instagram-creator-alex.json.br'
+        fm: AssetFileManagement = AssetFileManagement(
+            str(self.root),
+            prefix_rankings={'creator': ['instagram-creatorid-']},
+            username_prefixes=('instagram-creator-',),
+        )
+        uploaded: Path = self.root / 'uploaded' / name
+        uploaded.write_bytes(b'x')
+        os.utime(uploaded, (1000, 1000))
+        await fm.write_file(name, {'v': 1})
+        self.assertTrue(uploaded.exists())
+        os.utime(uploaded, (time.time() + 100, time.time() + 100))
+        self.assertFalse(fm.is_superseded(name))
+        self.assertFalse((await fm.probe(name))[1])
+
+    async def test_probe_returns_identity_and_supersession(self) -> None:
+        current: FileIdentity = await self.fm.write_file(
+            self.NAME, {'v': 1},
+        )
+        self.assertEqual(await self.fm.probe(self.NAME), (current, False))
+        uploaded: Path = self.root / 'uploaded' / self.NAME
+        uploaded.write_bytes(b'x')
+        os.utime(uploaded, (time.time() + 100, time.time() + 100))
+        self.assertEqual(await self.fm.probe(self.NAME), (current, True))
+        with self.assertRaises(FileNotFoundError):
+            await self.fm.probe('video-min-gone.json.br')
+
+    async def test_cleanup_takes_no_lock_for_missing_candidates(
+        self,
+    ) -> None:
+        locked: list[Path] = []
+
+        @contextmanager
+        def counting_lock(path: Path) -> Iterator[None]:
+            locked.append(path)
+            with asset_lock(path):
+                yield
+
+        with (
+            patch.object(file_management, 'asset_lock', counting_lock),
+            patch.object(asset_files, 'asset_lock', counting_lock),
+        ):
+            await self.fm.write_file('video-dlp-ABC.json.br', {'v': 1})
+        self.assertEqual(locked, [self.root / 'video-dlp-ABC.json.br'])
+
+    async def test_snapshot_keeps_identity_of_corrupt_file(self) -> None:
+        self.path.write_bytes(b'totally not brotli')
+        snapshot: AssetSnapshot = await self.fm.snapshot(self.NAME)
+        with self.assertRaises(brotli.error):
+            snapshot.decode()
+        await self.fm.mark_invalid(self.NAME, expected=snapshot.identity)
+        self.assertTrue(
+            (self.root / 'marked' / f'{self.NAME}.invalid').exists(),
+        )
+
+    async def test_snapshot_reads_uploaded_file(self) -> None:
+        await self.fm.write_file(self.NAME, {'v': 1})
+        await self.fm.mark_uploaded(self.NAME)
+        snapshot: AssetSnapshot = await self.fm.snapshot(
+            self.NAME, uploaded=True,
+        )
+        self.assertEqual(snapshot.decode(), {'v': 1})
+
+    async def test_waiting_for_lock_does_not_block_event_loop(
+        self,
+    ) -> None:
+        await self.fm.write_file(self.NAME, {'v': 1})
+        held: threading.Event = threading.Event()
+        release: threading.Event = threading.Event()
+
+        def hold() -> None:
+            with asset_lock(self.path):
+                held.set()
+                release.wait(10)
+
+        thread: threading.Thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            self.assertTrue(await asyncio.to_thread(held.wait, 5))
+            task: asyncio.Task = asyncio.create_task(
+                self.fm.mark_uploaded(self.NAME),
+            )
+            for _ in range(10):
+                await asyncio.sleep(0.01)
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            thread.join(5)
+        await asyncio.wait_for(task, 5)
+        self.assertFalse(self.path.exists())
+
+    async def test_write_file_create_only(self) -> None:
+        await self.fm.write_file(self.NAME, {'v': 1})
+        with self.assertRaises(FileExistsError):
+            await self.fm.write_file(
+                self.NAME, {'v': 2}, create_only=True,
+            )
+        self.assertEqual(await self.fm.read_file(self.NAME), {'v': 1})
+
+    async def test_update_file_passes_only_json_objects(self) -> None:
+        self.path.write_bytes(brotli.compress(b'[1]'))
+        seen: list[tuple[Any, Any]] = []
+
+        def merge(pending: Any, uploaded: Any) -> dict:
+            seen.append((pending, uploaded))
+            return {'v': 2}
+
+        await self.fm.update_file(self.NAME, merge)
+        await self.fm.update_file(self.NAME, merge)
+        self.assertEqual(seen, [(None, None), ({'v': 2}, None)])
 
 
 if __name__ == '__main__':

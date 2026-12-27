@@ -26,7 +26,8 @@ from datetime import datetime
 from typing import Any, Awaitable, TypeVar
 from uuid import uuid4
 
-from scrape_exchange.brotli import brotli_read, brotli_write_async
+from scrape_exchange.asset_files import install_asset
+from scrape_exchange.brotli import brotli_read
 import orjson
 import untangle
 
@@ -2171,7 +2172,7 @@ async def _write_channel(
     (no write), a warning is logged, and the
     ``reason="no_channel_id"`` failure metric is bumped.
 
-    The file is written via ``atomic_write_bytes`` so the
+    The file is written via ``install_asset`` so the
     consumer never sees a torn file. Concurrent writers
     for the same channel_id are last-writer-wins; both
     records carry the same RSS-derived stats so the lost
@@ -2210,7 +2211,7 @@ async def _write_channel(
         f'{CHANNEL_RSS_FILE_PREFIX}{channel_id}.json.br{marker_suffix}',
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    await brotli_write_async(target, record_dict)
+    await asyncio.to_thread(install_asset, target, record_dict)
 
 
 def _resolve_creator_handle(

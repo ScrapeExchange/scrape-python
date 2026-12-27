@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from playwright.async_api import BrowserContext
 
+from scrape_exchange.asset_names import CREATOR_NAME_PREFIXES
 from scrape_exchange.browser_tmpdir import isolate_browser_tmpdir
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import RedisCreatorQueue
@@ -445,6 +446,9 @@ async def run_daemon(settings: OnlyFansScraperSettings) -> None:
         fm: AssetFileManagement = AssetFileManagement(
             str(settings.creator_data_directory),
             prefix_rankings={'creator': [PREFIX]},
+            username_prefixes=(
+                PREFIX, CREATOR_NAME_PREFIXES['onlyfans'],
+            ),
         )
         proxies: list[str | None] = list(settings.proxies) or [None]
         count: int = min(settings.concurrency, len(proxies))
@@ -522,6 +526,9 @@ async def scrape_creators(
     fm: AssetFileManagement = AssetFileManagement(
         str(settings.creator_data_directory),
         prefix_rankings={'creator': [PREFIX]},
+        username_prefixes=(
+            PREFIX, CREATOR_NAME_PREFIXES['onlyfans'],
+        ),
     )
     semaphore: asyncio.Semaphore = asyncio.Semaphore(settings.concurrency)
 

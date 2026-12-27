@@ -8,11 +8,14 @@ Unit tests for the fire-and-forget background upload queue added to
 '''
 
 import asyncio
+import tempfile
 import unittest
 
 import httpx2 as httpx
 
+from scrape_exchange.asset_files import FileIdentity
 from scrape_exchange.exchange_client import ExchangeClient
+from scrape_exchange.file_management import AssetFileManagement
 
 
 class _FakeFileManager:
@@ -25,10 +28,14 @@ class _FakeFileManager:
     def __init__(self) -> None:
         self.marked: list[str] = []
         self.raise_on_mark: bool = False
+        self.expected: list[FileIdentity | None] = []
 
-    async def mark_uploaded(self, filename: str) -> None:
+    async def mark_uploaded(
+        self, filename: str, *, expected: FileIdentity | None = None,
+    ) -> None:
         if self.raise_on_mark:
             raise OSError('simulated mark_uploaded failure')
+        self.expected.append(expected)
         self.marked.append(filename)
 
 
@@ -112,6 +119,42 @@ class EnqueueUploadTests(unittest.IsolatedAsyncioTestCase):
             await client.drain_uploads(timeout=2.0)
 
             self.assertEqual(called, ['ok'])
+        finally:
+            await httpx.AsyncClient.aclose(client)
+
+    async def test_replaced_file_stays_pending_after_success(
+        self,
+    ) -> None:
+        called: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(201, json={'ok': True})
+
+        async def on_success() -> None:
+            called.append('ok')
+
+        client: ExchangeClient = _make_client(handler)
+        name: str = 'video-dlp-abc.json.br'
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                fm: AssetFileManagement = AssetFileManagement(tmp)
+                old: FileIdentity = await fm.write_file(name, {'v': 'a'})
+                await fm.write_file(name, {'v': 'bb'})
+                with self.assertLogs(
+                    'scrape_exchange.exchange_client', level='INFO',
+                ) as logs:
+                    client.enqueue_upload(
+                        'https://fake.scrape.exchange/api/v1/data',
+                        json={}, file_manager=fm, filename=name,
+                        identity=old, on_success=on_success,
+                    )
+                    await client.drain_uploads(timeout=2.0)
+                self.assertEqual(await fm.read_file(name), {'v': 'bb'})
+                self.assertEqual(fm.list_uploaded(), [])
+            self.assertEqual(called, ['ok'])
+            self.assertEqual(
+                {record.levelname for record in logs.records}, {'INFO'},
+            )
         finally:
             await httpx.AsyncClient.aclose(client)
 

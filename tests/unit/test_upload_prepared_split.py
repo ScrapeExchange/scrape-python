@@ -4,6 +4,7 @@ import inspect
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from scrape_exchange.asset_files import FileIdentity
 from scrape_exchange.bulk_upload import BulkBatchOutcome
 from scrape_exchange.upload import (
     BulkUploadConfig,
@@ -45,20 +46,22 @@ class TestSplit(unittest.IsolatedAsyncioTestCase):
             missing=0,
         )
         finalize: AsyncMock = AsyncMock(return_value=outcome)
-        id_fn = lambda name: name  # noqa: E731
+        identities: dict[str, FileIdentity] = {
+            'video-v1.json.br': FileIdentity(1, 2, 3, 4),
+        }
         with patch(
             'scrape_exchange.upload.finalize_bulk_batch', finalize,
         ):
             result = await finalize_prepared_bulk_batch(
                 'job', 'batch', None, [('v1', 'video-v1.json.br')],
                 _config(), client='client', fm=MagicMock(),
-                id_from_filename=id_fn,
+                identities=identities,
             )
 
         self.assertIs(result, outcome)
         kwargs: dict = finalize.await_args.kwargs
         self.assertEqual(kwargs['progress_timeout_seconds'], 12.0)
-        self.assertIs(kwargs['id_from_filename'], id_fn)
+        self.assertIs(kwargs['identities'], identities)
         self.assertIsNone(kwargs['exchange_set'])
 
     async def test_finalize_returns_err_unchanged(self) -> None:

@@ -24,7 +24,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, UTC
 from pathlib import Path
-from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
+from typing import TYPE_CHECKING, Awaitable, TypeVar
 from uuid import uuid4
 
 import aiofiles.os
@@ -32,9 +32,13 @@ import orjson
 import websockets
 from httpx2 import Response, Timeout
 
+from .asset_files import FileIdentity, FileReplacedError
 from .exchange_client import ExchangeClient
 from .file_management import AssetFileManagement, atomic_write_bytes
-from .scraper_metrics import METRIC_UPLOADS_REJECTED
+from .scraper_metrics import (
+    METRIC_ASSET_FILE_CONFLICTS,
+    METRIC_UPLOADS_REJECTED,
+)
 
 if TYPE_CHECKING:
     from .youtube.exchange_channels_set import (
@@ -98,6 +102,10 @@ class BulkUploadState:
     # Files merged into a submitted record, keyed by the filename in
     # batch_records they were merged into; they share its fate.
     companions: dict[str, list[str]] = field(default_factory=dict)
+    # What each submitted file, companions included, looked like when it
+    # was read. A file that was replaced since is not part of this job.
+    # Empty in the state files of older uploaders.
+    identities: dict[str, FileIdentity] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         '''Serialise to a JSON-friendly dict.'''
@@ -115,6 +123,9 @@ class BulkUploadState:
             'created_at': self.created_at,
             'companions': {
                 k: list(v) for k, v in self.companions.items()
+            },
+            'identities': {
+                k: v.to_list() for k, v in self.identities.items()
             },
         }
 
@@ -136,6 +147,10 @@ class BulkUploadState:
             companions={
                 k: list(v)
                 for k, v in (data.get('companions') or {}).items()
+            },
+            identities={
+                k: FileIdentity.from_list(v)
+                for k, v in (data.get('identities') or {}).items()
             },
         )
 
@@ -277,11 +292,15 @@ def list_bulk_states(
         try:
             data: dict = orjson.loads(entry.read_bytes())
             states.append(BulkUploadState.from_dict(data))
+        except FileNotFoundError:
+            # Its job was finished while the directory was being read.
+            continue
         except (
             OSError,
             orjson.JSONDecodeError,
             KeyError,
             TypeError,
+            ValueError,
         ) as exc:
             _LOGGER.warning(
                 'Discarding unreadable bulk state file',
@@ -303,13 +322,15 @@ async def resume_pending_bulk_uploads(
     max_age: timedelta,
     poll_timeout_seconds: float = _RESUME_POLL_TIMEOUT_SECONDS,
     exchange_set: 'RedisExchangeChannelsSet | None' = None,
-    id_from_filename: Callable[[str], str] | None = None,
 ) -> None:
     '''
     Read ``<base_dir>/.bulk/`` on startup and reconcile every
     persisted bulk job against the API. State files of jobs
     submitted more than *max_age* ago are discarded without
-    asking the API; their source files stay in ``base_dir``.
+    asking the API; their source files stay in ``base_dir``. So are
+    state files of an older uploader, which did not record what the
+    submitted files looked like: without that, a result cannot be
+    applied without risking a file that was replaced since.
 
     * The API returns 404 → the job was never queued (or has
       been cleaned up by retention). Delete the state file; the
@@ -330,7 +351,9 @@ async def resume_pending_bulk_uploads(
     ``ExchangeClient`` is connected and *before* the live
     scrape / upload loop begins.
     '''
-    states: list[BulkUploadState] = list_bulk_states(fm)
+    states: list[BulkUploadState] = await asyncio.to_thread(
+        list_bulk_states, fm,
+    )
     if not states:
         return
     _LOGGER.info(
@@ -350,12 +373,24 @@ async def resume_pending_bulk_uploads(
             )
             await delete_bulk_state(fm, state.job_id)
             continue
+        if state.batch_records and not state.identities:
+            _LOGGER.info(
+                'Discarding bulk-upload state file of an older version; '
+                'its files are uploaded again',
+                extra={
+                    'job_id': state.job_id,
+                    'released_files': len(state.batch_records) + sum(
+                        len(merged) for merged in state.companions.values()
+                    ),
+                },
+            )
+            await delete_bulk_state(fm, state.job_id)
+            continue
         try:
             await _resume_one_bulk_state(
                 fm, client, exchange_url, state,
                 poll_timeout_seconds,
                 exchange_set=exchange_set,
-                id_from_filename=id_from_filename,
             )
         except Exception as exc:
             _LOGGER.warning(
@@ -373,7 +408,6 @@ async def _resume_one_bulk_state(
     state: BulkUploadState,
     poll_timeout_seconds: float,
     exchange_set: 'RedisExchangeChannelsSet | None' = None,
-    id_from_filename: Callable[[str], str] | None = None,
 ) -> None:
     '''
     Drive one persisted ``BulkUploadState`` through to a
@@ -426,14 +460,6 @@ async def _resume_one_bulk_state(
                 },
             )
             return
-    if id_from_filename is not None:
-        # State written by an older uploader may hold a stale key, e.g.
-        # rss-<channel_id> for channel-rss- files; re-derive every key
-        # so failures match the API's platform_content_id.
-        state.batch_records = [
-            (id_from_filename(fname), fname)
-            for _cid, fname in state.batch_records
-        ]
     results: 'BulkResults | None' = await fetch_settled_bulk_results(
         state.job_id, exchange_url, client,
         expected_total=len(state.batch_records),
@@ -442,10 +468,11 @@ async def _resume_one_bulk_state(
         state.batch_records, results, fm,
         state.batch_id, state.job_id,
         exchange_set=exchange_set,
-        id_from_filename=id_from_filename,
         platform=state.platform,
         entity=state.entity,
         companions=state.companions,
+        identities=state.identities,
+        stage='resume',
     )
     await delete_bulk_state(fm, state.job_id)
     _LOGGER.info(
@@ -1000,10 +1027,11 @@ async def apply_bulk_results(
     batch_id: str,
     job_id: str,
     exchange_set: 'RedisExchangeChannelsSet | None' = None,
-    id_from_filename: Callable[[str], str] | None = None,
     platform: str = 'unknown',
     entity: str = 'unknown',
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
+    stage: str = 'result',
 ) -> tuple[int, int, int, set[str]]:
     '''
     Reconcile a failures-only results payload against the files we
@@ -1032,13 +1060,17 @@ async def apply_bulk_results(
     any check fails — or *results* is ``None`` (fetch error /
     un-upgraded server) — the whole batch is left for retry.
 
-    When *exchange_set* and *id_from_filename* are supplied, the
-    channel_ids derived from successful filenames are SADDed into the
-    set in a single trailing batch.
+    When *exchange_set* is supplied, the content ids of the successful
+    records are SADDed into the set in a single trailing batch.
 
     *companions* maps a submitted filename to the other files whose
     data was merged into its record; they are marked uploaded with
     it, and otherwise left in place.
+
+    *identities* maps every submitted file, companions included, to what
+    it looked like when it was read. A file that was replaced since, or
+    that has no entry, is left in place; ``None`` moves whatever file is
+    there. *stage* is the label for counting replaced files.
 
     Returns ``(success, failed, missing, success_ids)`` where
     ``missing`` is the count of records left unreconciled (0 on the
@@ -1108,9 +1140,11 @@ async def apply_bulk_results(
     success_ids: set[str]
     success_count, success_ids = await _mark_salvaged(
         batch_records, failed_files, fm, job_id,
-        exchange_set, id_from_filename,
+        exchange_set,
         platform=platform, entity=entity,
         companions=companions,
+        identities=identities,
+        stage=stage,
     )
     failure_count: int = len(failed_files)
 
@@ -1128,45 +1162,108 @@ async def apply_bulk_results(
     return success_count, failure_count, 0, success_ids
 
 
-async def _reject_file(
-    filename: str,
-    entry: dict,
-    fm: AssetFileManagement,
-    job_id: str,
-    platform: str,
-    entity: str,
-) -> None:
-    '''Move one permanently rejected record into ``rejected/``.'''
-    reason: str = str(entry.get('reason') or '')
-    error_class: str = str(entry.get('error_class') or 'unknown')
-    try:
-        moved: Path | None = await fm.mark_rejected(
-            filename, reason, error_class, job_id,
-        )
-    except OSError as exc:
+@dataclass(frozen=True)
+class _SubmittedFiles:
+    '''Applies the outcome of one job to its files, but only to files
+    that are still what was submitted.'''
+
+    fm: AssetFileManagement
+    identities: dict[str, FileIdentity] | None
+    job_id: str
+    platform: str
+    entity: str
+    stage: str
+
+    def _unknown(self, filename: str) -> bool:
+        '''Whether nothing tells what *filename* looked like.'''
+        if self.identities is None or filename in self.identities:
+            return False
         logging.warning(
-            'Could not move rejected file, leaving it for retry',
-            exc=exc,
-            extra={'filename': filename, 'job_id': job_id},
+            'Submitted file has no recorded identity, leaving it in '
+            'place',
+            extra={'filename': filename, 'job_id': self.job_id},
         )
-        return
-    if moved is None:
+        return True
+
+    def _expected(self, filename: str) -> FileIdentity | None:
+        if self.identities is None:
+            return None
+        return self.identities[filename]
+
+    def _count_conflict(self, filename: str) -> None:
+        METRIC_ASSET_FILE_CONFLICTS.labels(
+            platform=self.platform, entity=self.entity, stage=self.stage,
+        ).inc()
+        logging.info(
+            'Submitted file was replaced, leaving the new one in place',
+            extra={'filename': filename, 'job_id': self.job_id},
+        )
+
+    async def mark_uploaded(self, filename: str) -> bool:
+        '''Mark a file uploaded that the API accepted. Returns False if
+        the file could not be moved. A file that was replaced or is gone
+        needs no move, so that is not a failure.'''
+        if self._unknown(filename):
+            return True
+        try:
+            await self.fm.mark_uploaded(
+                filename, expected=self._expected(filename),
+            )
+        except FileReplacedError:
+            self._count_conflict(filename)
+        except FileNotFoundError:
+            logging.info(
+                'Submitted file is already gone',
+                extra={'filename': filename, 'job_id': self.job_id},
+            )
+        except OSError as exc:
+            logging.warning(
+                'Bulk record succeeded but mark_uploaded failed',
+                exc=exc,
+                extra={'filename': filename, 'job_id': self.job_id},
+            )
+            return False
+        return True
+
+    async def reject(self, filename: str, entry: dict) -> None:
+        '''Move one permanently rejected record into ``rejected/``.'''
+        if self._unknown(filename):
+            return
+        reason: str = str(entry.get('reason') or '')
+        error_class: str = str(entry.get('error_class') or 'unknown')
+        try:
+            moved: Path | None = await self.fm.mark_rejected(
+                filename, reason, error_class, self.job_id,
+                expected=self._expected(filename),
+            )
+        except FileReplacedError:
+            self._count_conflict(filename)
+            return
+        except OSError as exc:
+            logging.warning(
+                'Could not move rejected file, leaving it for retry',
+                exc=exc,
+                extra={'filename': filename, 'job_id': self.job_id},
+            )
+            return
+        if moved is None:
+            logging.warning(
+                'Rejected file is already gone',
+                extra={'filename': filename, 'job_id': self.job_id},
+            )
+            return
+        METRIC_UPLOADS_REJECTED.labels(
+            platform=self.platform, entity=self.entity,
+            error_class=error_class,
+        ).inc()
         logging.warning(
-            'Rejected file is already gone',
-            extra={'filename': filename, 'job_id': job_id},
+            'Bulk record permanently rejected',
+            extra={
+                'filename': filename, 'job_id': self.job_id,
+                'reason': reason, 'error_class': error_class,
+                'rejected_path': str(moved),
+            },
         )
-        return
-    METRIC_UPLOADS_REJECTED.labels(
-        platform=platform, entity=entity, error_class=error_class,
-    ).inc()
-    logging.warning(
-        'Bulk record permanently rejected',
-        extra={
-            'filename': filename, 'job_id': job_id,
-            'reason': reason, 'error_class': error_class,
-            'rejected_path': str(moved),
-        },
-    )
 
 
 async def _mark_salvaged(
@@ -1175,25 +1272,32 @@ async def _mark_salvaged(
     fm: AssetFileManagement,
     job_id: str,
     exchange_set: 'RedisExchangeChannelsSet | None',
-    id_from_filename: Callable[[str], str] | None,
     platform: str = 'unknown',
     entity: str = 'unknown',
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
+    stage: str = 'result',
 ) -> tuple[int, set[str]]:
     '''Mark every submitted record not in *failed_files* uploaded
     (success or duplicate), and move a permanently rejected record into
     ``rejected/``. Returns ``(success_count, success_ids)``. A
     ``mark_uploaded`` OSError leaves that one file for retry without
-    aborting the batch.
+    aborting the batch. A file that was replaced after it was submitted
+    stays pending, and its record still counts as a success.
 
     A rejected record is not an upload: it is not marked uploaded, its
     id is not added to *success_ids*, and its channel is not recorded
     in *exchange_set*, so the scraper revisits the channel instead of
     treating it as done.
     '''
+    files: _SubmittedFiles = _SubmittedFiles(
+        fm=fm, identities=identities, job_id=job_id,
+        platform=platform, entity=entity, stage=stage,
+    )
     success_count: int = 0
-    ids_to_add: set[str] = set()
     success_ids: set[str] = set()
+    content_id: str
+    filename: str
     for content_id, filename in batch_records:
         if filename in failed_files:
             entry: dict | None = failed_files[filename]
@@ -1203,38 +1307,19 @@ async def _mark_salvaged(
                     extra={'filename': filename, 'job_id': job_id},
                 )
                 continue
-            await _reject_file(
-                filename, entry, fm, job_id, platform, entity,
-            )
+            await files.reject(filename, entry)
             continue
-        try:
-            await fm.mark_uploaded(filename)
-        except OSError as exc:
-            logging.warning(
-                'Bulk record succeeded but mark_uploaded failed',
-                exc=exc,
-                extra={'filename': filename, 'job_id': job_id},
-            )
+        if not await files.mark_uploaded(filename):
             continue
         companion: str
         for companion in (companions or {}).get(filename, []):
-            try:
-                await fm.mark_uploaded(companion)
-            except OSError as exc:
-                logging.warning(
-                    'Bulk record succeeded but mark_uploaded of a '
-                    'merged file failed',
-                    exc=exc,
-                    extra={'filename': companion, 'job_id': job_id},
-                )
+            await files.mark_uploaded(companion)
         success_count += 1
         if content_id:
             success_ids.add(content_id)
-        if exchange_set is not None and id_from_filename is not None:
-            ids_to_add.add(id_from_filename(filename))
 
-    if exchange_set is not None and ids_to_add:
-        await exchange_set.add_many(ids_to_add)
+    if exchange_set is not None and success_ids:
+        await exchange_set.add_many(set(success_ids))
     return success_count, success_ids
 
 
@@ -1251,6 +1336,7 @@ async def post_bulk_batch(
     fm: AssetFileManagement,
     filename_prefix: str,
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
 ) -> tuple[str, str, BulkBatchOutcome | None]:
     '''
     POST one prepared batch to the bulk endpoint, persist the
@@ -1397,6 +1483,7 @@ async def post_bulk_batch(
             batch_records=list(batch_records),
             created_at=datetime.now(UTC).isoformat(),
             companions=dict(companions or {}),
+            identities=dict(identities or {}),
         ),
     )
     return job_id, batch_id, None
@@ -1412,10 +1499,10 @@ async def finalize_bulk_batch(
     fm: AssetFileManagement,
     progress_timeout_seconds: float,
     exchange_set: 'RedisExchangeChannelsSet | None' = None,
-    id_from_filename: Callable[[str], str] | None = None,
     platform: str = 'unknown',
     entity: str = 'unknown',
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
 ) -> BulkBatchOutcome:
     '''
     Wait for the job's terminal status, fetch its per-record
@@ -1454,10 +1541,10 @@ async def finalize_bulk_batch(
     success, failed, missing, success_ids = await apply_bulk_results(
         batch_records, results, fm, batch_id, job_id,
         exchange_set=exchange_set,
-        id_from_filename=id_from_filename,
         platform=platform,
         entity=entity,
         companions=companions,
+        identities=identities,
     )
     # Reconciliation done — drop the state file so resume on the
     # next startup doesn't re-process a job we've already handled.

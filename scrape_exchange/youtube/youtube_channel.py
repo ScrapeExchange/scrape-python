@@ -10,6 +10,7 @@ import asyncio
 import os
 import re
 import time
+from pathlib import Path
 
 from typing import Awaitable, Callable, Self
 from logging import Logger
@@ -17,7 +18,7 @@ from logging import getLogger
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
-from ..brotli import brotli_write_async
+from ..asset_files import install_asset
 import orjson
 
 import httpx2
@@ -2107,7 +2108,9 @@ class YouTubeChannel:
                 file_path: str = os.path.join(
                     save_dir, f'{VIDEO_FILE_PREFIX}{video_id}.json.br'
                 )
-                await brotli_write_async(file_path, video.to_dict())
+                await asyncio.to_thread(
+                    install_asset, Path(file_path), video.to_dict(),
+                )
 
                 videos_imported += 1
                 already_ingested_videos[video_id] = (

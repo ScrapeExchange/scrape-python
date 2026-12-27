@@ -15,19 +15,26 @@ import logging
 import sys
 
 from collections import Counter
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import AliasChoices, Field, field_validator
 
-from scrape_exchange.brotli import brotli_write_async
+from scrape_exchange.asset_files import (
+    AssetSnapshot,
+    FileIdentity,
+    FileReplacedError,
+    install_asset,
+)
 from scrape_exchange.datatypes import Platform
 from scrape_exchange.exchange_client import ExchangeClient
 from scrape_exchange.file_management import (
     AssetFileManagement,
     CHANNEL_FILE_PREFIX,
+    CHANNEL_PARTIAL_FILE_PREFIX,
+    CHANNEL_RSS_FILE_PREFIX,
     COMPRESSED_JSON_SUFFIX,
     VIDEO_MIN_FILE_PREFIX,
     VIDEO_YTDLP_FILE_PREFIX,
@@ -88,6 +95,9 @@ class ChannelEvidence:
     uploaded: bool = False
     file_manager: AssetFileManagement | None = None
     api_entry: GetDataResponseModel | None = None
+    # Of the local file this was read from; no other file is replaced.
+    identity: FileIdentity | None = None
+    scraped_timestamp: str | None = None
 
 
 @dataclass
@@ -98,6 +108,9 @@ class VideoEvidence:
     uploaded: bool = False
     file_manager: AssetFileManagement | None = None
     api_entry: GetDataResponseModel | None = None
+    # Of the local file this was read from; no other file is replaced.
+    identity: FileIdentity | None = None
+    scraped_timestamp: str | None = None
 
 
 @dataclass
@@ -128,6 +141,8 @@ class RunSummary:
     channels_seen: int = 0
     channels_planned: int = 0
     local_writes: int = 0
+    # Files that a scraper or uploader changed after they were read.
+    local_skipped: int = 0
     redis_writes: int = 0
     remote_writes: int = 0
     failures: list[str] = field(default_factory=list)
@@ -390,8 +405,13 @@ def _redis_counts_key(channel_id: str) -> str:
 
 
 def _is_channel_file(filename: str) -> bool:
+    '''Whether this is a complete channel record: the backfill writes
+    whole records, which a partial or RSS one is not.'''
     return (
         filename.startswith(CHANNEL_FILE_PREFIX)
+        and not filename.startswith(
+            (CHANNEL_PARTIAL_FILE_PREFIX, CHANNEL_RSS_FILE_PREFIX),
+        )
         and filename.endswith(COMPRESSED_JSON_SUFFIX)
     )
 
@@ -431,10 +451,10 @@ async def _read_local_channel_file(
     uploaded: bool,
 ) -> ChannelEvidence | None:
     try:
-        data: dict = (
-            await fm.read_uploaded(filename)
-            if uploaded else await fm.read_file(filename)
+        snapshot: AssetSnapshot = await fm.snapshot(
+            filename, uploaded=uploaded,
         )
+        data: dict = snapshot.decode()
         channel: YouTubeChannel = YouTubeChannel.from_dict(data)
     except Exception as exc:
         LOGGER.warning(
@@ -450,6 +470,8 @@ async def _read_local_channel_file(
         filename=filename,
         uploaded=uploaded,
         file_manager=fm,
+        identity=snapshot.identity,
+        scraped_timestamp=data.get('scraped_timestamp'),
     )
 
 
@@ -515,10 +537,10 @@ async def _read_local_video_file(
     uploaded: bool,
 ) -> VideoEvidence | None:
     try:
-        data: dict = (
-            await fm.read_uploaded(filename)
-            if uploaded else await fm.read_file(filename)
+        snapshot: AssetSnapshot = await fm.snapshot(
+            filename, uploaded=uploaded,
         )
+        data: dict = snapshot.decode()
         video: YouTubeVideo = YouTubeVideo.from_dict(data)
     except Exception as exc:
         LOGGER.warning(
@@ -534,6 +556,8 @@ async def _read_local_video_file(
         filename=filename,
         uploaded=uploaded,
         file_manager=fm,
+        identity=snapshot.identity,
+        scraped_timestamp=data.get('scraped_timestamp'),
     )
 
 
@@ -880,8 +904,7 @@ async def _write_local_channel(
     error: str | None = validator.validate(data)
     if error:
         raise ValueError(f'channel validation failed: {error}')
-    fm_path: Path = evidence_fm_path(evidence)
-    await brotli_write_async(fm_path, data)
+    await _replace_evidence_file(evidence, data)
 
 
 def evidence_fm_path(evidence: ChannelEvidence | VideoEvidence) -> Path:
@@ -894,6 +917,38 @@ def evidence_fm_path(evidence: ChannelEvidence | VideoEvidence) -> Path:
     return directory / evidence.filename
 
 
+async def _replace_evidence_file(
+    evidence: ChannelEvidence | VideoEvidence, data: dict,
+) -> None:
+    '''Replace the file *evidence* was read from, and only that one. It
+    keeps its mtime: it is not a newer scrape.'''
+    if evidence.identity is None:
+        raise ValueError('local evidence is missing its file identity')
+    if evidence.scraped_timestamp is not None:
+        data['scraped_timestamp'] = evidence.scraped_timestamp
+    await asyncio.to_thread(
+        install_asset, evidence_fm_path(evidence), data,
+        expected=evidence.identity, mtime_ns=evidence.identity.mtime_ns,
+    )
+
+
+async def _count_local_write(
+    summary: RunSummary, write: Awaitable[None], label: str,
+) -> None:
+    '''Await *write* and count its outcome in *summary*.'''
+    try:
+        await write
+        summary.local_writes += 1
+    except (FileReplacedError, FileNotFoundError) as exc:
+        summary.local_skipped += 1
+        LOGGER.info(
+            'Skipped a local file that changed after it was read',
+            extra={'record': label, 'error': str(exc)},
+        )
+    except Exception as exc:
+        _record_failure(summary, f'{label} write: {exc}')
+
+
 async def _write_local_video(
     evidence: VideoEvidence,
     validator: SchemaValidator,
@@ -904,7 +959,7 @@ async def _write_local_video(
     error: str | None = validator.validate(data)
     if error:
         raise ValueError(f'video validation failed: {error}')
-    await brotli_write_async(evidence_fm_path(evidence), data)
+    await _replace_evidence_file(evidence, data)
 
 
 async def _post_record(
@@ -1094,16 +1149,13 @@ async def run(settings: BackfillSettings) -> RunSummary:
                         country=plan.channel_country_update,
                     )
                     if settings.apply_local and evidence.source == 'local':
-                        try:
-                            await _write_local_channel(
+                        await _count_local_write(
+                            summary,
+                            _write_local_channel(
                                 evidence, channel_validator,
-                            )
-                            summary.local_writes += 1
-                        except Exception as exc:
-                            _record_failure(
-                                summary,
-                                f'{channel_id}: local channel write: {exc}',
-                            )
+                            ),
+                            f'{channel_id}: local channel',
+                        )
                     if settings.apply_remote and client is not None:
                         try:
                             data = channel_record(evidence.channel)
@@ -1128,16 +1180,13 @@ async def run(settings: BackfillSettings) -> RunSummary:
                     continue
                 video_evidence.video.channel_country = update.value
                 if settings.apply_local and video_evidence.source == 'local':
-                    try:
-                        await _write_local_video(
+                    await _count_local_write(
+                        summary,
+                        _write_local_video(
                             video_evidence, video_validator,
-                        )
-                        summary.local_writes += 1
-                    except Exception as exc:
-                        _record_failure(
-                            summary,
-                            f'{channel_id}: local video write: {exc}',
-                        )
+                        ),
+                        f'{channel_id}: local video',
+                    )
                 if settings.apply_remote and client is not None:
                     try:
                         data = video_evidence.video.to_dict()
@@ -1248,6 +1297,7 @@ async def async_main() -> int:
             'channels_seen': summary.channels_seen,
             'channels_planned': summary.channels_planned,
             'local_writes': summary.local_writes,
+            'local_skipped': summary.local_skipped,
             'redis_writes': summary.redis_writes,
             'remote_writes': summary.remote_writes,
             'failures': len(summary.failures),
@@ -1257,6 +1307,7 @@ async def async_main() -> int:
         f'summary channels_seen={summary.channels_seen} '
         f'channels_planned={summary.channels_planned} '
         f'local_writes={summary.local_writes} '
+        f'local_skipped={summary.local_skipped} '
         f'redis_writes={summary.redis_writes} '
         f'remote_writes={summary.remote_writes} '
         f'failures={len(summary.failures)}'

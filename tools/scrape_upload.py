@@ -22,8 +22,8 @@ import signal
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from datetime import timedelta
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
@@ -33,8 +33,18 @@ import redis.asyncio as aioredis
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
+from scrape_exchange.asset_files import (
+    AssetSnapshot,
+    FileIdentity,
+    FileReplacedError,
+)
+from scrape_exchange.asset_names import (
+    CREATOR_ID_PREFIXES,
+    CREATOR_NAME_PREFIXES,
+)
 from scrape_exchange.bulk_upload import (
     BulkBatchOutcome,
+    BulkUploadState,
     bulk_state_is_stale,
     delete_bulk_state,
     list_bulk_states,
@@ -59,6 +69,7 @@ from scrape_exchange.exchange_client import (
 )
 from scrape_exchange.file_management import (
     CHANNEL_FILE_PREFIX,
+    CHANNEL_PARTIAL_FILE_PREFIX,
     CHANNEL_RSS_FILE_PREFIX,
     COMPRESSED_JSON_SUFFIX,
     VIDEO_MIN_FILE_PREFIX,
@@ -76,6 +87,7 @@ from scrape_exchange.onlyfans.onlyfans_creator import OnlyFansCreator
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.schema_validator import SchemaValidator, fetch_schema_dict
 from scrape_exchange.scraper_metrics import (
+    METRIC_ASSET_FILE_CONFLICTS,
     METRIC_BACKLOG_UPLOAD_STATE_ERRORS,
     METRIC_BULK_JOBS_IN_FLIGHT,
     METRIC_BULK_UPLOAD_DUPLICATES,
@@ -167,6 +179,12 @@ class AssetDescriptor:
     # channel id after the prefix, but must not rank below (and be
     # cleaned up as superseded by) channel- files.
     id_prefixes: tuple[str, ...] = ()
+    # Prefixes of files named after a username. Usernames can change
+    # hands, so these files are uploaded but never superseded by name.
+    username_prefixes: tuple[str, ...] = ()
+    # Fields that the scrapers add for the uploader; the schema does not
+    # know them, so they are removed before validation and upload.
+    local_only_fields: tuple[str, ...] = ()
 
     @property
     def prefix_rankings(self) -> dict[str, list[str]]:
@@ -277,20 +295,26 @@ ASSET_DESCRIPTORS: dict[tuple[str, str], AssetDescriptor] = {
     ('onlyfans', 'creator'): AssetDescriptor(
         platform='onlyfans',
         entity='creator',
-        prefixes=(ONLYFANS_CREATOR_PREFIX,),
+        prefixes=(CREATOR_ID_PREFIXES['onlyfans'],),
         schema_owner='drand',
         schema_version='0.0.1',
         filename_prefix='onlyfans-creators',
         load_record=_onlyfans_creator_record,
+        username_prefixes=(
+            ONLYFANS_CREATOR_PREFIX, CREATOR_NAME_PREFIXES['onlyfans'],
+        ),
     ),
     ('twitch', 'creator'): AssetDescriptor(
         platform='twitch',
         entity='creator',
-        prefixes=(TWITCH_CREATOR_PREFIX,),
+        prefixes=(CREATOR_ID_PREFIXES['twitch'],),
         schema_owner='drand',
         schema_version='0.0.1',
         filename_prefix='twitch-creators',
         load_record=_twitch_creator_record,
+        username_prefixes=(
+            TWITCH_CREATOR_PREFIX, CREATOR_NAME_PREFIXES['twitch'],
+        ),
     ),
     ('youtube', 'video'): AssetDescriptor(
         platform='youtube',
@@ -300,6 +324,7 @@ ASSET_DESCRIPTORS: dict[tuple[str, str], AssetDescriptor] = {
         schema_version='0.0.2',
         filename_prefix='videos',
         load_record=_youtube_video_record,
+        local_only_fields=('scraped_timestamp',),
     ),
     ('youtube', 'channel'): AssetDescriptor(
         platform='youtube',
@@ -309,7 +334,10 @@ ASSET_DESCRIPTORS: dict[tuple[str, str], AssetDescriptor] = {
         schema_version='0.0.2',
         filename_prefix='channels',
         load_record=_youtube_channel_record,
-        id_prefixes=(CHANNEL_RSS_FILE_PREFIX,),
+        id_prefixes=(
+            CHANNEL_RSS_FILE_PREFIX, CHANNEL_PARTIAL_FILE_PREFIX,
+        ),
+        local_only_fields=('scraped_timestamp',),
     ),
     ('tiktok', 'video'): AssetDescriptor(
         platform='tiktok',
@@ -323,11 +351,14 @@ ASSET_DESCRIPTORS: dict[tuple[str, str], AssetDescriptor] = {
     ('tiktok', 'creator'): AssetDescriptor(
         platform='tiktok',
         entity='creator',
-        prefixes=(TIKTOK_CREATOR_PREFIX,),
+        prefixes=(CREATOR_ID_PREFIXES['tiktok'],),
         schema_owner='drand',
         schema_version='0.0.1',
         filename_prefix='tiktok-creators',
         load_record=_tiktok_creator_record,
+        username_prefixes=(
+            TIKTOK_CREATOR_PREFIX, CREATOR_NAME_PREFIXES['tiktok'],
+        ),
     ),
     ('tiktok', 'hashtag'): AssetDescriptor(
         platform='tiktok',
@@ -341,11 +372,14 @@ ASSET_DESCRIPTORS: dict[tuple[str, str], AssetDescriptor] = {
     ('instagram', 'creator'): AssetDescriptor(
         platform='instagram',
         entity='creator',
-        prefixes=(INSTAGRAM_CREATOR_PREFIX,),
+        prefixes=(CREATOR_ID_PREFIXES['instagram'],),
         schema_owner='drand',
         schema_version='0.0.1',
         filename_prefix='instagram-creators',
         load_record=_instagram_creator_record,
+        username_prefixes=(
+            INSTAGRAM_CREATOR_PREFIX, CREATOR_NAME_PREFIXES['instagram'],
+        ),
     ),
 }
 
@@ -691,6 +725,23 @@ class AssetProcessingContext:
     fm: AssetFileManagement
     descriptor: AssetDescriptor
     state: Any = None
+    # The file being prepared. Pass it as ``expected`` when moving or
+    # deleting that file.
+    identity: FileIdentity | None = None
+
+
+@dataclass(frozen=True)
+class PreparedAsset:
+    '''One file that is ready to upload.'''
+
+    # The id the API reports results by; empty if the record of a
+    # creator has none.
+    content_id: str
+    filename: str
+    line: bytes
+    record: dict[str, Any]
+    identity: FileIdentity
+    scraped_at: datetime | None
 
 
 class AssetProcessor:
@@ -752,13 +803,8 @@ class AssetProcessor:
         self,
         context: AssetProcessingContext,
     ) -> dict[str, Any]:
-        return {
-            'id_from_filename': (
-                lambda filename: content_id_from_filename(
-                    filename, context.descriptor,
-                )
-            ),
-        }
+        del context
+        return {}
 
     def background_kwargs(
         self,
@@ -905,7 +951,9 @@ class YouTubeChannelProcessor(AssetProcessor):
             mode='full',
             source='scrape_upload_corrupt_channel_file',
         )
-        await context.fm.delete(filename, fail_ok=False)
+        await context.fm.delete(
+            filename, fail_ok=False, expected=context.identity,
+        )
         return True
 
     def bulk_kwargs(
@@ -936,7 +984,7 @@ async def _mark_video_invalid(
             'reason': reason,
         },
     )
-    await context.fm.mark_invalid(filename)
+    await context.fm.mark_invalid(filename, expected=context.identity)
 
 
 @dataclass(frozen=True)
@@ -1043,7 +1091,9 @@ class YouTubeVideoProcessor(AssetProcessor):
     ) -> dict[str, Any] | None:
         state: YouTubeVideoProcessorState = context.state
         if await self._is_uploaded(state, content_id):
-            await context.fm.mark_uploaded(filename)
+            await context.fm.mark_uploaded(
+                filename, expected=context.identity,
+            )
             return None
         video: YouTubeVideo = YouTubeVideo.from_dict(data)
         if is_too_old(
@@ -1062,7 +1112,11 @@ class YouTubeVideoProcessor(AssetProcessor):
                 redis=getattr(state.creator_map, 'redis_client', None),
             )
             try:
-                await context.fm.delete(filename)
+                await context.fm.delete(
+                    filename, expected=context.identity,
+                )
+            except FileReplacedError:
+                raise
             except FileNotFoundError:
                 # Another uploader already removed this source.
                 pass
@@ -1126,7 +1180,9 @@ class YouTubeVideoProcessor(AssetProcessor):
             content_id,
             source='scrape_upload_corrupt_video_file',
         )
-        await context.fm.delete(filename, fail_ok=False)
+        await context.fm.delete(
+            filename, fail_ok=False, expected=context.identity,
+        )
         return True
 
     async def prefetch(
@@ -1273,6 +1329,10 @@ class TikTokCreatorProcessor(AssetProcessor):
         exc: brotli.error,
     ) -> bool:
         del exc
+        if not is_username_file(filename, context.descriptor):
+            # The queue finds creators by username; an account ID in
+            # its place would be scraped as someone's username.
+            return False
         state: TikTokCreatorProcessorState = context.state
         if state.queue is not None:
             await state.queue.schedule_if_absent(
@@ -1280,7 +1340,9 @@ class TikTokCreatorProcessor(AssetProcessor):
                 content_id,
                 0,
             )
-            await context.fm.delete(filename, fail_ok=False)
+            await context.fm.delete(
+                filename, fail_ok=False, expected=context.identity,
+            )
         return True
 
 
@@ -1325,6 +1387,10 @@ class InstagramCreatorProcessor(AssetProcessor):
         exc: brotli.error,
     ) -> bool:
         del exc
+        if not is_username_file(filename, context.descriptor):
+            # The queue finds creators by username; an account ID in
+            # its place would be scraped as someone's username.
+            return False
         state: InstagramCreatorProcessorState = context.state
         if state.queue is not None:
             await state.queue.schedule_if_absent(
@@ -1332,7 +1398,9 @@ class InstagramCreatorProcessor(AssetProcessor):
                 content_id,
                 0,
             )
-            await context.fm.delete(filename, fail_ok=False)
+            await context.fm.delete(
+                filename, fail_ok=False, expected=context.identity,
+            )
         return True
 
 
@@ -1393,7 +1461,9 @@ class TikTokVideoProcessor(AssetProcessor):
             content_id,
             source='scrape_upload_corrupt_video_file',
         )
-        await context.fm.delete(filename, fail_ok=False)
+        await context.fm.delete(
+            filename, fail_ok=False, expected=context.identity,
+        )
         return True
 
 
@@ -1518,10 +1588,14 @@ def is_upload_file(filename: str, descriptor: AssetDescriptor) -> bool:
         return False
     if AssetFileManagement.is_marker(filename):
         return False
-    return any(
-        filename.startswith(prefix)
-        for prefix in descriptor.prefixes
+    return filename.startswith(
+        descriptor.prefixes + descriptor.username_prefixes,
     )
+
+
+def is_username_file(filename: str, descriptor: AssetDescriptor) -> bool:
+    '''Whether *filename* names a creator by username, not by ID.'''
+    return filename.startswith(descriptor.username_prefixes)
 
 
 def content_id_from_filename(
@@ -1529,6 +1603,7 @@ def content_id_from_filename(
 ) -> str:
     candidates: tuple[str, ...] = (
         descriptor.prefixes + descriptor.id_prefixes
+        + descriptor.username_prefixes
     )
     for prefix in sorted(candidates, key=len, reverse=True):
         if filename.startswith(prefix):
@@ -1588,7 +1663,11 @@ async def prepare_asset_line(
     client: ExchangeClient | None = None,
     processor: AssetProcessor | None = None,
     state: Any = None,
-) -> tuple[str, str, bytes, dict[str, Any]] | None:
+) -> PreparedAsset | None:
+    '''Read, convert and validate one pending file. Returns ``None`` if
+    there is nothing to upload: the file was already uploaded, is not
+    valid (then it is marked), or changed while it was being read (then
+    a later pass picks it up).'''
     content_id: str = content_id_from_filename(filename, descriptor)
     active_processor: AssetProcessor = (
         processor if processor is not None else processor_for(descriptor)
@@ -1600,16 +1679,93 @@ async def prepare_asset_line(
         descriptor=descriptor,
         state=state,
     )
-    if fm.is_superseded(filename):
-        logging.debug(
-            'Asset file superseded, deleting',
-            extra={'filename': filename, 'content_id': content_id},
-        )
-        await fm.delete(filename, fail_ok=False)
-        return None
-
+    log_extra: dict[str, Any] = {
+        'filename': filename, 'content_id': content_id,
+    }
     try:
-        data: dict[str, Any] = await fm.read_file(filename)
+        return await _prepare_file(
+            filename, content_id, context, active_processor, validator,
+        )
+    except FileReplacedError:
+        METRIC_ASSET_FILE_CONFLICTS.labels(
+            platform=descriptor.platform, entity=descriptor.entity,
+            stage='prepare',
+        ).inc()
+        logging.debug(
+            'Asset file was replaced while preparing it', extra=log_extra,
+        )
+    except FileNotFoundError:
+        # Listed, then moved to uploaded/ or deleted.
+        logging.debug(
+            'Asset file vanished before upload', extra=log_extra,
+        )
+    return None
+
+
+def _take_scraped_at(
+    data: Any, descriptor: AssetDescriptor,
+) -> datetime | None:
+    '''Return the scrape time of *data*, or ``None`` if it has no usable
+    one, and remove the descriptor's local-only fields from *data*.'''
+    if not isinstance(data, dict):
+        return None
+    value: Any = data.get('scraped_timestamp')
+    name: str
+    for name in descriptor.local_only_fields:
+        data.pop(name, None)
+    try:
+        scraped_at: datetime = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return scraped_at if scraped_at.tzinfo is not None else None
+
+
+def _payload_content_id(
+    record: dict[str, Any], filename: str,
+    descriptor: AssetDescriptor, validator: SchemaValidator,
+) -> str:
+    '''The id the API reports results by, see
+    :attr:`PreparedAsset.content_id`.'''
+    content_id: str | None = validator.content_id(record)
+    if content_id:
+        return content_id
+    if descriptor.entity == 'creator':
+        # The API does not derive an id from the filename, and a
+        # username is not one.
+        return ''
+    return content_id_from_filename(filename, descriptor)
+
+
+async def _prepare_file(
+    filename: str,
+    content_id: str,
+    context: AssetProcessingContext,
+    active_processor: AssetProcessor,
+    validator: SchemaValidator,
+) -> PreparedAsset | None:
+    ''':func:`prepare_asset_line`, for a file that does not change.
+
+    :raises FileReplacedError: if the file was replaced meanwhile.
+    :raises FileNotFoundError: if the file is gone.
+    '''
+    fm: AssetFileManagement = context.fm
+    descriptor: AssetDescriptor = context.descriptor
+    try:
+        probed: FileIdentity
+        superseded: bool
+        probed, superseded = await fm.probe(filename)
+        if superseded:
+            logging.debug(
+                'Asset file superseded, deleting',
+                extra={'filename': filename, 'content_id': content_id},
+            )
+            await fm.delete(filename, fail_ok=False, expected=probed)
+            return None
+        snapshot: AssetSnapshot = await fm.snapshot(filename)
+        context = replace(context, identity=snapshot.identity)
+        data: dict[str, Any] = await asyncio.to_thread(snapshot.decode)
+    except (FileReplacedError, FileNotFoundError):
+        raise
     except brotli.error as exc:
         handled: bool = await active_processor.handle_brotli_error(
             filename=filename,
@@ -1624,14 +1780,7 @@ async def prepare_asset_line(
             exc_info=exc,
             extra={'filename': filename, 'content_id': content_id},
         )
-        await fm.mark_invalid(filename)
-        return None
-    except FileNotFoundError:
-        # Listed, then moved to uploaded/ or deleted before the read.
-        logging.debug(
-            'Asset file vanished before upload',
-            extra={'filename': filename, 'content_id': content_id},
-        )
+        await fm.mark_invalid(filename, expected=context.identity)
         return None
     except Exception as exc:
         logging.warning(
@@ -1644,6 +1793,7 @@ async def prepare_asset_line(
         )
         return None
 
+    scraped_at: datetime | None = _take_scraped_at(data, descriptor)
     try:
         record: dict[str, Any] | None = (
             await active_processor.prepare_record(
@@ -1653,6 +1803,8 @@ async def prepare_asset_line(
                 context=context,
             )
         )
+    except (FileReplacedError, FileNotFoundError):
+        raise
     except VideoAgeConfigurationError:
         # A configuration error must stop the uploader, not become a
         # local .invalid marker or an endlessly deferred record.
@@ -1673,7 +1825,7 @@ async def prepare_asset_line(
                 'error': repr(exc),
             },
         )
-        await fm.mark_invalid(filename)
+        await fm.mark_invalid(filename, expected=context.identity)
         return None
     if record is None:
         return None
@@ -1693,10 +1845,20 @@ async def prepare_asset_line(
             'entity': descriptor.entity,
             'content_id': content_id,
         },
+        identity=snapshot.identity,
     ):
         return None
 
-    return content_id, filename, ndjson_line(record), record
+    return PreparedAsset(
+        content_id=_payload_content_id(
+            record, filename, descriptor, validator,
+        ),
+        filename=filename,
+        line=ndjson_line(record),
+        record=record,
+        identity=snapshot.identity,
+        scraped_at=scraped_at,
+    )
 
 
 async def resume_bulk_target(
@@ -1831,6 +1993,7 @@ async def _finalize_in_background(
     batch_id: str,
     batch_records: list[tuple[str, str]],
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
 ) -> None:
     '''Wait for one POSTed job, apply its results and emit metrics.
     Always frees its files, even on error or cancellation.'''
@@ -1848,6 +2011,7 @@ async def _finalize_in_background(
             client=client,
             fm=target.fm,
             companions=companions,
+            identities=identities,
             **processor.bulk_kwargs(context),
         )
         await _emit_batch_outcome(
@@ -1906,6 +2070,7 @@ async def _post_batch(
     batch_buf: bytearray,
     batch_records: list[tuple[str, str]],
     companions: dict[str, list[str]] | None = None,
+    identities: dict[str, FileIdentity] | None = None,
 ) -> int:
     '''POST one batch and hand its finalize to a background task.
     Returns the number of records POSTed; 0 for an empty batch or a
@@ -1926,6 +2091,7 @@ async def _post_batch(
         client=client,
         fm=target.fm,
         companions=companions,
+        identities=identities,
     )
     # Also after a failed POST, so a failing API is not sent a small
     # batch on every drain.
@@ -1946,6 +2112,7 @@ async def _post_batch(
         batch_id=batch_id,
         batch_records=list(batch_records),
         companions=companions,
+        identities=identities,
     ))
     target.upload.in_flight_jobs.add(task)
     target.upload.in_flight_job_ids[task] = job_id
@@ -1966,10 +2133,19 @@ async def _orphaned_job_count(
     submitted more than ``bulk_orphan_max_age_hours`` ago are dead:
     their state files are deleted and not counted, so they stop
     holding ``max_active_bulk_jobs`` slots.'''
-    owned: set[str] = set(target.upload.in_flight_job_ids.values())
     max_age: timedelta = _orphan_max_age(settings)
     count: int = 0
-    for state in list_bulk_states(target.fm):
+    owned: set[str]
+    states: list[BulkUploadState]
+    while True:
+        owned = set(target.upload.in_flight_job_ids.values())
+        states = await asyncio.to_thread(list_bulk_states, target.fm)
+        if owned == set(target.upload.in_flight_job_ids.values()):
+            break
+        # A job ended meanwhile. Whether it left its state file behind
+        # is not certain from this list, so read it again.
+    state: BulkUploadState
+    for state in states:
         if state.job_id in owned:
             continue
         if bulk_state_is_stale(state, max_age=max_age):
@@ -2162,15 +2338,22 @@ def partial_batch_due(
 @dataclass
 class _BatchSlot:
     '''One record of a batch being built: every file for its content
-    id as ``(mtime, filename, record)``, oldest first, and the NDJSON
-    line of their merged record.'''
-    files: list[tuple[float, str, dict[str, Any]]]
+    id, oldest first, and the NDJSON line of their merged record.'''
+    content_id: str
+    files: list[PreparedAsset]
     line: bytes
 
     @property
     def primary(self) -> str:
         '''The newest file: the one the batch records name.'''
-        return self.files[-1][1]
+        return self.files[-1].filename
+
+
+def _oldest_first(files: list[PreparedAsset]) -> list[PreparedAsset]:
+    '''Sort by scrape time if every file has one, else by mtime.'''
+    if all(asset.scraped_at is not None for asset in files):
+        return sorted(files, key=lambda a: (a.scraped_at, a.filename))
+    return sorted(files, key=lambda a: (a.identity.mtime_ns, a.filename))
 
 
 class _BatchBuilder:
@@ -2183,95 +2366,106 @@ class _BatchBuilder:
     oldest file first, so where files disagree the newest value wins.
     The newest file is the batch record; the others are its
     companions, marked uploaded with it.
+
+    A file whose record has no content id gets a record of its own:
+    nothing says that it belongs to the same account as another file.
+    The API reports its failure by position.
     '''
 
-    def __init__(self, fm: AssetFileManagement) -> None:
-        self.fm: AssetFileManagement = fm
-        self.slots: dict[str, _BatchSlot] = {}
+    def __init__(self) -> None:
+        # By content id, or by filename for a record without one.
+        self.slots: dict[tuple[str, str], _BatchSlot] = {}
+        # A file can be listed twice, and hold another account the
+        # second time. The outcome of a job is applied by filename, so
+        # only the first version is in the batch; the other stays
+        # pending, because it is not the file that was submitted.
+        self.filenames: set[str] = set()
         self.size: int = 0
 
-    def _mtime(self, filename: str) -> float:
-        try:
-            return (self.fm.base_dir / filename).stat().st_mtime
-        except OSError:
-            return 0.0
+    def _slot(self, asset: PreparedAsset) -> _BatchSlot | None:
+        return self.slots.get(self._key(asset))
 
+    @staticmethod
+    def _key(asset: PreparedAsset) -> tuple[str, str]:
+        if asset.content_id:
+            return asset.content_id, ''
+        return '', asset.filename
+
+    @staticmethod
     def _merged(
-        self, slot: _BatchSlot, filename: str, record: dict[str, Any],
-    ) -> tuple[list[tuple[float, str, dict[str, Any]]], bytes]:
-        files: list[tuple[float, str, dict[str, Any]]] = sorted(
-            slot.files + [(self._mtime(filename), filename, record)],
-            key=lambda item: (item[0], item[1]),
-        )
+        slot: _BatchSlot, asset: PreparedAsset,
+    ) -> tuple[list[PreparedAsset], bytes]:
+        files: list[PreparedAsset] = _oldest_first([*slot.files, asset])
         merged: dict[str, Any] = {}
-        for _mtime, _name, data in files:
-            merged.update(data)
+        file: PreparedAsset
+        for file in files:
+            merged.update(file.record)
         return files, ndjson_line(merged)
 
     def fits(
-        self, content_id: str, filename: str, line: bytes,
-        record: dict[str, Any], *, max_records: int, max_bytes: int,
+        self, asset: PreparedAsset, *, max_records: int, max_bytes: int,
     ) -> bool:
         '''Whether adding this file keeps the batch within its caps.
         An empty batch always takes it.'''
-        if not self.slots:
+        if not self.slots or asset.filename in self.filenames:
             return True
-        slot: _BatchSlot | None = self.slots.get(content_id)
+        slot: _BatchSlot | None = self._slot(asset)
         if slot is None:
             return (
                 len(self.slots) < max_records
-                and self.size + len(line) <= max_bytes
+                and self.size + len(asset.line) <= max_bytes
             )
-        if any(name == filename for _m, name, _r in slot.files):
-            return True
-        _files, merged = self._merged(slot, filename, record)
+        _files, merged = self._merged(slot, asset)
         return self.size - len(slot.line) + len(merged) <= max_bytes
 
-    def add(
-        self, content_id: str, filename: str, line: bytes,
-        record: dict[str, Any],
-    ) -> None:
-        slot: _BatchSlot | None = self.slots.get(content_id)
+    def add(self, asset: PreparedAsset) -> None:
+        if asset.filename in self.filenames:
+            return
+        self.filenames.add(asset.filename)
+        slot: _BatchSlot | None = self._slot(asset)
         if slot is None:
-            self.slots[content_id] = _BatchSlot(
-                files=[(self._mtime(filename), filename, record)],
-                line=line,
+            self.slots[self._key(asset)] = _BatchSlot(
+                content_id=asset.content_id, files=[asset],
+                line=asset.line,
             )
-            self.size += len(line)
+            self.size += len(asset.line)
             return
-        if any(name == filename for _m, name, _r in slot.files):
-            return
-        files: list[tuple[float, str, dict[str, Any]]]
+        files: list[PreparedAsset]
         merged: bytes
-        files, merged = self._merged(slot, filename, record)
+        files, merged = self._merged(slot, asset)
         logging.debug(
             'Merging asset files with the same content id',
             extra={
-                'content_id': content_id,
-                'filenames': [name for _m, name, _r in files],
+                'content_id': asset.content_id,
+                'filenames': [file.filename for file in files],
             },
         )
         self.size += len(merged) - len(slot.line)
         slot.files = files
         slot.line = merged
 
-    def build(
-        self,
-    ) -> tuple[bytearray, list[tuple[str, str]], dict[str, list[str]]]:
-        '''Return ``(batch_buf, batch_records, companions)``.'''
+    def build(self) -> tuple[
+        bytearray, list[tuple[str, str]], dict[str, list[str]],
+        dict[str, FileIdentity],
+    ]:
+        '''Return ``(batch_buf, batch_records, companions,
+        identities)``.'''
         batch_buf: bytearray = bytearray()
         batch_records: list[tuple[str, str]] = []
         companions: dict[str, list[str]] = {}
-        content_id: str
+        identities: dict[str, FileIdentity] = {}
         slot: _BatchSlot
-        for content_id, slot in self.slots.items():
+        for slot in self.slots.values():
             batch_buf.extend(slot.line)
-            batch_records.append((content_id, slot.primary))
+            batch_records.append((slot.content_id, slot.primary))
             if len(slot.files) > 1:
                 companions[slot.primary] = [
-                    name for _m, name, _r in slot.files[:-1]
+                    file.filename for file in slot.files[:-1]
                 ]
-        return batch_buf, batch_records, companions
+            identities.update(
+                (file.filename, file.identity) for file in slot.files
+            )
+        return batch_buf, batch_records, companions, identities
 
 
 def consume_force_pass(upload: TargetUploadState) -> bool:
@@ -2331,7 +2525,7 @@ async def drain_bulk_target_once(
     processor: AssetProcessor
     processor, _context = _processing(settings, target, client)
     concurrency: int = max(settings.scrape_upload_concurrency, 1)
-    batch: _BatchBuilder = _BatchBuilder(target.fm)
+    batch: _BatchBuilder = _BatchBuilder()
     # A pass can end right after earlier turns consumed its names, while
     # a finalize released files back to the directory (e.g. after it
     # failed). Then try one fresh pass before reporting "nothing to
@@ -2371,29 +2565,23 @@ async def drain_bulk_target_once(
         for index, entry in enumerate(prepared):
             if entry is None:
                 continue
-            content_id, filename, line, record = entry
-            # The API reports failures by the id in the record, which
-            # for creators is not the username in the file name.
-            content_id = (
-                target.validator.content_id(record) or content_id
-            )
-            if len(line) > settings.bulk_max_batch_bytes:
+            if len(entry.line) > settings.bulk_max_batch_bytes:
                 logging.warning(
                     'Asset record exceeds bulk-batch byte cap',
                     extra={
-                        'filename': filename,
-                        'content_id': content_id,
-                        'record_bytes': len(line),
+                        'filename': entry.filename,
+                        'content_id': entry.content_id,
+                        'record_bytes': len(entry.line),
                         'max_bytes': settings.bulk_max_batch_bytes,
                     },
                 )
                 continue
             if batch.fits(
-                content_id, filename, line, record,
+                entry,
                 max_records=settings.bulk_batch_size,
                 max_bytes=settings.bulk_max_batch_bytes,
             ):
-                batch.add(content_id, filename, line, record)
+                batch.add(entry)
                 continue
             # Batch full: this name and the rest of the chunk go
             # back to the front of the queue for the next turn.
@@ -2419,11 +2607,12 @@ async def _post_built_batch(
     batch_buf: bytearray
     batch_records: list[tuple[str, str]]
     companions: dict[str, list[str]]
-    batch_buf, batch_records, companions = batch.build()
+    identities: dict[str, FileIdentity]
+    batch_buf, batch_records, companions, identities = batch.build()
     return await _post_batch(
         settings=settings, target=target, client=client,
         batch_buf=batch_buf, batch_records=batch_records,
-        companions=companions,
+        companions=companions, identities=identities,
     )
 
 
@@ -2493,8 +2682,8 @@ async def rejected_purge_loop(
     while True:
         for target in targets:
             try:
-                removed: int = target.fm.purge_rejected(
-                    retention_seconds, time.time(),
+                removed: int = await asyncio.to_thread(
+                    target.fm.purge_rejected, retention_seconds, time.time(),
                 )
             except OSError as exc:
                 logging.warning(
@@ -2578,6 +2767,7 @@ async def enqueue_background_asset(
     content_id: str,
     source_filename: str,
     record: dict[str, Any],
+    identity: FileIdentity,
 ) -> bool:
     descriptor: AssetDescriptor = target.descriptor
     processor: AssetProcessor = (
@@ -2603,6 +2793,7 @@ async def enqueue_background_asset(
         },
         file_manager=fm,
         filename=source_filename,
+        identity=identity,
         platform=descriptor.platform,
         entity=descriptor.entity,
         log_extra={
@@ -2676,19 +2867,19 @@ async def drain_background_target_once(
         for entry in prepared:
             if entry is None:
                 continue
-            content_id, source_filename, _line, record = entry
             if await enqueue_background_asset(
                 settings=settings,
                 target=target,
                 client=client,
                 fm=fm,
-                content_id=content_id,
-                source_filename=source_filename,
-                record=record,
+                content_id=entry.content_id,
+                source_filename=entry.filename,
+                record=entry.record,
+                identity=entry.identity,
             ):
                 accepted_count += 1
                 if queued_files is not None:
-                    queued_files.add((str(fm.base_dir), source_filename))
+                    queued_files.add((str(fm.base_dir), entry.filename))
         if accepted_count:
             return accepted_count
     return accepted_count
@@ -2933,6 +3124,7 @@ def build_file_manager(
         directory,
         prefix_rankings=descriptor.prefix_rankings,
         delete_after_upload=delete_after_upload,
+        username_prefixes=descriptor.username_prefixes,
     )
 
 

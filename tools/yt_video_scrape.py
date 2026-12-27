@@ -18,6 +18,7 @@ import sys
 import asyncio
 import time
 from dataclasses import dataclass
+from pathlib import Path
 import logging
 
 import httpx2 as httpx  # exchange client raises httpx2 exception classes
@@ -28,7 +29,15 @@ from prometheus_client import Counter, Gauge
 from pydantic import AliasChoices, Field, field_validator
 from yt_dlp.YoutubeDL import YoutubeDL
 
-from scrape_exchange.brotli import brotli_read_async
+from scrape_exchange.asset_files import (
+    AssetSnapshot,
+    FileIdentity,
+    FileReplacedError,
+    asset_lock,
+    check_identity,
+    install_asset,
+    read_snapshot,
+)
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.file_management import (
     COMPRESSED_JSON_SUFFIX,
@@ -574,6 +583,32 @@ def _plain_copy_exists(video_dir: str, video_id: str) -> bool:
     return False
 
 
+def _same_copy_is_current(
+    video_dir: str, filename: str, marker: FileIdentity,
+) -> bool:
+    '''Whether the regular file *filename* exists and is at least as
+    new as the *marker* file.'''
+    directory: str
+    for directory in (video_dir, os.path.join(video_dir, 'uploaded')):
+        try:
+            if os.stat(
+                os.path.join(directory, filename),
+            ).st_mtime_ns >= marker.mtime_ns:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+@dataclass
+class _LoadedMarker:
+    '''One ``.low_subs`` file as it was read.'''
+
+    video: YouTubeVideo
+    path: Path
+    identity: FileIdentity
+
+
 class _LowSubsVideoRecheck:
     '''One ``--recheck-low-subs`` video pass over *video_dir*.'''
 
@@ -603,6 +638,9 @@ class _LowSubsVideoRecheck:
         # those files are remembered; others are not (millions).
         self._released: set[str] = set()
         self._handled: set[str] = set()
+        # Channels with a file that was replaced while it was being
+        # released: they keep their release signal for the next run.
+        self._conflicts: set[str | None] = set()
 
     async def _record(
         self, channel_id: str | None,
@@ -613,12 +651,18 @@ class _LowSubsVideoRecheck:
             )
         return self._records[channel_id]
 
-    async def _load(self, name: str) -> YouTubeVideo | None:
+    async def _load(self, name: str) -> _LoadedMarker | None:
         try:
-            data: dict = await brotli_read_async(
-                AssetFileManagement.resolve_path(self.video_dir, name),
+            path: Path = AssetFileManagement.resolve_path(
+                self.video_dir, name,
             )
-            return YouTubeVideo.from_dict(data)
+            snapshot: AssetSnapshot = await asyncio.to_thread(
+                read_snapshot, path,
+            )
+            return _LoadedMarker(
+                YouTubeVideo.from_dict(snapshot.decode()),
+                path, snapshot.identity,
+            )
         except Exception as exc:  # noqa: BLE001 - counted as an error
             self.summary.errors += 1
             logging.warning(
@@ -627,24 +671,56 @@ class _LowSubsVideoRecheck:
             )
             return None
 
-    def _drop(self, name: str) -> None:
-        os.remove(AssetFileManagement.resolve_path(self.video_dir, name))
+    async def _drop_if_copied(
+        self, name: str, marker: _LoadedMarker,
+    ) -> None:
+        '''Delete the marker file if a regular copy with the same
+        prefix is at least as new. Any other copy proves nothing about
+        this file, so then it stays.
+
+        :raises FileReplacedError: If the marker file was replaced.
+        :raises FileNotFoundError: If it is gone.
+        '''
+        filename: str = name.removesuffix(LOW_SUBS_SUFFIX)
+        if await asyncio.to_thread(self._delete_copied, filename, marker):
+            self.index.remove([name])
+
+    def _delete_copied(self, filename: str, marker: _LoadedMarker) -> bool:
+        # Under one lock, or the regular copy can be rejected and moved
+        # away between the check and the delete.
+        with asset_lock(marker.path):
+            check_identity(marker.path, marker.identity)
+            if not _same_copy_is_current(
+                self.video_dir, filename, marker.identity,
+            ):
+                return False
+            os.remove(marker.path)
+            return True
+
+    def _conflict(self, name: str, channel_id: str | None) -> bool:
+        '''Leave a replaced marker file to the next run.'''
+        logging.info(
+            'low_subs recheck: file was replaced; leaving it for the '
+            'next run',
+            extra={'video_file': name, 'channel_id': channel_id},
+        )
         self.index.remove([name])
+        self._handled.discard(name)
+        self._conflicts.add(channel_id)
+        return False
 
     async def handle(
         self, name: str, channel_id: str | None,
-        video: YouTubeVideo | None = None,
+        marker: _LoadedMarker | None = None,
     ) -> bool:
         '''Release or leave one ``.low_subs`` file. Returns False when
-        it could not be read.'''
+        it could not be read or was replaced in the meantime.'''
         parts: tuple[str, str] | None = _split_low_subs_name(name)
         if parts is None or name in self._handled:
             return True
         if channel_id in self._released:
             self._handled.add(name)
-        prefix: str
-        video_id: str
-        prefix, video_id = parts
+        video_id: str = parts[1]
         try:
             record: ChannelPrivacyRecord | None = await self._record(
                 channel_id,
@@ -667,47 +743,71 @@ class _LowSubsVideoRecheck:
             return True
         if _plain_copy_exists(self.video_dir, video_id):
             self.summary.already_exists += 1
-            if self.apply:
-                self._drop(name)
+            if not self.apply:
+                return True
+            if marker is None:
+                marker = await self._load(name)
+                if marker is None:
+                    return False
+            try:
+                await self._drop_if_copied(name, marker)
+            except (FileReplacedError, FileNotFoundError):
+                return self._conflict(name, channel_id)
             return True
-        if video is None:
-            video = await self._load(name)
-            if video is None:
+        if marker is None:
+            marker = await self._load(name)
+            if marker is None:
                 return False
-        if privacy is VideoPrivacyClass.SMALL:
-            mask_video(video, allowed_domains(self.settings))
+        masked: bool = privacy is VideoPrivacyClass.SMALL
+        if masked:
+            mask_video(marker.video, allowed_domains(self.settings))
+        if self.apply:
+            try:
+                await asyncio.to_thread(
+                    install_asset,
+                    Path(
+                        self.video_dir, name.removesuffix(LOW_SUBS_SUFFIX),
+                    ),
+                    marker.video.to_dict(),
+                    consume=(marker.path, marker.identity),
+                )
+            except (FileReplacedError, FileNotFoundError):
+                return self._conflict(name, channel_id)
+            except FileExistsError:
+                # A regular copy was written since the check above.
+                self.summary.already_exists += 1
+                return True
+            self.index.remove([name])
+        if masked:
             self.summary.released_masked += 1
         else:
             self.summary.released_unmasked += 1
-        if self.apply:
-            await video.to_file(self.video_dir, prefix)
-            self._drop(name)
         return True
 
     async def scan_batch(self, names: list[str]) -> None:
         '''Index the files in *names* not seen before and classify
         them; files already indexed are not opened.'''
         known: set[str] = self.index.mark_seen(names)
-        loaded: list[tuple[str, YouTubeVideo]] = []
+        loaded: list[tuple[str, _LoadedMarker]] = []
         name: str
         for name in names:
             if name in known:
                 continue
             self.summary.scanned_new += 1
-            video: YouTubeVideo | None = await self._load(name)
-            if video is not None:
-                loaded.append((name, video))
+            marker: _LoadedMarker | None = await self._load(name)
+            if marker is not None:
+                loaded.append((name, marker))
         if not loaded:
             return
         # One transaction per batch, not per file: the first run
         # indexes millions of files.
         self.index.add([
-            (name, video.video_id, video.channel_id)
-            for name, video in loaded
+            (name, marker.video.video_id, marker.video.channel_id)
+            for name, marker in loaded
         ])
         self.summary.indexed += len(loaded)
-        for name, video in loaded:
-            await self.handle(name, video.channel_id, video)
+        for name, marker in loaded:
+            await self.handle(name, marker.video.channel_id, marker)
 
     async def release_channels(self) -> None:
         '''Release the indexed files of the channels the channel pass
@@ -719,7 +819,7 @@ class _LowSubsVideoRecheck:
             name: str
             for name in self.index.files_for_channel(channel_id):
                 ok = await self.handle(name, channel_id) and ok
-            if self.apply and ok:
+            if self.apply and ok and channel_id not in self._conflicts:
                 await forget_low_subs_released(self.redis, channel_id)
 
 

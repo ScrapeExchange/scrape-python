@@ -3,7 +3,9 @@ gating salvage on total == records submitted and on the failures
 list being complete.'''
 
 import unittest
+from unittest.mock import AsyncMock
 
+from scrape_exchange.asset_files import FileIdentity
 from scrape_exchange.bulk_upload import BulkResults, apply_bulk_results
 
 
@@ -11,7 +13,9 @@ class _StubFM:
     def __init__(self) -> None:
         self.uploaded: list[str] = []
 
-    async def mark_uploaded(self, filename: str) -> None:
+    async def mark_uploaded(
+        self, filename: str, *, expected: FileIdentity | None = None,
+    ) -> None:
         self.uploaded.append(filename)
 
 
@@ -123,6 +127,32 @@ class TestApplyBulkResultsReconcile(
         self.assertCountEqual(
             fm.uploaded, ['channel-a.json.br', 'channel-c.json.br'],
         )
+
+    async def test_two_records_without_id_reconcile_by_index(
+        self,
+    ) -> None:
+        fm = _StubFM()
+        res = BulkResults(
+            total=2, succeeded=1, failed=1, duplicate=0,
+            failures=[{
+                'platform_content_id': None, 'record_index': 1,
+                'status': 'failed', 'retryable': False,
+                'error_class': 'MALFORMED_RECORD',
+            }],
+        )
+        fm.mark_rejected = AsyncMock()
+        success, failed, missing, ids = await apply_bulk_results(
+            [('', 'instagram-creator-a.json.br'),
+             ('', 'instagram-creator-b.json.br')],
+            res, fm, 'b', 'j',
+        )
+        self.assertEqual((success, failed, missing), (1, 1, 0))
+        self.assertEqual(fm.uploaded, ['instagram-creator-a.json.br'])
+        self.assertEqual(
+            fm.mark_rejected.await_args.args[0],
+            'instagram-creator-b.json.br',
+        )
+        self.assertEqual(ids, set())
 
     async def test_none_results_retries_all(self) -> None:
         fm = _StubFM()

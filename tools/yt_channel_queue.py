@@ -96,6 +96,10 @@ from scrape_exchange.youtube.channel_identity import (
     ChannelIdentityStore,
     is_valid_channel_handle,
 )
+from scrape_exchange.youtube.channel_record import (
+    LocalChannelRecord,
+    iter_local_channel_records,
+)
 from scrape_exchange.youtube.privacy import is_topic_channel_title
 
 from scrape_exchange.youtube.youtube_channel import (
@@ -2654,21 +2658,13 @@ async def _read_local_subscriber_count(
     fm: AssetFileManagement,
     channel_id: str,
 ) -> tuple[int | None, str | None]:
-    filename: str = f'channel-{channel_id}.json.br'
-    try:
-        data: dict = await fm.read_file(filename)
-        count: int | None = _subscriber_count_from_data(data)
+    '''Return the newest subscriber count in the channel's local
+    records, complete and partial, and where it was found.'''
+    record: LocalChannelRecord
+    async for record in iter_local_channel_records(fm, channel_id):
+        count: int | None = _subscriber_count_from_data(record.data)
         if count is not None:
-            return count, 'current'
-    except Exception:
-        pass
-    try:
-        data = await fm.read_uploaded(filename)
-        count = _subscriber_count_from_data(data)
-        if count is not None:
-            return count, 'uploaded'
-    except Exception:
-        pass
+            return count, 'uploaded' if record.uploaded else 'current'
     return None, None
 
 

@@ -7,6 +7,7 @@ import fakeredis.aioredis
 
 from pathlib import Path
 
+from scrape_exchange.asset_files import FileIdentity
 from scrape_exchange.bulk_upload import apply_bulk_results, BulkResults
 from scrape_exchange.youtube.exchange_channels_set import (
     RedisExchangeChannelsSet,
@@ -18,21 +19,17 @@ class _StubFM:
         self.uploaded: list[str] = []
         self.rejected: list[str] = []
 
-    async def mark_uploaded(self, filename: str) -> None:
+    async def mark_uploaded(
+        self, filename: str, *, expected: FileIdentity | None = None,
+    ) -> None:
         self.uploaded.append(filename)
 
     async def mark_rejected(
         self, filename: str, reason: str, error_class: str,
-        job_id: str,
+        job_id: str, *, expected: FileIdentity | None = None,
     ) -> Path:
         self.rejected.append(filename)
         return Path('/tmp/rejected') / filename
-
-
-def _strip_channel_filename(filename: str) -> str:
-    return filename.removeprefix(
-        'channel-',
-    ).removesuffix('.json.br')
 
 
 class TestApplyBulkResultsExchangeSet(
@@ -74,14 +71,13 @@ class TestApplyBulkResultsExchangeSet(
             batch_records, results, fm,
             batch_id='b', job_id='j',
             exchange_set=self.s,
-            id_from_filename=_strip_channel_filename,
             platform='youtube', entity='channel',
         )
 
         present: dict[str, bool] = (
-            await self.s.contains_many(['alpha', 'bravo'])
+            await self.s.contains_many(['UC1', 'UC2'])
         )
-        self.assertEqual(present, {'alpha': True, 'bravo': False})
+        self.assertEqual(present, {'UC1': True, 'UC2': False})
         self.assertEqual(fm.rejected, ['channel-bravo.json.br'])
         self.assertEqual(fm.uploaded, ['channel-alpha.json.br'])
         self.assertNotIn('UC2', ids)
@@ -105,13 +101,12 @@ class TestApplyBulkResultsExchangeSet(
             batch_records, results, _StubFM(),
             batch_id='b', job_id='j',
             exchange_set=self.s,
-            id_from_filename=_strip_channel_filename,
         )
         present: dict[str, bool] = (
-            await self.s.contains_many(['alpha', 'bravo'])
+            await self.s.contains_many(['UC1', 'UC2'])
         )
         self.assertEqual(
-            present, {'alpha': True, 'bravo': False},
+            present, {'UC1': True, 'UC2': False},
         )
 
     async def test_no_exchange_set_does_not_touch_redis(
@@ -131,47 +126,23 @@ class TestApplyBulkResultsExchangeSet(
             await self.redis.exists('youtube:exchange_channels_bf'),
         )
 
-    async def test_id_from_filename_skipped_without_set(
-        self,
-    ) -> None:
-        '''If exchange_set is None, id_from_filename is
-        ignored even if provided.'''
-        called: list[str] = []
-
-        def _capture(filename: str) -> str:
-            called.append(filename)
-            return _strip_channel_filename(filename)
-
-        batch_records: list[tuple[str, str]] = [
-            ('UC1', 'channel-alpha.json.br'),
-        ]
-        results: BulkResults = BulkResults(
-            total=1, succeeded=1, failed=0, duplicate=0, failures=[],
-        )
-        await apply_bulk_results(
-            batch_records, results, _StubFM(),
-            batch_id='b', job_id='j',
-            exchange_set=None,
-            id_from_filename=_capture,
-        )
-        self.assertEqual(called, [])
-
-    async def test_exchange_set_gets_channel_ids(self) -> None:
-        '''An id-keyed filename yields the channel_id in the set.'''
+    async def test_exchange_set_gets_payload_ids(self) -> None:
         cid: str = 'UCabcdefghijklmnopqrstuv'
-        filename: str = f'channel-{cid}.json.br'
         await apply_bulk_results(
-            batch_records=[(cid, filename)],
+            batch_records=[
+                (cid, 'channel-other.json.br'), ('', 'channel-x.json.br'),
+            ],
             results=BulkResults(
-                total=1, succeeded=1, failed=0, duplicate=0,
+                total=2, succeeded=2, failed=0, duplicate=0,
                 failures=[],
             ),
             fm=_StubFM(),
             batch_id='b', job_id='j',
             exchange_set=self.s,
-            id_from_filename=_strip_channel_filename,
         )
         membership: dict[str, bool] = (
-            await self.s.contains_many([cid])
+            await self.s.contains_many([cid, 'other', 'x'])
         )
-        self.assertTrue(membership[cid])
+        self.assertEqual(
+            membership, {cid: True, 'other': False, 'x': False},
+        )

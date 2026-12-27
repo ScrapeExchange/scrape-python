@@ -1,9 +1,13 @@
+import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import orjson
 from jsonschema import Draft202012Validator
 
+from scrape_exchange import asset_files
 from scrape_exchange.youtube.youtube_thumbnail import YouTubeThumbnail
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
 
@@ -63,6 +67,24 @@ class TestYouTubeVideo(unittest.TestCase):
         })
 
         self.assertEqual(handle, 'CanonicalHandle')
+
+
+class TestToFile(unittest.IsolatedAsyncioTestCase):
+    async def test_to_file_without_overwrite_is_atomic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target: Path = Path(tmp, 'video-min-dQw4w9WgXcQ.json.br')
+
+            def encode(*args: Any, **kwargs: Any) -> bytes:
+                target.write_bytes(b'other')
+                return b'mine'
+
+            video: YouTubeVideo = YouTubeVideo(video_id='dQw4w9WgXcQ')
+            with (
+                patch.object(asset_files, 'brotli_encode', encode),
+                self.assertRaises(FileExistsError),
+            ):
+                await video.to_file(tmp, 'video-min-', overwrite=False)
+            self.assertEqual(target.read_bytes(), b'other')
 
 
 class TestYouTubeVideoSchema(unittest.TestCase):

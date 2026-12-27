@@ -40,6 +40,7 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import NoDecode
 from redis import exceptions as redis_exceptions
 
+from scrape_exchange.asset_names import CREATOR_NAME_PREFIXES
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_map import (
     CreatorMap,
@@ -2118,6 +2119,9 @@ async def _run_worker(ctx: ScraperRunContext) -> None:
     fm: AssetFileManagement = AssetFileManagement(
         settings.creator_data_directory,
         prefix_rankings={'creator': [CREATOR_FILE_PREFIX]},
+        username_prefixes=(
+            CREATOR_FILE_PREFIX, CREATOR_NAME_PREFIXES['tiktok'],
+        ),
     )
     tiers: list[TierConfig] = parse_priority_queues(
         settings.creator_priority_queues,

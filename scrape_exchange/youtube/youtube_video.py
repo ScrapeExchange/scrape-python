@@ -11,6 +11,7 @@ import re
 import random
 import shutil
 import tempfile
+from pathlib import Path
 
 from enum import Enum
 from typing import Self
@@ -43,7 +44,8 @@ from yt_dlp.utils import DownloadError
 # before youtube_video).  If a callable here ever needs a YouTubeChannel
 # class attribute, do the import lazily inside the function body.
 
-from ..brotli import brotli_read_async, brotli_write_async
+from ..asset_files import install_asset
+from ..brotli import brotli_read_async
 from ..file_management import AssetFileManagement, atomic_write_bytes
 from ..util import convert_number_string
 
@@ -913,8 +915,9 @@ class YouTubeVideo:
         :param save_dir: Directory to save the JSON file in
         :param marker_suffix: appended after ``.json[.br]``, e.g.
             ``.low_subs``, to keep the file in marked/ without uploading it
-        :returns: (none)
-        :raises: (none)
+        :returns: The path of the written file
+        :raises FileExistsError: If the file exists and *overwrite* is
+            not set
         '''
 
         if not self.video_id:
@@ -929,12 +932,14 @@ class YouTubeVideo:
         if marker_suffix:
             os.makedirs(os.path.dirname(filename), exist_ok=True)
 
-        if not overwrite and os.path.exists(filename):
-            raise FileExistsError(f'File {filename} already exists')
-
         if compressed:
-            await brotli_write_async(filename, self.to_dict())
+            await asyncio.to_thread(
+                install_asset, Path(filename), self.to_dict(),
+                create_only=not overwrite,
+            )
         else:
+            if not overwrite and os.path.exists(filename):
+                raise FileExistsError(f'File {filename} already exists')
             data: bytes = orjson.dumps(
                 self.to_dict(), option=orjson.OPT_INDENT_2,
             )
