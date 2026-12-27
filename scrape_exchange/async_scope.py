@@ -15,6 +15,7 @@ import asyncio
 from collections.abc import Coroutine
 from typing import Any
 
+from scrape_exchange.freshness import close_freshness_clients
 from scrape_exchange.video_queue_factory import close_backlog_clients
 
 
@@ -29,6 +30,9 @@ def run_async[T](main: Coroutine[Any, Any, T]) -> T:
         try:
             return await main
         finally:
-            await close_backlog_clients()
+            try:
+                await close_backlog_clients()
+            finally:
+                await close_freshness_clients()
 
     return asyncio.run(_wrapped())

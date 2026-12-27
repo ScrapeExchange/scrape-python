@@ -257,6 +257,29 @@ class ScraperSettings(BaseSettings):
             'redis://localhost:6379/0'
         ),
     )
+    freshness_ttl_days: int = Field(
+        default=60,
+        ge=0,
+        validation_alias=AliasChoices(
+            'FRESHNESS_TTL_DAYS', 'freshness_ttl_days',
+        ),
+        description=(
+            'Days that Redis keeps the time of the newest scrape of a '
+            'channel or creator. Must be longer than the longest '
+            'upload backlog. 0 stops recording these times.'
+        ),
+    )
+    freshness_generation: int = Field(
+        default=1,
+        ge=1,
+        validation_alias=AliasChoices(
+            'FRESHNESS_GENERATION', 'freshness_generation',
+        ),
+        description=(
+            'Change this on every host to discard all recorded scrape '
+            'times, for instance after a host had a wrong clock.'
+        ),
+    )
 
     @field_validator('log_level', mode='before')
     @classmethod

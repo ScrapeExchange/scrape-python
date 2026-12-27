@@ -618,6 +618,28 @@ METRIC_FILES_WITHOUT_STABLE_ID: Counter = Counter(
 )
 
 # ---------------------------------------------------------------------------
+# freshness_publications_total
+#   Incremented when a scraper records the time of a saved scrape for the
+#   other hosts. ``outcome`` is ``published``, ``not_newer`` (a newer scrape
+#   was already recorded), ``future`` (the scrape time is ahead of the
+#   server's clock), ``clock`` (this host's clock is wrong), ``error`` or
+#   ``skipped`` (shortly after the server did not answer).
+# freshness_lookup_failures_total
+#   Incremented when the uploader cannot use the recorded time. ``reason``
+#   is ``timeout``, ``error``, ``malformed``, ``clock`` or ``skipped``.
+# ---------------------------------------------------------------------------
+METRIC_FRESHNESS_PUBLICATIONS: Counter = Counter(
+    'freshness_publications_total',
+    'Attempts to record the time of a saved scrape for other hosts',
+    ['platform', 'entity', 'variant', 'outcome'],
+)
+METRIC_FRESHNESS_LOOKUP_FAILURES: Counter = Counter(
+    'freshness_lookup_failures_total',
+    'Lookups of the newest scrape time that gave no usable answer',
+    ['platform', 'entity', 'reason'],
+)
+
+# ---------------------------------------------------------------------------
 # rss_circuit_transitions_total
 #   Incremented on every RSS circuit-breaker state transition. Labels
 #   capture the from/to state pair so dashboards can distinguish
