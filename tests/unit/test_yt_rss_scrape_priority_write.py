@@ -6,13 +6,13 @@ import shutil
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from unittest import mock
 
 import brotli
 import orjson
-from datetime import UTC, datetime
 
 
 def _load_yt_rss_scrape() -> ModuleType:

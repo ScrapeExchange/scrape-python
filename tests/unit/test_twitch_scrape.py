@@ -8,6 +8,7 @@ import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis.aioredis
@@ -21,6 +22,11 @@ from scrape_exchange.twitch.twitch_error_classification import (
     ProfileRateLimitError,
     ProfileUnavailableError,
 )
+from tests.unit._fake_freshness import (
+    fake_freshness,
+    published,
+    version_of,
+)
 from tools.tw_creator_scrape import (
     PREFIX_RANKINGS,
     USERNAME_PREFIXES,
@@ -29,12 +35,6 @@ from tools.tw_creator_scrape import (
     process_creator,
     save_creator,
 )
-from tests.unit._fake_freshness import (
-    fake_freshness,
-    published,
-    version_of,
-)
-from typing import Any
 
 
 class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):

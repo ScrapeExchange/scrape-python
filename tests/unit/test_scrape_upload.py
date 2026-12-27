@@ -35,11 +35,18 @@ from scrape_exchange.bulk_upload import (
 )
 from scrape_exchange.asset_files import FileIdentity, install_asset
 from scrape_exchange.file_management import AssetFileManagement
+from scrape_exchange.freshness import (
+    FreshnessIndex,
+    freshness_index,
+    save_scrape,
+)
 from scrape_exchange.schema_validator import SchemaValidator
+from scrape_exchange.scrape_time import to_version
 from scrape_exchange.youtube.youtube_channel import YouTubeChannel
 from scrape_exchange.youtube.youtube_thumbnail import YouTubeThumbnail
 from scrape_exchange.youtube.youtube_video import YouTubeVideo
 from tests.unit._bulk_upload_fakes import FakeBulkExchange
+from tests.unit._fake_freshness import fake_freshness, use_freshness
 from tools import scrape_upload
 
 
@@ -98,6 +105,8 @@ def _settings(**overrides: object) -> SimpleNamespace:
         'rejected_retention_days': 3,
         'delete_after_upload': False,
         'background_drain_timeout_seconds': 1.0,
+        'freshness_mode': 'off',
+        'redis_dsn': None,
         'twitch_creator_data_directory': None,
         'onlyfans_creator_data_directory': None,
         'instagram_creator_priority_queues': (
@@ -1073,12 +1082,13 @@ def _youtube_record(entity: str) -> dict[str, Any]:
     return video.to_dict() | {'scraped_timestamp': TIMESTAMP}
 
 
-class TestPreparedAsset(unittest.IsolatedAsyncioTestCase):
+class PreparedAssetTestCase(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         tmp: tempfile.TemporaryDirectory = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root: Path = Path(tmp.name)
+        self.settings: SimpleNamespace = _settings()
 
     def _target(
         self, platform: str, entity: str, state: Any = None,
@@ -1128,9 +1138,12 @@ class TestPreparedAsset(unittest.IsolatedAsyncioTestCase):
     ) -> scrape_upload.PreparedAsset | None:
         return await scrape_upload.prepare_asset_line(
             filename, fm=target.fm, descriptor=target.descriptor,
-            validator=target.validator, settings=_settings(),
+            validator=target.validator, settings=self.settings,
             client=object(), state=target.state,
         )
+
+
+class TestPreparedAsset(PreparedAssetTestCase):
 
     def test_all_creator_name_forms_are_listed(self) -> None:
         platform: str
@@ -1524,6 +1537,303 @@ class TestPreparedAsset(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             client.enqueue_upload.call_args.kwargs['identity'], identity,
         )
+
+
+def _hours_ago(hours: float) -> datetime:
+    return datetime.now(UTC) - timedelta(hours=hours)
+
+
+class TestFreshnessCheck(PreparedAssetTestCase):
+    '''Files that another host has already scraped again.'''
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.redis: Any = fake_freshness(self)
+        use_freshness(self.settings)
+        self.settings.freshness_mode = 'delete'
+
+    async def publish(self, key: str, scraped_at: datetime) -> None:
+        await self.redis.set(
+            f'fresh:1:{key}', str(to_version(scraped_at)),
+        )
+
+    def outcomes(
+        self, target: scrape_upload.AssetUploadTarget,
+    ) -> dict[str, float]:
+        totals: dict[str, float] = {}
+        metric: Any
+        sample: Any
+        for metric in scrape_upload.METRIC_FRESHNESS_CHECKS.collect():
+            for sample in metric.samples:
+                labels: dict[str, str] = sample.labels
+                if (
+                    sample.name.endswith('_total')
+                    and labels['platform'] == target.descriptor.platform
+                    and labels['entity'] == target.descriptor.entity
+                ):
+                    outcome: str = labels['outcome']
+                    totals[outcome] = (
+                        totals.get(outcome, 0) + sample.value
+                    )
+        return totals
+
+    async def check(
+        self, target: scrape_upload.AssetUploadTarget, name: str,
+        outcome: str | None, *, uploaded: bool,
+    ) -> None:
+        '''Prepare *name* and expect one *outcome*. A file that is not
+        uploaded is deleted, unless deleting it failed.'''
+        before: dict[str, float] = self.outcomes(target)
+        prepared: Any = await self._prepare(target, name)
+        self.assertEqual(prepared is not None, uploaded)
+        self.assertEqual(
+            (self.root / name).exists(),
+            uploaded or outcome == 'delete_failed',
+        )
+        self.assertEqual({
+            key: value - before.get(key, 0)
+            for key, value in self.outcomes(target).items()
+            if value != before.get(key, 0)
+        }, {outcome: 1} if outcome else {})
+
+    async def channel(
+        self, scraped_at: datetime, name: str = 'channel-UCabc.json.br',
+    ) -> scrape_upload.AssetUploadTarget:
+        target: scrape_upload.AssetUploadTarget = (
+            self._youtube_target('channel')
+        )
+        await target.fm.write_file(name, _youtube_record('channel') | {
+            'scraped_timestamp': scraped_at.isoformat(),
+        })
+        return target
+
+    async def test_superseded_file_is_deleted(self) -> None:
+        old: datetime = _hours_ago(2)
+        platform: str
+        name: str
+        key: str
+        for platform, name, key in (
+            ('youtube', 'channel-UCabc', 'youtube:full:UCabc'),
+            ('youtube', 'channel-rss-UCabc', 'youtube:rss:UCabc'),
+            ('instagram', 'instagram-creatorid-42', 'instagram:creator:42'),
+            ('instagram', 'instagram-creator-alex', 'instagram:creator:42'),
+        ):
+            name = f'{name}.json.br'
+            await self.publish(key, old + timedelta(minutes=11))
+            mode: str
+            for mode in ('prepare', 'bulk', 'background'):
+                with self.subTest(name=name, mode=mode):
+                    target: scrape_upload.AssetUploadTarget
+                    if platform == 'youtube':
+                        target = await self.channel(old, name)
+                    else:
+                        target = self._target(platform, 'creator')
+                        await target.fm.write_file(name, _instagram_record(
+                            scraped_timestamp=old.isoformat(),
+                        ))
+                    if mode == 'prepare':
+                        await self.check(
+                            target, name, 'deleted', uploaded=False,
+                        )
+                        continue
+                    self.settings.upload_mode = mode
+                    client: MagicMock = MagicMock()
+                    with patch.object(
+                        scrape_upload, '_post_batch', AsyncMock(),
+                    ) as post:
+                        drain: Any = getattr(
+                            scrape_upload, f'drain_{mode}_target_once',
+                        )
+                        await drain(
+                            settings=self.settings, target=target,
+                            client=client,
+                        )
+                    call: Any
+                    for call in post.call_args_list:
+                        self.assertEqual(call.kwargs['batch_records'], [])
+                    client.enqueue_upload.assert_not_called()
+                    self.assertFalse((self.root / name).exists())
+
+    async def test_log_mode_uploads_superseded_file(self) -> None:
+        self.settings.freshness_mode = 'log'
+        old: datetime = _hours_ago(2)
+        await self.publish(
+            'youtube:full:UCabc', old + timedelta(minutes=11),
+        )
+        target = await self.channel(old)
+        with self.assertLogs(level='INFO') as logs:
+            await self.check(
+                target, 'channel-UCabc.json.br', 'superseded',
+                uploaded=True,
+            )
+        self.assertEqual(len(logs.records), 1)
+
+    async def test_file_that_is_not_clearly_older_is_uploaded(
+        self,
+    ) -> None:
+        old: datetime = _hours_ago(24 * 21)
+        minutes: int
+        # 0: the version of this very file.
+        for minutes in (-60, 0, 10):
+            with self.subTest(minutes=minutes):
+                await self.publish(
+                    'youtube:full:UCabc', old + timedelta(minutes=minutes),
+                )
+                await self.check(
+                    await self.channel(old), 'channel-UCabc.json.br',
+                    'current', uploaded=True,
+                )
+
+    async def test_recent_file_is_not_looked_up(self) -> None:
+        with patch.object(
+            FreshnessIndex, 'lookup', AsyncMock(),
+        ) as lookup:
+            await self.check(
+                await self.channel(_hours_ago(59 / 60)),
+                'channel-UCabc.json.br', 'recent', uploaded=True,
+            )
+        lookup.assert_not_called()
+
+    async def test_unchecked_files_are_not_looked_up(self) -> None:
+        old: str = _hours_ago(2).isoformat()
+        name: str
+        record: dict[str, Any]
+        outcome: str | None
+        target: scrape_upload.AssetUploadTarget
+        for name, record, target, outcome in (
+            (
+                'channel-partial-UCabc',
+                _youtube_record('channel') | {'scraped_timestamp': old},
+                self._youtube_target('channel'), None,
+            ),
+            (
+                'channel-UCabc',
+                _youtube_record('channel') | {'scraped_timestamp': None},
+                self._youtube_target('channel'), 'no_timestamp',
+            ),
+            (
+                'video-min-dQw4w9WgXcQ',
+                _youtube_record('video') | {'scraped_timestamp': old},
+                self._youtube_target('video'), None,
+            ),
+            (
+                'instagram-creatorname-alex',
+                _instagram_record(user_id=None, scraped_timestamp=old),
+                self._target('instagram', 'creator'), 'no_id',
+            ),
+        ):
+            with self.subTest(name=name), patch.object(
+                FreshnessIndex, 'lookup', AsyncMock(),
+            ) as lookup:
+                await target.fm.write_file(f'{name}.json.br', record)
+                await self.check(
+                    target, f'{name}.json.br', outcome, uploaded=True,
+                )
+                lookup.assert_not_called()
+
+    async def test_disabled_check_is_silent(self) -> None:
+        mode: str
+        dsn: str | None
+        for mode, dsn in (('off', 'redis://localhost'), ('delete', None)):
+            with self.subTest(mode=mode, dsn=dsn), patch.object(
+                FreshnessIndex, 'lookup', AsyncMock(),
+            ) as lookup, self.assertNoLogs(level='INFO'):
+                self.settings.freshness_mode = mode
+                self.settings.redis_dsn = dsn
+                await self.check(
+                    await self.channel(_hours_ago(2)),
+                    'channel-UCabc.json.br', None, uploaded=True,
+                )
+                lookup.assert_not_called()
+
+    async def test_failed_lookup_uploads(self) -> None:
+        await self.check(
+            await self.channel(_hours_ago(2)), 'channel-UCabc.json.br',
+            'unknown', uploaded=True,
+        )
+
+    async def test_replaced_during_lookup(self) -> None:
+        name: str = 'channel-UCabc.json.br'
+        target = await self.channel(_hours_ago(3))
+
+        async def lookup(*args: Any) -> int:
+            await self.channel(_hours_ago(2))
+            return to_version(_hours_ago(1))
+
+        conflicts: float = _conflicts('prepare', entity='channel')
+        with patch.object(FreshnessIndex, 'lookup', lookup):
+            self.assertIsNone(await self._prepare(target, name))
+        self.assertTrue((self.root / name).exists())
+        self.assertEqual(
+            _conflicts('prepare', entity='channel'), conflicts + 1,
+        )
+
+    async def test_failed_deletion_keeps_file(self) -> None:
+        old: datetime = _hours_ago(2)
+        await self.publish(
+            'youtube:full:UCabc', old + timedelta(minutes=11),
+        )
+        target = await self.channel(old)
+        with patch(
+            'scrape_exchange.file_management.os.remove',
+            side_effect=PermissionError('denied'),
+        ), self.assertLogs(level='WARNING'):
+            await self.check(
+                target, 'channel-UCabc.json.br', 'delete_failed',
+                uploaded=False,
+            )
+
+    async def test_two_hosts(self) -> None:
+        name: str = 'instagram-creatorid-42.json.br'
+        hosts: list[scrape_upload.AssetUploadTarget] = []
+        directory: Path = self.root
+        host: str
+        hours: int
+        for host, hours in (('a', 4), ('b', 2)):
+            self.root = directory / host
+            self.root.mkdir()
+            target = self._target('instagram', 'creator')
+            hosts.append(target)
+            self.assertTrue(await save_scrape(
+                target.fm, name, _instagram_record(
+                    scraped_timestamp=_hours_ago(hours).isoformat(),
+                ),
+                platform='instagram', entity='creator',
+                index=freshness_index(self.settings, 'test'),
+            ))
+        self.root = directory / 'a'
+        await self.check(hosts[0], name, 'deleted', uploaded=False)
+        self.root = directory / 'b'
+        await self.check(hosts[1], name, 'current', uploaded=True)
+
+
+class TestFreshnessMode(unittest.TestCase):
+
+    def test_mode_setting(self) -> None:
+        value: str | None
+        for value in (None, 'off', 'delete'):
+            env: dict[str, str] = (
+                {} if value is None
+                else {'SCRAPE_UPLOAD_FRESHNESS_MODE': value}
+            )
+            with self.subTest(value=value), patch.dict(os.environ, env):
+                settings: Any = scrape_upload.ScrapeUploadSettings(
+                    _env_file=None, _cli_parse_args=[],
+                )
+                self.assertEqual(settings.freshness_mode, value or 'log')
+
+    def test_main_closes_loop_bound_clients(self) -> None:
+        closed: AsyncMock = AsyncMock()
+        with (
+            patch.object(scrape_upload, 'ScrapeUploadSettings'),
+            patch.object(scrape_upload, 'run', AsyncMock()),
+            patch(
+                'scrape_exchange.async_scope.close_freshness_clients',
+                closed,
+            ),
+        ):
+            scrape_upload.main()
+        closed.assert_awaited_once()
 
 
 def _conflicts(

@@ -25,17 +25,17 @@ from scrape_exchange.onlyfans.onlyfans_creator import extract_profile
 from scrape_exchange.onlyfans.settings import OnlyFansScraperSettings
 from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.queue_admin import OperatorQueue, get_adapter
+from tests.unit._fake_freshness import (
+    fake_freshness,
+    published,
+    version_of,
+)
 from tests.unit.test_onlyfans_creator import account_id, public_profile
 from tools.of_creator_scrape import (
     _retry_creator,
     build_queue,
     process_queued_creator,
     queue_worker,
-)
-from tests.unit._fake_freshness import (
-    fake_freshness,
-    published,
-    version_of,
 )
 
 

@@ -68,6 +68,7 @@ def _settings(**overrides: object) -> SimpleNamespace:
         'memory_profile_interval_seconds': 0,
         'upload_mode': 'bulk',
         'rejected_retention_days': 3,
+        'freshness_mode': 'off',
         'delete_after_upload': False,
         'background_drain_timeout_seconds': 1.0,
         'twitch_creator_data_directory': None,

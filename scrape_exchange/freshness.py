@@ -29,11 +29,11 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from scrape_exchange.asset_names import safe_stable_id
 from scrape_exchange.file_management import (
-    AssetFileManagement,
     CHANNEL_FILE_PREFIX,
     CHANNEL_PARTIAL_FILE_PREFIX,
     CHANNEL_RSS_FILE_PREFIX,
     COMPRESSED_JSON_SUFFIX,
+    AssetFileManagement,
 )
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.scrape_time import (

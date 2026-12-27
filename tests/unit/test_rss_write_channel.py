@@ -1,11 +1,11 @@
 '''Unit tests for RSS channel file naming.'''
 
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
 from tools import yt_rss_scrape as mod
-from datetime import UTC, datetime
 
 
 class TestRssWriteChannel(unittest.IsolatedAsyncioTestCase):
