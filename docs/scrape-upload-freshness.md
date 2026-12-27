@@ -1,8 +1,22 @@
 # Skip superseded scrapes in scrape-upload
 
-When Dragonfly records a newer successful scrape of the same asset, delete the older pending file and omit its data from the upload. A newer scrape supersedes an older file as soon as the newer payload is saved, even while it is waiting for upload on another host.
+When another host has already saved a newer scrape of the same channel or creator, delete the older pending file instead of uploading it.
 
-This needs two things from every scraper: an output file named by a stable ID, and a scrape timestamp inside the payload.
+Normally files are uploaded within an hour and there is nothing to skip. The case that matters is a long backlog. The queues hand a target to one scraper at a time, but not always on the same host. If uploads on one host fall behind by days or weeks, other hosts scrape and upload the same targets in the meantime, and the late host then uploads old data over new. The check is therefore kept small, and does almost nothing while uploads keep up.
+
+It needs two things from the scrapers it covers: an output file named by a stable ID, and a scrape timestamp inside the payload.
+
+## What is checked
+
+| Target | Checked | Reason |
+| --- | --- | --- |
+| YouTube channel, RSS | yes | scraped again after an hour at the earliest |
+| YouTube channel, full | yes | scraped again after 7 days at the earliest |
+| TikTok, Instagram, Twitch and OnlyFans creators | yes | scraped again after 1 to 7 days at the earliest |
+| YouTube channel, partial | no | holds only some fields, so a newer scrape does not replace it |
+| Videos | no | normally scraped once, and they would make up most of the index |
+
+The intervals are the defaults for the largest accounts.
 
 ## Stable IDs in output filenames
 
@@ -76,42 +90,36 @@ Also turn off local retirement by filename for creator files named by username. 
 Use `scraped_timestamp` from the payload as the version, normalized to integer Unix microseconds. Unlike the file's mtime, it does not change when a file is moved, repaired, restored or rejected.
 
 - TikTok, Instagram, Twitch and OnlyFans payloads already have it.
-- YouTube payloads do not, and the YouTube schemas do not allow extra properties. Add it as a local-only field at the scrape call sites. The RSS scraper validates its record before writing, so it must add the field after that. In the uploader, read the version from the payload and then remove the field in the shared preparation step, before any processor runs. Removing it in the model is not enough, because RSS records are uploaded without going through the model.
+- YouTube payloads do not, and the YouTube schemas do not allow extra properties. Add it to complete channel and RSS files as a local-only field at the scrape call sites. The RSS scraper validates its record before writing, so it must add the field after that. In the uploader, read the version from the payload and then remove the field in the shared preparation step, before any processor runs. Removing it in the model is not enough, because RSS records are uploaded without going through the model.
 - The metadata backfill must carry the original timestamp over when it rewrites a file. Without it, a delayed older scrape could replace the file, while the index still points to the newer version.
-- The low-subscriber release and the yt-dlp converter write no timestamp. Their output has no version, which is safe because it was never published.
 
 A file without a valid timestamp or stable ID stays eligible for upload and is never deleted by this feature.
 
 ## Freshness record
 
-Use the scraper Dragonfly connection (`REDIS_DSN`), with one key per index generation, platform, entity type, stable ID and variant. The generation is a setting. Changing it discards the whole index, see Rollout. Encode the tuple unambiguously. The variants are `video-min`, `video-dlp`, complete channel, channel RSS, and a single variant for every other target. A version only supersedes files of its own variant.
+Use the scraper Dragonfly connection (`REDIS_DSN`), with one key per index generation, platform, entity type, stable ID and variant. The variant separates complete channel records from RSS records, and a version only supersedes files of its own variant. The generation is a setting. Changing it discards the whole index, see Rollout.
 
 One shared function returns the key and version for a payload. Scrapers and uploader both use it. Its mapping from target to ID property is tested against the schemas.
 
-**Publishing**
+The state that the queues already keep cannot be used instead. The channel server records the last attempt, not the last saved scrape. The creator queue sets `last_success_at` after the scrape, so it is always later than the timestamp in the file, and a host's own newest file would look superseded.
 
-1. The scraper writes the payload, syncs the file, renames it, and syncs the directory. Without the syncs, a power loss could leave a published version whose payload is gone.
-2. If the writer confirms that this exact payload was installed, the scraper publishes the version with an atomic maximum, so retries and late writes cannot move it backward.
-3. The same atomic operation refuses a version that is ahead of Dragonfly's clock by more than the configured margin. This keeps a host with a fast clock from superseding valid files.
+**Publishing.** When a scraper has durably saved a payload, it publishes the version with an atomic maximum, so retries and late writes cannot move it backward. The same operation refuses a version more than 10 minutes ahead of Dragonfly's clock. Only the scrape call sites publish. Repairs, backfills, failed scrapes and partial channel scrapes do not. A publication failure is logged and counted, and the saved file stays eligible.
 
-Only the scrape call sites publish. Generic Brotli writes, repairs, backfills, conversions, failed scrapes, availability markers and partial channel scrapes do not. A publication failure is logged and counted, and the saved file stays eligible. A crash between saving and publishing leaves that version unindexed, which only means an older file may still be uploaded.
+**Margin.** A version supersedes a file only if it is more than 10 minutes newer. That is well below the shortest time between two scrapes, and well above the clock difference between hosts that synchronize their time. Hosts must run NTP or similar.
 
-**Clocks.** A remote version supersedes a file only if it is newer by more than the margin. Set the margin above the measured clock skew between scraper hosts. A host with a slow clock can have a newer scrape treated as older, so alert on clock offset.
-
-**Lifetime.** Keep the index across process restarts. Begin with no per-key expiry, size Dragonfly for one entry per indexed asset, and measure memory growth. A missing record is never evidence for deletion.
+**Lifetime.** Begin with no per-key expiry, size Dragonfly for one entry per channel, RSS feed and creator, and measure memory growth. A missing record is never evidence for deletion.
 
 **Timeouts.** The shared Redis client has no read timeout by default and waits for a free connection. Give freshness calls their own client settings and a deadline that covers connecting, waiting and the command. Never hold a file lock during a Dragonfly call.
 
 ## Upload path
 
-1. **Prepare.** Read the payload and record the open file's device, inode, size and mtime as its file identity. Run the freshness check before processor actions that can move, mark or delete the file. Bulk and background uploads share this path. Use pipelined, bounded lookups.
+1. **Select.** While preparing a file, look up its version only if its scrape timestamp is more than an hour old. Bulk and background uploads share this path. Use pipelined, bounded lookups.
 2. **Decide.** A version newer by more than the margin suppresses the file. Missing or malformed records, lookup failures and timeouts leave it eligible, so a Dragonfly outage does not stop uploads.
-3. **Delete.** Every move, mark or delete goes through `AssetFileManagement` and happens only if the file at that path still has the recorded identity. This includes the existing paths for superseded, corrupt, invalid, too old and already uploaded files. Record the identity before decoding, so that it is known for corrupt files too. If the file changed, treat it as a new candidate. If the deletion fails, keep the file for retry but do not upload it in this pass.
-4. **Check again before sending.** `ExchangeClient.post` waits for the rate limiter and retries internally, so a check before the call is too early. Add an optional pre-send callback that runs after rate-limit admission and before every attempt: the first one, retries after a network error, token refresh or HTTP 429, and requeued background jobs. It aborts with its own exception type, which is not retried and not counted as a failed upload.
-5. **Handle a stale batch.** If any file in a bulk batch was superseded, changed or removed, abandon the batch and return its remaining files to the queue. This includes files merged into another record. Do not rebuild the batch in place. A stale file that could not be deleted waits for a later sweep, so it cannot abort the same batch repeatedly. A superseded background job is dropped.
-6. **Finish.** After success or rejection, move or delete a file only if its identity still matches. A replacement written in the meantime stays pending.
+3. **Delete.** Delete the file through `AssetFileManagement`, only if it still has the identity recorded when it was read. If it changed, treat it as a new candidate. If the deletion fails, keep the file for retry but do not upload it in this pass.
 
-The pre-send check is the freshness decision point. A newer scrape can still be published between that check and API acceptance. Closing that gap would need version-aware writes in the receiving API.
+There is one check, while preparing the batch. A newer scrape that is published between the check and the upload is missed, and the old record is then uploaded as it is today. The window is short compared to the backlogs this is for. Closing it completely would need version-aware writes in the receiving API.
+
+**Watch the backlog itself.** Publish the age of the oldest pending file per target, and alert when it passes a few hours. The check limits the damage of a backlog but does not prevent one.
 
 ### File locking
 
@@ -123,7 +131,7 @@ Checking the identity and then deleting or moving the file must be one step with
 
 Direct Brotli writers that target an upload directory must take the same lock. What a writer may replace depends on what it writes:
 
-- **A new scrape** never replaces a file with a newer timestamp. If it loses, it does not publish. A timestamp that is ahead of the current time by more than the margin does not count as newer, so one bad clock cannot block later scrapes.
+- **A new scrape** of a checked target never replaces a file with a newer timestamp. If it loses, it does not publish. Otherwise the index could point to a payload that no longer exists. A timestamp more than 10 minutes in the future does not count as newer, so one bad clock cannot block later scrapes.
 - **The metadata backfill** replaces a file only if its identity is unchanged since the backfill read it. It syncs to disk like a scraper but does not publish.
 - **The low-subscriber release and the yt-dlp converter** only create files. If the file exists, they leave it alone. The converter's `--overwrite` option is the exception, and must not be used on live directories.
 
@@ -137,7 +145,7 @@ Store the submitted IDs, their order and the identity of every file, including m
 
 ## Existing behavior that stays
 
-- **Local ranking.** `is_superseded` and the cleanup after a write keep comparing mtimes and ranking `video-dlp` above `video-min`. This is a deliberate exception to the same-variant rule. It also applies across hosts: a published `video-min` can be replaced locally by a newer `video-dlp`, while its version still suppresses older `video-min` files elsewhere. The newer and higher-ranked payload is then the one that is kept.
+- **Local ranking.** `is_superseded` and the cleanup after a write keep comparing mtimes and ranking `video-dlp` above `video-min`.
 - **Uploaded YouTube videos.** The uploader retires any pending file whose video ID is already recorded as uploaded, even if the file is a newer scrape. This feature does not change that.
 - **Rejected or purged payloads.** A saved scrape stays the authority even if the API later rejects it. The older file may already be gone, and the asset then waits for its next scrape.
 
@@ -154,29 +162,27 @@ Each target moves through these steps on its own.
 
 1. Deploy uploaders that accept the new filenames, remove the local-only timestamp, use stored IDs on resume, and take the file lock. Update the readers and tools listed above. Old and new versions must not run on the same directory together, so stop, upgrade and restart everything that uses a directory at once.
 2. Switch the scrapers to the new filenames, durable writes and locking. This is useful without the freshness check, because it stops one creator's record from overwriting another's.
-3. Once every process that writes to the target's directories follows the locking and replacement rules, publish versions. Run the freshness check in log-only mode, where it changes no files, and check ID coverage, clock offset and the files it would have deleted.
-4. Enable suppression and deletion.
+3. Publish versions for the checked targets, and run the freshness check in log-only mode, where it changes no files. Check ID coverage and the files it would have deleted.
+4. Enable deletion. Only scrapes saved after step 3 have a version, so the check cannot clear a backlog that already existed then.
 
 Do not roll an uploader back past step 1 while files with the new names are pending. It would skip the new creator files and misread the partial channel files.
 
 If an older writer or tool has to run on these directories again, turn off suppression first. Change the index generation before turning it back on, because published versions may no longer have a matching payload.
 
-Count by platform and entity: checks by outcome, files without an ID or timestamp, lookup timeouts, publication failures, refused future versions, identity mismatches, abandoned batches and deletion failures.
+Count by platform and entity: checks by outcome, files without an ID or timestamp, lookup timeouts, publication failures, refused future versions, identity mismatches and deletion failures.
 
 ## Tests
 
 - **Filenames:** each scraper writes the filename in the table. A reassigned username leaves both creators' files in place. For Twitch, the queue's ID check still stops the scrape. A missing or unsafe ID falls back, does not publish and overwrites no file with a known ID. The uploader handles old and new names side by side, including a numeric username equal to another account's ID. Records without an ID are never merged with another account's record. A corrupt `creatorid` file is kept and its ID is never queued as a username.
 - **Partial channels:** a partial scrape leaves a pending full file untouched, and `video_ids` are kept. Cover a failed `/about` page in both scraper paths, and a metadata-only run after a partial scrape that fetched playlists and video IDs.
 - **Versions:** older, equal and newer timestamps, on both sides of the margin. Late publication cannot lower a version. Future versions are refused and do not block later scrapes locally. Different platforms, entities and variants never affect each other.
-- **Timestamp handling:** the YouTube timestamp never reaches validation or the API, for RSS, full and partial channels and both video prefixes, in both upload modes. Backfilled files keep their timestamp. Backfilled, released and converted files do not publish.
-- **Upload:** in both modes, a newer scrape on a second host suppresses the old file. Cover a newer scrape arriving during a rate-limit wait, a retry and a queued batch.
+- **Timestamp handling:** the YouTube timestamp never reaches validation or the API, for RSS and full channels, in both upload modes. Backfilled files keep their timestamp and do not publish.
+- **Upload:** in both modes, a newer scrape on a second host suppresses the old file. A file less than an hour old causes no lookup. Partial channel files and videos are never looked up.
 - **Races:** file replaced during lookup, before deletion, while a corrupt or invalid file is being handled, and while its upload is in flight, including after a restart. A backfill, release or conversion never replaces a newer scrape.
 - **Failures:** Dragonfly timeout, missing or malformed record, failed deletion, crash between saving and publishing.
 - **Resume:** creator failures reported by stable ID match the right file, and files from an older uploader's state stay pending.
 
-## Open questions
+## Requirements for the hosts
 
-Answer these for a target before enabling deletion on it.
-
-- Which upload directories are shared between hosts, and do advisory locking and directory sync work on those filesystems?
-- What is the measured clock skew between scraper hosts?
+- Data directories are local to one host. Several containers on that host may share one. On a network filesystem, first check that `flock` works between all processes that use the directory.
+- The clocks of all scraper hosts are synchronized.
