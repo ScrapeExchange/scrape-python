@@ -109,7 +109,7 @@ The state that the queues already keep cannot be used instead. The channel serve
 
 **Publishing.** When a scraper has durably saved a payload, it publishes the version with an atomic maximum, so retries and late writes cannot move it backward. The same operation refuses a version more than 10 minutes ahead of Dragonfly's clock. Only the scrape call sites publish. Repairs, backfills, failed scrapes and partial channel scrapes do not. A publication failure is logged and counted, and the saved file stays eligible.
 
-**Margin.** A version supersedes a file only if it is more than 10 minutes newer. That is well below the shortest time between two scrapes, and well above the clock difference between hosts that synchronize their time. Hosts must run NTP or similar.
+**Margin.** A version supersedes a file only if it is more than 10 minutes newer. That is well below the shortest time between two scrapes, and well above the clock difference between hosts that synchronize their time. Hosts must run NTP or similar. Publishing and lookup also compare the host's clock with Dragonfly's, and do nothing if they differ by more than 5 minutes. A slow clock would otherwise make a new scrape look old.
 
 **Lifetime and memory.** A version expires after 60 days by default. That must be longer than the longest backlog. A missing record is never evidence for deletion, so an expired one only means that the file is uploaded.
 
@@ -137,7 +137,7 @@ Checking the identity and then deleting or moving the file must be one step with
 
 Direct Brotli writers that target an upload directory must take the same lock. What a writer may replace depends on what it writes:
 
-- **A new scrape** of a checked target never replaces a file with a newer timestamp. If it loses, it does not publish. Otherwise the index could point to a payload that no longer exists. A timestamp more than 10 minutes in the future does not count as newer, so one bad clock cannot block later scrapes.
+- **A new scrape** of a checked target never replaces a file with a newer timestamp, whether that file is still pending or already in `uploaded/`. A creator file named by username is not compared, because it can belong to a previous owner of the name. If it loses, it does not publish. Otherwise the index could point to a payload that no longer exists. A timestamp more than 10 minutes in the future does not count as newer, so one bad clock cannot block later scrapes.
 - **The metadata backfill** replaces a file only if its identity is unchanged since the backfill read it. It syncs to disk like a scraper but does not publish.
 - **The low-subscriber release and the yt-dlp converter** only create files. If the file exists, they leave it alone. The converter's `--overwrite` option is the exception, and must not be used on live directories.
 
