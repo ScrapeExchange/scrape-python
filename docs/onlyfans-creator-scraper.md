@@ -188,7 +188,9 @@ are not logged; proxy credentials are excluded from rate-limit labels.
 
 ## Output and schema
 
-Files are named `onlyfans-creator-{username}.json.br`. The JSON Schema is
+Files are named `onlyfans-creatorid-{user_id}.json.br`, so a username that
+moves to another account does not overwrite the first account's file. The
+JSON Schema is
 [`drand-onlyfans-creator-schema.json`][schema]. Unknown fields are explicitly
 `null`, including hidden counts; observed zero and false are retained.
 
@@ -224,12 +226,13 @@ Validate a saved record:
 ```bash
 uv run python -m tools.jsonschema_validate \
   --schema tests/collateral/drand-onlyfans-creator-schema.json \
-  /path/to/output/onlyfans-creator-onlyfans.json.br
+  /path/to/output/onlyfans-creatorid-123.json.br
 ```
 
 The creator scraper writes local metadata. The generic `scrape-upload`
 worker reads `ONLYFANS_CREATOR_DATA_DIR` (one directory or a comma-separated
-list) and uploads `onlyfans-creator-*.json.br` using the
+list) and uploads `onlyfans-creatorid-*.json.br`, and files with the older
+`onlyfans-creator-{username}.json.br` name, using the
 `drand/onlyfans/creator/0.0.1` schema. That schema must be registered on the
 API server before the uploader starts.
 

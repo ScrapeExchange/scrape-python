@@ -2,12 +2,12 @@
 
 import asyncio
 import logging
+import os
 import tempfile
 import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis.aioredis
@@ -17,13 +17,17 @@ from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.twitch.settings import TwitchScraperSettings
 from scrape_exchange.twitch.twitch_creator import TwitchCreator
 from scrape_exchange.twitch.twitch_error_classification import (
+    ProfileIdentityError,
     ProfileRateLimitError,
     ProfileUnavailableError,
 )
 from tools.tw_creator_scrape import (
+    PREFIX_RANKINGS,
+    USERNAME_PREFIXES,
     _maintenance,
     build_queue,
     process_creator,
+    save_creator,
 )
 
 
@@ -45,7 +49,8 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
             self.queue: RedisCreatorQueue = build_queue(self.settings, 'test')
         self.fm: AssetFileManagement = AssetFileManagement(
             self.directory.name,
-            prefix_rankings={'creator': ['twitch-creator-']},
+            prefix_rankings=PREFIX_RANKINGS,
+            username_prefixes=USERNAME_PREFIXES,
         )
         self.creator: TwitchCreator = TwitchCreator(
             username='example', user_id='123', url='https://localhost/example',
@@ -73,11 +78,44 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
             self.settings, 'test', 'test',
         )
 
+    def saved(self) -> list[str]:
+        return sorted(
+            path.name for path in self.fm.base_dir.glob('*.json.br')
+        )
+
+    async def test_twitch_rejects_changed_id_from_queue(self) -> None:
+        with self.assertRaises(ProfileIdentityError):
+            await save_creator(self.creator, self.fm, '456')
+        self.assertEqual(self.saved(), [])
+
+    async def test_missing_id_keeps_existing_files(self) -> None:
+        names: list[str] = [
+            'twitch-creator-example.json.br', 'twitch-creatorid-123.json.br',
+        ]
+        name: str
+        for name in names:
+            (self.fm.base_dir / name).write_bytes(b'old')
+            os.utime(self.fm.base_dir / name, (1, 1))
+        self.creator.user_id = None
+        with patch(
+            'tools.tw_creator_scrape.METRIC_FILES_WITHOUT_STABLE_ID',
+        ) as metric:
+            await save_creator(self.creator, self.fm)
+        self.assertEqual(self.saved(), sorted(
+            [*names, 'twitch-creatorname-example.json.br'],
+        ))
+        for name in names:
+            self.assertEqual((self.fm.base_dir / name).read_bytes(), b'old')
+        metric.labels.assert_called_once_with(
+            platform='twitch', scraper='twitch_creator', entity='creator',
+        )
+        metric.labels.return_value.inc.assert_called_once_with()
+
     async def test_success_writes_record_and_reschedules(self) -> None:
         with patch('tools.tw_creator_scrape.fetch_profile',
                    AsyncMock(return_value=self.creator)):
             self.assertIsNone(await self.process())
-        record: dict = await self.fm.read_file('twitch-creator-example.json.br')
+        record: dict = await self.fm.read_file('twitch-creatorid-123.json.br')
         self.assertEqual(record['user_id'], '123')
         self.assertEqual(record['follower_count'], 0)
         state: dict = await self.queue.show_member('example')
@@ -114,13 +152,17 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         await self.fm.write_file(
-            'twitch-creator-example.json.br', self.creator.to_dict(),
+            'twitch-creatorid-123.json.br', self.creator.to_dict(),
+        )
+        await self.queue.record_scrape_success(
+            'example', follower_count=0, evidence={'user_id': '123'},
         )
         self.creator.user_id = '456'
         with patch('tools.tw_creator_scrape.fetch_profile',
                    AsyncMock(return_value=self.creator)):
             self.assertEqual(await self.process(), 'identity_conflict')
-        record: dict = await self.fm.read_file('twitch-creator-example.json.br')
+        self.assertEqual(self.saved(), ['twitch-creatorid-123.json.br'])
+        record: dict = await self.fm.read_file('twitch-creatorid-123.json.br')
         self.assertEqual(record['user_id'], '123')
         self.assertEqual(
             (await self.queue.show_member('example'))['state'], 'removed',
@@ -141,10 +183,7 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
         with patch('tools.tw_creator_scrape.fetch_profile',
                    AsyncMock(return_value=self.creator)):
             self.assertEqual(await self.process(), 'claim_lost')
-        self.assertFalse(
-            (Path(self.directory.name) / 'twitch-creator-example.json.br')
-            .exists(),
-        )
+        self.assertEqual(self.saved(), [])
         self.assertEqual(
             (await self.queue.show_member('example'))['state'], 'removed',
         )

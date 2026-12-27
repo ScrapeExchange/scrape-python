@@ -143,7 +143,8 @@ DEFAULT_PREFIX_RANKINGS: dict[str, list[str]] = {
         VIDEO_MIN_FILE_PREFIX,
         VIDEO_YTDLP_FILE_PREFIX,
     ],
-    'channel': ['channel-'],
+    # A complete record replaces an older partial one, not the reverse.
+    'channel': [CHANNEL_PARTIAL_FILE_PREFIX, CHANNEL_FILE_PREFIX],
 }
 
 COMPRESSED_JSON_SUFFIX: str = '.json.br'

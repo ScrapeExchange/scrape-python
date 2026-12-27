@@ -12,6 +12,7 @@ import os
 import tempfile
 import logging
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -839,7 +840,8 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.fm: AssetFileManagement = AssetFileManagement(
             self._tmp.name,
-            prefix_rankings={'creator': [tool.CREATOR_FILE_PREFIX]},
+            prefix_rankings=tool.PREFIX_RANKINGS,
+            username_prefixes=tool.USERNAME_PREFIXES,
         )
 
     async def asyncTearDown(self) -> None:
@@ -904,7 +906,7 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
             )
         # record on disk
         written: dict = await self.fm.read_file(
-            tool._creator_filename('charli'),
+            'tiktok-creatorid-S9.json.br',
         )
         self.assertEqual(written['username'], 'charli')
         self.assertEqual(written['follower_count'], 42)
@@ -1033,14 +1035,8 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsNone(outcome)
         # Nothing reaches disk, Redis identity maps, or the video queue.
-        filename: str = tool._creator_filename('tiny')
-        self.assertFalse(
-            os.path.exists(os.path.join(self._tmp.name, filename)),
-        )
-        self.assertFalse(
-            os.path.exists(
-                os.path.join(self._tmp.name, 'uploaded', filename),
-            ),
+        self.assertEqual(
+            list(Path(self._tmp.name).rglob('*.json.br')), [],
         )
         maps.user_id_to_username.put.assert_not_awaited()
         maps.username_to_user_id.put.assert_not_awaited()
@@ -1052,6 +1048,39 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
         )
         q.update_tier.assert_not_awaited()
         q.release.assert_not_awaited()
+
+    async def _scrape(self, detail: dict) -> None:
+        pool: MagicMock = MagicMock()
+        pool.session_for = MagicMock(
+            return_value=_FakeSessionCtx(MagicMock()),
+        )
+        with self._page_patch(detail):
+            self.assertIsNone(await tool._process_creator(
+                'charli', 'http://p:8080',
+                tool.BrowserCreatorFetcher(pool), self._queue(),
+                self._video_queue(), self.fm, _settings(), '0', 'p',
+                self._identity_maps(),
+            ))
+
+    async def test_reassigned_username_keeps_both_files(self) -> None:
+        old: Path = self.fm.uploaded_dir / 'tiktok-creator-charli.json.br'
+        old.parent.mkdir(exist_ok=True)
+        old.write_bytes(b'old')
+        os.utime(old, (1, 1))
+        await self._scrape(_raw_user('charli', sec_uid='S1'))
+        await self._scrape(_raw_user('charli', sec_uid='S2'))
+        self.assertEqual(
+            sorted(p.name for p in self.fm.base_dir.glob('*.json.br')),
+            ['tiktok-creatorid-S1.json.br', 'tiktok-creatorid-S2.json.br'],
+        )
+        self.assertTrue(old.exists())
+
+    async def test_unsafe_id_is_saved_under_username(self) -> None:
+        await self._scrape(_raw_user('charli', sec_uid='../S1'))
+        self.assertEqual(
+            [p.name for p in Path(self._tmp.name).rglob('*.json.br')],
+            ['tiktok-creatorname-charli.json.br'],
+        )
 
     async def test_follower_count_at_min_subs_is_persisted(
         self,
@@ -1070,7 +1099,7 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
                 self.fm, s, '0', 'p', self._identity_maps(),
             )
         written: dict = await self.fm.read_file(
-            tool._creator_filename('charli'),
+            'tiktok-creatorid-SEC.json.br',
         )
         self.assertEqual(written['follower_count'], 42)
         q.park_low_subs.assert_not_awaited()
@@ -1091,7 +1120,7 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
                 self.fm, s, '0', 'p', self._identity_maps(),
             )
         written: dict = await self.fm.read_file(
-            tool._creator_filename('tiny'),
+            'tiktok-creatorid-SEC.json.br',
         )
         self.assertEqual(written['username'], 'tiny')
         q.park_low_subs.assert_not_awaited()

@@ -4,12 +4,15 @@ Unit tests for Instagram creator scrape tool configuration.
 
 import logging
 import os
+import tempfile
 import unittest
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import tools.ig_creator_scrape as tool
+from scrape_exchange.file_management import AssetFileManagement
 
 
 class _AsyncSession:
@@ -390,6 +393,74 @@ class TestInstagramFailureLogLevel(unittest.IsolatedAsyncioTestCase):
             await self.handle(tool.InstagramRateLimitError('blocked')),
             [logging.WARNING],
         )
+
+
+class TestInstagramCreatorFiles(unittest.IsolatedAsyncioTestCase):
+
+    async def asyncSetUp(self) -> None:
+        directory: tempfile.TemporaryDirectory = (
+            tempfile.TemporaryDirectory()
+        )
+        self.addCleanup(directory.cleanup)
+        self.fm: AssetFileManagement = AssetFileManagement(
+            directory.name, prefix_rankings=tool.PREFIX_RANKINGS,
+            username_prefixes=tool.USERNAME_PREFIXES,
+        )
+
+    async def scrape(self, user_id: str | None) -> None:
+        creator: tool.InstagramCreator = tool.InstagramCreator(
+            username='alex', user_id=user_id, follower_count=1,
+            url='https://localhost/alex',
+            scraped_timestamp=datetime.now(UTC),
+        )
+        with (
+            patch.object(
+                tool, '_fetch_profile_data',
+                AsyncMock(return_value=(MagicMock(), {})),
+            ),
+            patch.object(
+                tool.InstagramCreator, 'from_profile_data',
+                return_value=creator,
+            ),
+        ):
+            self.assertIsNone(await tool._process_creator(
+                'alex', '__direct__', MagicMock(), AsyncMock(), self.fm,
+                MagicMock(), 'worker-1', 'none',
+            ))
+
+    def saved(self) -> list[str]:
+        return sorted(
+            path.name for path in self.fm.base_dir.glob('*.json.br')
+        )
+
+    async def test_reassigned_username_keeps_both_files(self) -> None:
+        old: str = 'instagram-creator-alex.json.br'
+        self.fm.uploaded_dir.mkdir(exist_ok=True)
+        (self.fm.uploaded_dir / old).write_bytes(b'old')
+        os.utime(self.fm.uploaded_dir / old, (1, 1))
+        await self.scrape('1')
+        await self.scrape('2')
+        self.assertEqual(self.saved(), [
+            'instagram-creatorid-1.json.br', 'instagram-creatorid-2.json.br',
+        ])
+        self.assertTrue((self.fm.uploaded_dir / old).exists())
+
+    async def test_missing_id_keeps_existing_files(self) -> None:
+        names: list[str] = [
+            'instagram-creator-alex.json.br', 'instagram-creatorid-1.json.br',
+        ]
+        name: str
+        for name in names:
+            (self.fm.base_dir / name).write_bytes(b'old')
+            os.utime(self.fm.base_dir / name, (1, 1))
+        with patch.object(tool, 'METRIC_FILES_WITHOUT_STABLE_ID') as metric:
+            await self.scrape(None)
+        self.assertEqual(self.saved(), sorted(
+            [*names, 'instagram-creatorname-alex.json.br'],
+        ))
+        for name in names:
+            self.assertEqual((self.fm.base_dir / name).read_bytes(), b'old')
+        metric.labels.return_value.inc.assert_called_once_with()
 
 
 if __name__ == '__main__':

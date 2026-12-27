@@ -32,7 +32,12 @@ from pydantic import (
     model_validator,
 )
 
-from scrape_exchange.asset_names import CREATOR_NAME_PREFIXES
+from scrape_exchange.asset_names import (
+    creator_filename,
+    creator_prefix_rankings,
+    creator_username_prefixes,
+    is_creator_name_file,
+)
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import (
     DEFAULT_ORPHAN_RECOVERY_INTERVAL_SECONDS,
@@ -60,6 +65,7 @@ from scrape_exchange.scraper_metrics import (
     METRIC_INSTAGRAM_PROFILE_JSON_TIMEOUTS,
     METRIC_INSTAGRAM_PROFILE_TIMEOUT_HTML_BYTES,
     METRIC_CREATOR_SCRAPE_STATE_SIZE,
+    METRIC_FILES_WITHOUT_STABLE_ID,
     observe_scrape,
     METRIC_SCRAPE_FAILURES,
     METRIC_SCRAPE_QUEUE_SIZE,
@@ -91,8 +97,8 @@ SCRAPER_LABEL: str = 'instagram_creator'
 PLATFORM: str = 'instagram'
 ENTITY: str = 'creator'
 API_LABEL: str = 'browser'
-CREATOR_FILE_PREFIX: str = 'instagram-creator-'
-CREATOR_FILE_POSTFIX: str = '.json.br'
+PREFIX_RANKINGS: dict[str, list[str]] = creator_prefix_rankings(PLATFORM)
+USERNAME_PREFIXES: tuple[str, ...] = creator_username_prefixes(PLATFORM)
 _FD_TARGET: int = 1_048_576
 _PROFILE_MARKERS: tuple[tuple[str, str], ...] = (
     ('structured_profile', '"xig_user_by_username"'),
@@ -329,9 +335,15 @@ def _validate_settings(settings: CreatorSettings) -> None:
         os.makedirs(settings.creator_data_directory, exist_ok=True)
 
 
-def _creator_filename(username: str) -> str:
-    return f'{CREATOR_FILE_PREFIX}{username}{CREATOR_FILE_POSTFIX}'
-
+def _creator_filename(creator: InstagramCreator) -> str:
+    filename: str = creator_filename(
+        PLATFORM, creator.user_id, creator.username,
+    )
+    if is_creator_name_file(filename):
+        METRIC_FILES_WITHOUT_STABLE_ID.labels(
+            platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+        ).inc()
+    return filename
 
 
 def _auto_creator_concurrency(proxy_count: int) -> int:
@@ -661,7 +673,7 @@ async def _process_creator(
             profile,
         )
         await fm.write_file(
-            _creator_filename(creator.username), creator.to_dict(),
+            _creator_filename(creator), creator.to_dict(),
         )
         METRIC_SCRAPE_RECORDS_WRITTEN.labels(
             platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
@@ -916,10 +928,8 @@ async def _run_worker(ctx: ScraperRunContext) -> None:
     worker_id: str = settings.worker_id or get_worker_id()
     fm: AssetFileManagement = AssetFileManagement(
         settings.creator_data_directory,
-        prefix_rankings={'creator': [CREATOR_FILE_PREFIX]},
-        username_prefixes=(
-            CREATOR_FILE_PREFIX, CREATOR_NAME_PREFIXES['instagram'],
-        ),
+        prefix_rankings=PREFIX_RANKINGS,
+        username_prefixes=USERNAME_PREFIXES,
     )
     tiers: list[TierConfig] = parse_priority_queues(
         settings.creator_priority_queues,

@@ -2,7 +2,6 @@
 '''Scrape anonymous Twitch profiles to compressed JSON, once or as a daemon.'''
 
 import asyncio
-import contextlib
 import logging
 import math
 import os
@@ -15,7 +14,12 @@ from uuid import uuid4
 
 from pydantic import AliasChoices
 
-from scrape_exchange.asset_names import CREATOR_NAME_PREFIXES
+from scrape_exchange.asset_names import (
+    creator_filename,
+    creator_prefix_rankings,
+    creator_username_prefixes,
+    is_creator_name_file,
+)
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import (
     RedisCreatorQueue,
@@ -24,6 +28,7 @@ from scrape_exchange.creator_queue import (
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.scraper_metrics import (
     METRIC_CREATOR_SCRAPE_STATE_SIZE,
+    METRIC_FILES_WITHOUT_STABLE_ID,
     METRIC_SCRAPE_FAILURES,
     METRIC_SCRAPE_QUEUE_SIZE,
     METRIC_SCRAPE_RECORDS_WRITTEN,
@@ -59,7 +64,8 @@ from scrape_exchange.worker_id import get_worker_id
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 PLATFORM: str = 'twitch'
 SCRAPER: str = 'twitch_creator'
-PREFIX: str = 'twitch-creator-'
+PREFIX_RANKINGS: dict[str, list[str]] = creator_prefix_rankings(PLATFORM)
+USERNAME_PREFIXES: tuple[str, ...] = creator_username_prefixes(PLATFORM)
 
 
 def build_queue(
@@ -85,15 +91,20 @@ def _check_identity(creator: TwitchCreator, previous_id: str | None) -> None:
 async def save_creator(
     creator: TwitchCreator, fm: AssetFileManagement,
     previous_id: str | None = None,
-) -> None:
+) -> str:
+    '''Write *creator* to disk and return the filename.'''
     if normalize_creator(creator.username) != creator.username:
         raise ProfileIdentityError('Invalid filename identity')
     _check_identity(creator, previous_id)
-    filename: str = f'{PREFIX}{creator.username}.json.br'
-    with contextlib.suppress(FileNotFoundError):
-        previous: dict = await fm.read_file(filename)
-        _check_identity(creator, previous.get('user_id'))
+    filename: str = creator_filename(
+        PLATFORM, creator.user_id, creator.username,
+    )
     await fm.write_file(filename, creator.to_dict())
+    if is_creator_name_file(filename):
+        METRIC_FILES_WITHOUT_STABLE_ID.labels(
+            platform=PLATFORM, scraper=SCRAPER, entity='creator',
+        ).inc()
+    return filename
 
 
 async def _owns_claim(
@@ -281,10 +292,8 @@ async def run_worker(ctx: ScraperRunContext) -> None:
     worker_id: str = settings.worker_id or get_worker_id()
     fm: AssetFileManagement = AssetFileManagement(
         settings.creator_data_directory,
-        prefix_rankings={'creator': [PREFIX]},
-        username_prefixes=(
-            PREFIX, CREATOR_NAME_PREFIXES['twitch'],
-        ),
+        prefix_rankings=PREFIX_RANKINGS,
+        username_prefixes=USERNAME_PREFIXES,
     )
     pool: TwitchSessionPool = TwitchSessionPool(
         list(ctx.proxies)[:settings.creator_concurrency], settings,
@@ -303,8 +312,8 @@ async def run_worker(ctx: ScraperRunContext) -> None:
                 creator: TwitchCreator = await fetch_profile(
                     page, settings.username, settings, pool.limiter, proxy,
                 )
-            await save_creator(creator, fm)
-            _LOGGER.info(f'Saved {PREFIX}{creator.username}.json.br')
+            filename: str = await save_creator(creator, fm)
+            _LOGGER.info(f'Saved {filename}')
             return
         queue = build_queue(settings, worker_id)
         async with asyncio.TaskGroup() as group:

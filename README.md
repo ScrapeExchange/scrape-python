@@ -258,9 +258,9 @@ The containers expect data in these paths:
 | Container path | Purpose |
 |---|---|
 | `/data/proxies` | Optional proxy files referenced by `PROXY_FILES` |
-| `/data/channels` | Scraped channel metadata (`channel-*.json.br`) |
+| `/data/channels` | Scraped channel metadata (`channel-*.json.br`; `channel-partial-*.json.br` holds scrapes that fetched only some fields) |
 | `/data/videos` | Scraped video metadata (`video-min-*.json.br`, `video-dlp-*.json.br`) |
-| `/data/tiktok/creators` | Scraped TikTok creator metadata (`tiktok-creator-*.json.br`) |
+| `/data/tiktok/creators` | Scraped TikTok creator metadata (`tiktok-creatorid-*.json.br`) |
 | `/data/tiktok/videos` | Scraped TikTok video metadata (`tiktok-video-*.json.br`) |
 | `/data/tiktok/session-state` | TikTok browser session and `ms_token` state |
 | `/var/log/scrape/scraper` | Scraper log files |
@@ -588,7 +588,7 @@ PYTHONPATH=. uv run tools/scrape_queue.py stats
 ```
 
 The creator scraper consumes the TikTok creator queue,
-writes `tiktok-creator-*.json.br` files to
+writes `tiktok-creatorid-*.json.br` files to
 `TIKTOK_CREATOR_DATA_DIR`, and enqueues creator video
 URLs onto the TikTok video scrape queue. The video
 scraper consumes those URLs and writes

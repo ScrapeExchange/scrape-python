@@ -10,7 +10,7 @@ the official developer API, replay GraphQL requests or supply a client
 identifier. It writes metadata only; it does not download streams,
 videos, clips, images or follower lists. Uploading is a separate workflow.
 
-`scrape-upload` discovers `twitch-creator-*.json.br` files using
+`scrape-upload` discovers `twitch-creatorid-*.json.br` files using
 `TWITCH_CREATOR_DATA_DIR` (a comma-separated list is also supported).
 Both bulk and background upload modes use the `drand` Twitch creator
 schema version `0.0.1`, which must be published on the Exchange server.
@@ -109,7 +109,9 @@ as approximate; structured counts take precedence.
 
 ## Files and identity
 
-`AssetFileManagement` writes `twitch-creator-{username}.json.br` records.
+`AssetFileManagement` writes `twitch-creatorid-{user_id}.json.br` records,
+or `twitch-creatorname-{username}.json.br` if the page shows no account ID.
+The uploader still accepts the older `twitch-creator-{username}.json.br`.
 Fields include the username, account ID when observed, display name,
 biography, image URLs, followers, partner/affiliate flags, social links,
 and standard About panels. Interactive extension panels are not executed
@@ -147,7 +149,7 @@ Validate a saved record, including Brotli-compressed files, with:
 ```bash
 uv run python -m tools.jsonschema_validate \
   --schema tests/collateral/drand-twitch-creator-schema.json \
-  /path/to/twitch-creator-example.json.br
+  /path/to/twitch-creatorid-123.json.br
 ```
 
 Each record includes the scrape timestamp, sources

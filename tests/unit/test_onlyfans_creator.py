@@ -30,6 +30,11 @@ def public_profile(**overrides: Any) -> dict[str, Any]:
     }
 
 
+def account_id(username: str) -> int:
+    '''A different account ID for each username.'''
+    return int.from_bytes(username.encode())
+
+
 class TestOnlyFansCreator(unittest.TestCase):
     def test_requested_fields_and_regular_price(self) -> None:
         creator: OnlyFansCreator = extract_profile(

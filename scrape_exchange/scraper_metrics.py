@@ -607,6 +607,17 @@ METRIC_ASSET_FILE_CONFLICTS: Counter = Counter(
 )
 
 # ---------------------------------------------------------------------------
+# files_without_stable_id_total
+#   Incremented when a scraper names a file by username because the scrape
+#   returned no usable account ID.
+# ---------------------------------------------------------------------------
+METRIC_FILES_WITHOUT_STABLE_ID: Counter = Counter(
+    'files_without_stable_id_total',
+    'Files named by username because the scrape had no account ID',
+    ['platform', 'scraper', 'entity'],
+)
+
+# ---------------------------------------------------------------------------
 # rss_circuit_transitions_total
 #   Incremented on every RSS circuit-breaker state transition. Labels
 #   capture the from/to state pair so dashboards can distinguish

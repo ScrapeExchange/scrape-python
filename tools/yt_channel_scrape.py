@@ -118,7 +118,10 @@ from scrape_exchange.youtube.channel_identity import (
 )
 from scrape_exchange.youtube.channel_record import (
     LocalChannelRecord,
+    is_complete_channel_scrape,
     iter_local_channel_records,
+    merge_partial_channel,
+    partial_channel_filename,
 )
 from scrape_exchange.youtube.channel_video_refresh import (
     FilterQueryError,
@@ -1605,7 +1608,8 @@ def _priority_post_cleanup(
     and decide its fate:
 
     * **Delete** the priority file if a scraped
-      ``channel-{channel_id}.json.br``, a ``.not_found``
+      ``channel-{channel_id}.json.br`` or
+      ``channel-partial-{channel_id}.json.br``, a ``.not_found``
       sentinel, or a ``.unresolved`` sentinel exists in
       ``fm.base_dir``.
     * **Rename to .failed** otherwise.
@@ -1625,7 +1629,8 @@ def _priority_post_cleanup(
             f'{scraped}.invalid'
         )
         success_markers: list[str] = [
-            scraped, not_found, unresolved, invalid,
+            scraped, partial_channel_filename(channel_id),
+            not_found, unresolved, invalid,
         ]
         succeeded: bool = any(
             fm.resolve_path(fm.base_dir, name).exists()
@@ -3662,8 +3667,9 @@ async def _try_scrape_channel(
             channel, settings, extra,
         )
         if channel.content_partial:
-            # This path writes complete content only; the queue path
-            # writes partial records. /about stays best-effort here.
+            # This path does not retry a channel soon, so incomplete
+            # content counts as a failure. Without /about the scrape
+            # still succeeds, and is written to the partial record.
             _record_scrape_failure(
                 channel, 'Incomplete channel scrape',
                 RuntimeError(channel.partial_error), extra,
@@ -4125,23 +4131,37 @@ async def _union_previous_video_ids(
 
 
 async def _persist_scraped_channel(
-    fm: AssetFileManagement, filename: str,
-    channel: YouTubeChannel, channel_handle: str,
-    only_fetched: bool = False,
+    fm: AssetFileManagement, channel: YouTubeChannel,
+    channel_handle: str, *, metadata_only: bool = False,
 ) -> bool:
     '''
     Write the freshly-scraped channel to disk. Returns True on success,
     False on a write failure (caller should propagate as "failed").
 
-    :param only_fetched: write only the keys the scrape fetched (a
-        partial scrape), see :meth:`YouTubeChannel.to_dict`
+    A complete scrape replaces the channel's record. Any other scrape
+    adds the fields it fetched to the channel's partial record, so that
+    it does not clear what it did not fetch.
     '''
+    complete: bool = is_complete_channel_scrape(
+        channel, metadata_only=metadata_only,
+    )
+    filename: str = (
+        get_channel_filename(channel.channel_id) if complete
+        else partial_channel_filename(channel.channel_id)
+    )
     try:
-        await fm.write_file(
-            filename, channel.to_dict(
-                with_video_ids=True, only_fetched=only_fetched,
-            ),
+        data: dict = channel.to_dict(
+            with_video_ids=True, only_fetched=not complete,
         )
+        if complete:
+            await fm.write_file(filename, data)
+        else:
+            await fm.update_file(
+                filename,
+                lambda pending, uploaded: merge_partial_channel(
+                    pending, uploaded, data,
+                ),
+            )
     except Exception as exc:
         logging.error(
             'Failed to write channel file to disk',
@@ -4326,9 +4346,7 @@ async def _do_scrape_channel_to_disk(
     )
     await set_channel_country(redis, channel_id, channel.country)
 
-    if not await _persist_scraped_channel(
-        fm, filename, channel, log_handle,
-    ):
+    if not await _persist_scraped_channel(fm, channel, log_handle):
         return False, True, None
 
     # ``api`` reflects which path produced the scrape:
@@ -4516,7 +4534,7 @@ async def _do_scrape_channel_to_disk_typed(
         )
 
     if not await _persist_scraped_channel(
-        fm, filename, channel, channel_handle, only_fetched=partial,
+        fm, channel, channel_handle, metadata_only=metadata_only,
     ):
         raise RuntimeError(
             f'failed to persist scraped channel '

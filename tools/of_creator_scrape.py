@@ -12,7 +12,12 @@ from uuid import uuid4
 
 from playwright.async_api import BrowserContext
 
-from scrape_exchange.asset_names import CREATOR_NAME_PREFIXES
+from scrape_exchange.asset_names import (
+    creator_filename,
+    creator_prefix_rankings,
+    creator_username_prefixes,
+    is_creator_name_file,
+)
 from scrape_exchange.browser_tmpdir import isolate_browser_tmpdir
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import RedisCreatorQueue
@@ -38,6 +43,7 @@ from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.proxy_loader import proxy_file_label
 from scrape_exchange.retry_jitter import delay_after, jittered_retry_delay
 from scrape_exchange.scraper_metrics import (
+    METRIC_FILES_WITHOUT_STABLE_ID,
     METRIC_SCRAPE_FAILURES,
     METRIC_SCRAPE_QUEUE_SIZE,
     METRIC_SCRAPE_RECORDS_WRITTEN,
@@ -54,7 +60,8 @@ from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.wait_tracking import ScrapeTimer
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
-PREFIX: str = 'onlyfans-creator-'
+PREFIX_RANKINGS: dict[str, list[str]] = creator_prefix_rankings('onlyfans')
+USERNAME_PREFIXES: tuple[str, ...] = creator_username_prefixes('onlyfans')
 QUEUE_POLL_SECONDS: float = 60
 LABELS: dict[str, str] = {
     'platform': 'onlyfans', 'scraper': 'onlyfans_creator', 'entity': 'creator',
@@ -445,10 +452,8 @@ async def run_daemon(settings: OnlyFansScraperSettings) -> None:
         limiter = OnlyFansRateLimiter(settings)
         fm: AssetFileManagement = AssetFileManagement(
             str(settings.creator_data_directory),
-            prefix_rankings={'creator': [PREFIX]},
-            username_prefixes=(
-                PREFIX, CREATOR_NAME_PREFIXES['onlyfans'],
-            ),
+            prefix_rankings=PREFIX_RANKINGS,
+            username_prefixes=USERNAME_PREFIXES,
         )
         proxies: list[str | None] = list(settings.proxies) or [None]
         count: int = min(settings.concurrency, len(proxies))
@@ -511,9 +516,12 @@ def load_creators(settings: OnlyFansScraperSettings) -> list[str]:
 async def save_creator(
     creator: OnlyFansCreator, fm: AssetFileManagement,
 ) -> None:
-    await fm.write_file(
-        f'{PREFIX}{creator.username}.json.br', creator.to_dict(),
+    filename: str = creator_filename(
+        'onlyfans', creator.user_id, creator.username,
     )
+    await fm.write_file(filename, creator.to_dict())
+    if is_creator_name_file(filename):
+        METRIC_FILES_WITHOUT_STABLE_ID.labels(**LABELS).inc()
     METRIC_SCRAPE_RECORDS_WRITTEN.labels(**LABELS).inc()
 
 
@@ -525,10 +533,8 @@ async def scrape_creators(
     limiter: OnlyFansRateLimiter = OnlyFansRateLimiter(settings)
     fm: AssetFileManagement = AssetFileManagement(
         str(settings.creator_data_directory),
-        prefix_rankings={'creator': [PREFIX]},
-        username_prefixes=(
-            PREFIX, CREATOR_NAME_PREFIXES['onlyfans'],
-        ),
+        prefix_rankings=PREFIX_RANKINGS,
+        username_prefixes=USERNAME_PREFIXES,
     )
     semaphore: asyncio.Semaphore = asyncio.Semaphore(settings.concurrency)
 

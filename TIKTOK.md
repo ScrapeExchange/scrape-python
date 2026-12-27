@@ -142,7 +142,7 @@ least one proxy bootstraps.
 Consumes a Redis-backed tiered creator queue. For each due creator,
 it calls `User.info`, records the public profile fields, collects
 compact references for visible videos, reposts, liked videos, and
-playlists, writes `tiktok-creator-<username>.json.br`, and releases
+playlists, writes `tiktok-creatorid-<sec_uid>.json.br`, and releases
 the creator back into the right follower-count tier.
 
 The creator scraper also maintains TikTok identity maps:
@@ -465,7 +465,7 @@ All TikTok scrapers write through `AssetFileManagement`, which owns
 the on-disk file lifecycle for scraping tools. Current file prefixes
 are:
 
-- `tiktok-creator-<username>.json.br` for creator records.
+- `tiktok-creatorid-<sec_uid>.json.br` for creator records.
 - `tiktok-video-<video_id>.json.br` for video records.
 
 Schemas live under `tests/collateral/`:
