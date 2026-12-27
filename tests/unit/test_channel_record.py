@@ -77,6 +77,22 @@ class TestMergePartialChannel(unittest.TestCase):
             {'video_ids': []}, None, {'title': 'T', 'video_ids': []},
         ))
 
+    def test_maskable_fields_are_never_kept(self) -> None:
+        # They may date from when the channel was too large to be masked.
+        pending: dict = {
+            'description': 'mail jan@mail.example',
+            'external_urls': [{'url': 'https://private.example'}],
+            'playlists': ['p'],
+        }
+        self.assertEqual(
+            merge_partial_channel(pending, pending, {'title': 'T'}),
+            {'title': 'T', 'playlists': ['p']},
+        )
+        self.assertEqual(
+            merge_partial_channel(pending, None, {'description': 'new'}),
+            {'description': 'new', 'playlists': ['p']},
+        )
+
     def test_malformed_video_ids_are_ignored(self) -> None:
         value: object
         for value in (None, 5, 'abc', [None, 3, 'b']):
