@@ -215,7 +215,7 @@ class TestProcessCreatorHttp(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fm: AssetFileManagement = AssetFileManagement(
                 tmp,
-                prefix_rankings={'creator': [tool.CREATOR_FILE_PREFIX]},
+                prefix_rankings=tool.PREFIX_RANKINGS,
             )
             fetcher: MagicMock = MagicMock()
             fetcher.scrape = AsyncMock(
@@ -238,7 +238,7 @@ class TestProcessCreatorHttp(unittest.IsolatedAsyncioTestCase):
 
             self.assertIsNone(outcome)
             written: dict = await fm.read_file(
-                tool._creator_filename('charli'),
+                'tiktok-creatorid-SEC.json.br',
             )
             self.assertEqual(written['follower_count'], 42)
             self.assertEqual(written['videos'], [])

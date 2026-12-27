@@ -24,14 +24,23 @@ from scrape_exchange.onlyfans.onlyfans_browser import (
     browser_proxy,
     fetch_profile,
 )
-from scrape_exchange.onlyfans.onlyfans_creator import OnlyFansCreator
+from scrape_exchange.onlyfans.onlyfans_creator import (
+    OnlyFansCreator,
+    extract_profile,
+)
 from scrape_exchange.onlyfans.onlyfans_rate_limiter import (
     OnlyFansCallType,
     OnlyFansRateLimiter,
 )
 from scrape_exchange.onlyfans.settings import OnlyFansScraperSettings
-from tests.unit.test_onlyfans_creator import public_profile
-from tools.of_creator_scrape import load_creators, save_creator, scrape_creators
+from tests.unit.test_onlyfans_creator import account_id, public_profile
+from tools.of_creator_scrape import (
+    PREFIX_RANKINGS,
+    USERNAME_PREFIXES,
+    load_creators,
+    save_creator,
+    scrape_creators,
+)
 
 
 def settings(**overrides: Any) -> OnlyFansScraperSettings:
@@ -219,10 +228,34 @@ class TestOnlyFansBrowser(unittest.IsolatedAsyncioTestCase):
             fm: AssetFileManagement = AssetFileManagement(directory)
             await save_creator(creator, fm)
             record: dict[str, Any] = await fm.read_file(
-                'onlyfans-creator-example.json.br',
+                'onlyfans-creatorid-123.json.br',
             )
             self.assertEqual(record['like_count'], 500)
             self.assertEqual(record['subscription_status'], 'paid')
+
+    async def test_reassigned_username_keeps_both_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fm: AssetFileManagement = AssetFileManagement(
+                directory, prefix_rankings=PREFIX_RANKINGS,
+                username_prefixes=USERNAME_PREFIXES,
+            )
+            old: Path = fm.uploaded_dir / 'onlyfans-creator-example.json.br'
+            old.parent.mkdir(exist_ok=True)
+            old.write_bytes(b'old')
+            os.utime(old, (1, 1))
+            stable_id: int
+            for stable_id in (1, 2):
+                await save_creator(extract_profile(
+                    public_profile(id=stable_id), 'example',
+                ), fm)
+            self.assertEqual(
+                sorted(p.name for p in fm.base_dir.glob('*.json.br')),
+                [
+                    'onlyfans-creatorid-1.json.br',
+                    'onlyfans-creatorid-2.json.br',
+                ],
+            )
+            self.assertTrue(old.exists())
 
     async def test_rate_limiter_failure_aborts_requests_and_closes_page(
         self,
@@ -449,14 +482,14 @@ class TestOnlyFansBatch(unittest.IsolatedAsyncioTestCase):
             context: object, username: str, limiter: OnlyFansRateLimiter,
             proxy: str | None, config: OnlyFansScraperSettings,
         ) -> OnlyFansCreator:
-            from scrape_exchange.onlyfans.onlyfans_creator import (
-                extract_profile,
-            )
             self.assertEqual(context, proxy)
             calls.append((username, proxy))
             if username == 'blocked':
                 raise ProfileBlockedError('blocked')
-            return extract_profile(public_profile(username=username), username)
+            return extract_profile(
+                public_profile(username=username, id=account_id(username)),
+                username,
+            )
 
         with tempfile.TemporaryDirectory() as directory:
             config: OnlyFansScraperSettings = settings(
@@ -479,9 +512,9 @@ class TestOnlyFansBatch(unittest.IsolatedAsyncioTestCase):
                 ('third', 'http://localhost:8888'),
                 ('blocked', 'http://localhost:8889'),
             ])
-            self.assertEqual(sorted(
+            self.assertEqual({
                 path.name for path in Path(directory).glob('*.json.br')
-            ), [
-                'onlyfans-creator-first.json.br',
-                'onlyfans-creator-third.json.br',
-            ])
+            }, {
+                f'onlyfans-creatorid-{account_id(name)}.json.br'
+                for name in ('first', 'third')
+            })

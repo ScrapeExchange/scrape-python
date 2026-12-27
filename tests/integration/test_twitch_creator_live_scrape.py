@@ -19,7 +19,7 @@ from scrape_exchange.twitch.twitch_rate_limiter import (
     TwitchRateLimiter,
 )
 from scrape_exchange.twitch.twitch_session_pool import TwitchSessionPool
-from tools.tw_creator_scrape import save_creator
+from tools.tw_creator_scrape import PREFIX_RANKINGS, save_creator
 
 
 class LiveSettings(BaseSettings):
@@ -47,7 +47,7 @@ class TestTwitchCreatorLive(unittest.IsolatedAsyncioTestCase):
                 [], settings, limiter, 'integration',
             )
             fm: AssetFileManagement = AssetFileManagement(
-                directory, prefix_rankings={'creator': ['twitch-creator-']},
+                directory, prefix_rankings=PREFIX_RANKINGS,
             )
             authenticated: list[bool] = []
 
@@ -73,7 +73,7 @@ class TestTwitchCreatorLive(unittest.IsolatedAsyncioTestCase):
                         self.assertIn('structured', creator.sources)
                         await save_creator(creator, fm)
                         record: dict = await fm.read_file(
-                            f'twitch-creator-{username}.json.br',
+                            f'twitch-creatorid-{creator.user_id}.json.br',
                         )
                         self.assertEqual(
                             TwitchCreator.model_validate(record), creator,

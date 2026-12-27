@@ -40,7 +40,12 @@ from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import NoDecode
 from redis import exceptions as redis_exceptions
 
-from scrape_exchange.asset_names import CREATOR_NAME_PREFIXES
+from scrape_exchange.asset_names import (
+    creator_filename,
+    creator_prefix_rankings,
+    creator_username_prefixes,
+    is_creator_name_file,
+)
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_map import (
     CreatorMap,
@@ -70,6 +75,7 @@ from scrape_exchange.proxy_phase_metrics import (
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.retry_jitter import jittered_retry_delay
 from scrape_exchange.scraper_metrics import (
+    METRIC_FILES_WITHOUT_STABLE_ID,
     METRIC_SCRAPE_FAILURES,
     METRIC_SCRAPE_LOW_SUBS,
     METRIC_SCRAPE_QUEUE_ENQUEUES,
@@ -151,8 +157,8 @@ PLATFORM: str = 'tiktok'
 ENTITY: str = 'creator'
 API_LABEL: str = 'tiktokapi'
 
-CREATOR_FILE_PREFIX: str = 'tiktok-creator-'
-CREATOR_FILE_POSTFIX: str = '.json.br'
+PREFIX_RANKINGS: dict[str, list[str]] = creator_prefix_rankings(PLATFORM)
+USERNAME_PREFIXES: tuple[str, ...] = creator_username_prefixes(PLATFORM)
 REPOST_ITEM_LIST_URL: str = (
     'https://www.tiktok.com/api/repost/item_list/'
 )
@@ -599,8 +605,15 @@ def _validate_settings(settings: CreatorSettings) -> None:
         )
 
 
-def _creator_filename(username: str) -> str:
-    return f'{CREATOR_FILE_PREFIX}{username}{CREATOR_FILE_POSTFIX}'
+def _creator_filename(creator: TikTokCreator) -> str:
+    filename: str = creator_filename(
+        PLATFORM, creator.sec_uid, creator.username,
+    )
+    if is_creator_name_file(filename):
+        METRIC_FILES_WITHOUT_STABLE_ID.labels(
+            platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
+        ).inc()
+    return filename
 
 
 def _below_min_subs(
@@ -1608,7 +1621,7 @@ async def _process_creator(
             else:
                 with _local_failures('file write'):
                     await fm.write_file(
-                        _creator_filename(creator.username),
+                        _creator_filename(creator),
                         creator.to_dict(),
                     )
                 METRIC_SCRAPE_RECORDS_WRITTEN.labels(
@@ -2118,10 +2131,8 @@ async def _run_worker(ctx: ScraperRunContext) -> None:
 
     fm: AssetFileManagement = AssetFileManagement(
         settings.creator_data_directory,
-        prefix_rankings={'creator': [CREATOR_FILE_PREFIX]},
-        username_prefixes=(
-            CREATOR_FILE_PREFIX, CREATOR_NAME_PREFIXES['tiktok'],
-        ),
+        prefix_rankings=PREFIX_RANKINGS,
+        username_prefixes=USERNAME_PREFIXES,
     )
     tiers: list[TierConfig] = parse_priority_queues(
         settings.creator_priority_queues,

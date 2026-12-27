@@ -11,9 +11,6 @@ from unittest import mock
 
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.twitch.twitch_creator import TwitchCreator
-from scrape_exchange.twitch.twitch_error_classification import (
-    ProfileIdentityError,
-)
 from tools import tw_creator_scrape, yt_rss_scrape
 from tools import yt_channel_scrape as mod
 
@@ -138,29 +135,31 @@ class TestTwitchScraperIgnoresUploadedDir(unittest.IsolatedAsyncioTestCase):
             user_id=user_id,
         )
 
-    async def test_uploaded_copy_is_not_used_for_identity_check(
+    async def test_files_of_same_username_are_ignored_and_kept(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            fm: AssetFileManagement = AssetFileManagement(directory)
-            filename: str = f'{tw_creator_scrape.PREFIX}someone.json.br'
-            await fm.write_file(filename, self._creator('111').to_dict())
-            await fm.mark_uploaded(filename)
-
-            # The uploaded copy carries another user id; it is ignored.
-            await tw_creator_scrape.save_creator(self._creator('222'), fm)
-
-            self.assertTrue((fm.base_dir / filename).exists())
-
-    async def test_local_copy_still_guards_identity(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            fm: AssetFileManagement = AssetFileManagement(directory)
-            filename: str = f'{tw_creator_scrape.PREFIX}someone.json.br'
-            await fm.write_file(filename, self._creator('111').to_dict())
-
-            with self.assertRaises(ProfileIdentityError):
+        old: str = 'twitch-creator-someone.json.br'
+        uploaded: bool
+        for uploaded in (False, True):
+            with (
+                self.subTest(uploaded=uploaded),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                fm: AssetFileManagement = AssetFileManagement(
+                    directory,
+                    prefix_rankings=tw_creator_scrape.PREFIX_RANKINGS,
+                    username_prefixes=tw_creator_scrape.USERNAME_PREFIXES,
+                )
+                await fm.write_file(old, self._creator('111').to_dict())
+                if uploaded:
+                    await fm.mark_uploaded(old)
                 await tw_creator_scrape.save_creator(
                     self._creator('222'), fm,
+                )
+                folder: Path = fm.uploaded_dir if uploaded else fm.base_dir
+                self.assertTrue((folder / old).exists())
+                self.assertTrue(
+                    (fm.base_dir / 'twitch-creatorid-222.json.br').exists(),
                 )
 
 

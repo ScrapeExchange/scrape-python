@@ -25,7 +25,7 @@ from scrape_exchange.onlyfans.onlyfans_creator import extract_profile
 from scrape_exchange.onlyfans.settings import OnlyFansScraperSettings
 from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.queue_admin import OperatorQueue, get_adapter
-from tests.unit.test_onlyfans_creator import public_profile
+from tests.unit.test_onlyfans_creator import account_id, public_profile
 from tools.of_creator_scrape import (
     _retry_creator,
     build_queue,
@@ -96,7 +96,7 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         self.assertLess(record['score'], time.time() + 3601)
         self.assertEqual(await self.queue.claim_batch(1, 'other'), [])
         saved: dict[str, Any] = await self.fm.read_file(
-            'onlyfans-creator-example.json.br',
+            'onlyfans-creatorid-123.json.br',
         )
         self.assertEqual(saved['like_count'], 100)
         state: dict[str, Any] = await self.queue.get_scrape_state('example')
@@ -451,7 +451,7 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delay.await_args.args, (60,))
         self.assertEqual(await self.queue.get_tier('example'), 1)
         self.assertEqual((await self.fm.read_file(
-            'onlyfans-creator-example.json.br',
+            'onlyfans-creatorid-123.json.br',
         ))['like_count'], 100)
 
     async def test_browser_startup_failure_retains_creator_for_retry(
@@ -546,7 +546,10 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
             if username in errors:
                 raise errors[username]
             return extract_profile(
-                public_profile(favoritedCount=100, username=username),
+                public_profile(
+                    favoritedCount=100, username=username,
+                    id=account_id(username),
+                ),
                 username,
             )
 
@@ -582,7 +585,8 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
 
     def scraped(self, username: str) -> bool:
         path: Path = self.fm.storage_path(
-            self.fm.base_dir, f'onlyfans-creator-{username}.json.br',
+            self.fm.base_dir,
+            f'onlyfans-creatorid-{account_id(username)}.json.br',
         )
         return path.exists()
 

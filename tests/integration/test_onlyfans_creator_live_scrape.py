@@ -56,7 +56,7 @@ class TestOnlyFansCreatorLive(unittest.IsolatedAsyncioTestCase):
             fm: AssetFileManagement = AssetFileManagement(directory)
             await save_creator(creator, fm)
             record: dict[str, Any] = await fm.read_file(
-                f'onlyfans-creator-{creator.username}.json.br',
+                f'onlyfans-creatorid-{creator.user_id}.json.br',
             )
             schema: dict[str, Any] = json.loads(Path(
                 'tests/collateral/drand-onlyfans-creator-schema.json',
