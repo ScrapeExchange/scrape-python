@@ -197,6 +197,25 @@ class TestReadWriteFile(unittest.IsolatedAsyncioTestCase):
         ))
 
 
+class TestWriteScrape(unittest.IsolatedAsyncioTestCase):
+
+    async def test_cleans_up_only_when_written(self) -> None:
+        name: str = 'channel-UC1.json.br'
+        partial_name: str = 'channel-partial-UC1.json.br'
+        with tempfile.TemporaryDirectory() as tmp:
+            fm: AssetFileManagement = AssetFileManagement(tmp)
+            older: dict = {'scraped_timestamp': '2026-05-01T10:00:00Z'}
+            newer: dict = {'scraped_timestamp': '2026-05-01T11:00:00Z'}
+            await fm.write_file(partial_name, {'v': 1})
+            self.assertTrue(await fm.write_scrape(name, newer))
+            self.assertFalse((Path(tmp) / partial_name).exists())
+
+            await fm.write_file(partial_name, {'v': 2})
+            self.assertFalse(await fm.write_scrape(name, older))
+            self.assertTrue((Path(tmp) / partial_name).exists())
+            self.assertEqual(await fm.read_file(name), newer)
+
+
 class TestAtomicWriteBytesPermissions(unittest.TestCase):
 
     def test_atomic_write_bytes_creates_world_readable_file(self):

@@ -44,6 +44,7 @@ from .asset_files import (  # noqa: F401 - some names are re-exported
     asset_lock,
     check_identity,
     install_asset,
+    install_scrape,
     read_snapshot,
     update_asset,
 )
@@ -730,6 +731,30 @@ class AssetFileManagement:
         )
         self._cleanup_stale_files(filename, identity.mtime_ns)
         return identity
+
+    async def write_scrape(self, filename: str, data: dict) -> bool:
+        '''
+        Write a new scrape like :meth:`write_file`, unless the pending
+        or uploaded file of that name is a newer scrape.
+
+        :param data: The record, with a valid ``scraped_timestamp``.
+        :returns: ``False`` if a newer scrape was kept.
+        :raises OSError: If the file cannot be written.
+        '''
+        return await asyncio.to_thread(self._write_scrape, filename, data)
+
+    def _write_scrape(self, filename: str, data: dict) -> bool:
+        identity: FileIdentity | None = install_scrape(
+            self.storage_path(self.base_dir, filename), data,
+        )
+        if identity is None:
+            logger.debug(
+                'Kept a newer scrape',
+                extra={'asset_filename': filename},
+            )
+            return False
+        self._cleanup_stale_files(filename, identity.mtime_ns)
+        return True
 
     async def update_file(
         self, filename: str,

@@ -8,6 +8,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -21,6 +22,7 @@ from scrape_exchange.asset_files import (
     FileReplacedError,
     asset_lock,
     install_asset,
+    install_scrape,
     read_snapshot,
     update_asset,
 )
@@ -285,6 +287,77 @@ class TestConsume(AssetFilesTestCase):
         source: FileIdentity = install_asset(other, {'v': 1})
         with self.assertRaises(ValueError):
             install_asset(self.path, {'v': 1}, consume=(other, source))
+
+
+
+class TestInstallScrape(AssetFilesTestCase):
+
+    NOW: datetime = datetime.now(UTC)
+
+    def record(self, hours_ago: float, **extra: Any) -> dict[str, Any]:
+        scraped_at: datetime = self.NOW - timedelta(hours=hours_ago)
+        return {'scraped_timestamp': scraped_at.isoformat(), **extra}
+
+    def test_keeps_newer_file(self) -> None:
+        kept: Path
+        for kept in (self.path, self.uploaded):
+            with self.subTest(kept=kept):
+                before: FileIdentity = install_asset(kept, self.record(1))
+                self.assertIsNone(
+                    install_scrape(self.path, self.record(2)),
+                )
+                self.assertEqual(read_snapshot(kept).identity, before)
+                self.assertEqual(self.path.exists(), kept == self.path)
+                self.assert_no_temp_files()
+                kept.unlink()
+
+    def test_replaces_file_that_is_not_newer(self) -> None:
+        old: dict[str, Any] | bytes | None
+        for old in (
+            self.record(2), self.record(1), {'v': 'no timestamp'},
+            self.record(-24 * 30), b'corrupt', [1], None,
+        ):
+            with self.subTest(old=old):
+                if isinstance(old, bytes):
+                    self.path.write_bytes(old)
+                elif old is not None:
+                    install_asset(self.path, old)
+                new: dict[str, Any] = self.record(1, v='new')
+                identity: FileIdentity | None = install_scrape(
+                    self.path, new,
+                )
+                self.assertEqual(
+                    read_snapshot(self.path).identity, identity,
+                )
+                self.assertEqual(self.content(self.path), new)
+                self.path.unlink()
+
+    def test_requires_timestamp(self) -> None:
+        with self.assertRaises(ValueError):
+            install_scrape(self.path, {'v': 1})
+        self.assertFalse(self.path.exists())
+        self.assert_no_temp_files()
+
+    def test_mtime_follows_install_order(self) -> None:
+        # The newer scrape writes its temp file, then waits while an
+        # older one is installed and uploaded.
+        write_temp: Any = asset_files._write_temp
+
+        def overtaken(*args: Any, **kwargs: Any) -> str:
+            tmp: str = write_temp(*args, **kwargs)
+            os.utime(tmp, (1000, 1000))
+            self.uploaded.write_bytes(brotli.compress(
+                orjson.dumps(self.record(2)),
+            ))
+            return tmp
+
+        with patch.object(asset_files, '_write_temp', overtaken):
+            self.assertIsNotNone(
+                install_scrape(self.path, self.record(1)),
+            )
+        self.assertGreaterEqual(
+            self.path.stat().st_mtime_ns, self.uploaded.stat().st_mtime_ns,
+        )
 
 
 if __name__ == '__main__':
