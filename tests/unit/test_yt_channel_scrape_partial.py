@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import brotli
+
 from scrape_exchange.channel_scrape_queue import (
     LISTING_RESUME_FIELD,
     VIDEO_IDS_ENUMERATED_FIELD,
@@ -27,6 +29,7 @@ from tools.yt_channel_scrape import ChannelPartialScrapeError
 CHANNEL_ID: str = 'UCabc00000000000000000000'
 MEMBER: str = f'i:{CHANNEL_ID}'
 FILENAME: str = f'channel-{CHANNEL_ID}.json.br'
+PARTIAL: str = f'channel-partial-{CHANNEL_ID}.json.br'
 
 
 def _settings(directory: str) -> MagicMock:
@@ -80,10 +83,10 @@ class TestWritePartialRecord(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    async def _scrape(self) -> None:
+    async def _scrape(self, metadata_only: bool = False) -> None:
         await scraper._do_scrape_channel_to_disk_typed(
             _settings(self.directory.name), self.fm, 'channel', FILENAME,
-            {'channel_id': CHANNEL_ID},
+            {'channel_id': CHANNEL_ID}, metadata_only=metadata_only,
             exchange_video_ids=scraper.ExchangeVideoIds(
                 AsyncMock(), 'https://scrape.exchange', CHANNEL_ID,
             ),
@@ -97,7 +100,9 @@ class TestWritePartialRecord(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ChannelPartialScrapeError) as ctx:
             await self._scrape()
         self.assertIs(ctx.exception.channel, self.channel)
-        data: dict = await self.fm.read_file(FILENAME)
+        full: dict = await self.fm.read_file(FILENAME)
+        self.assertEqual(full['title'], 'Old title')
+        data: dict = await self.fm.read_file(PARTIAL)
         self.assertEqual(data['title'], 'Fresh title')
         self.assertEqual(data['video_ids'], ['old1'])
         self.assertNotIn('playlists', data)
@@ -107,9 +112,9 @@ class TestWritePartialRecord(unittest.IsolatedAsyncioTestCase):
         # No content at all: the no-content check must not stop it.
         with self.assertRaises(ChannelPartialScrapeError):
             await self._scrape()
-        data: dict = await self.fm.read_file(FILENAME)
+        data: dict = await self.fm.read_file(PARTIAL)
         self.assertEqual(data['title'], 'Fresh title')
-        self.assertEqual(data['video_ids'], [])
+        self.assertNotIn('video_ids', data)
 
     async def test_filter_failure_still_writes_record(self) -> None:
         await self.fm.write_file(FILENAME, {
@@ -118,7 +123,7 @@ class TestWritePartialRecord(unittest.IsolatedAsyncioTestCase):
         self.video_ids.side_effect = FilterQueryError('down')
         with self.assertRaises(ChannelPartialScrapeError):
             await self._scrape()
-        data: dict = await self.fm.read_file(FILENAME)
+        data: dict = await self.fm.read_file(PARTIAL)
         self.assertEqual(data['video_ids'], ['old1'])
 
     async def test_about_only_partial_without_content_is_no_content(
@@ -132,12 +137,149 @@ class TestWritePartialRecord(unittest.IsolatedAsyncioTestCase):
             await self._scrape()
         with self.assertRaises(Exception):
             await self.fm.read_file(FILENAME)
+        self.assertFalse((self.fm.base_dir / PARTIAL).exists())
+
+    def _metadata_only_result(self) -> None:
+        self.channel.partial_error = None
+        self.channel.content_partial = False
+        self.channel.about_page_succeeded = True
+
+    async def test_failed_about_page_writes_partial_file(self) -> None:
+        await self.fm.write_file(FILENAME, {
+            'channel_id': CHANNEL_ID, 'title': 'Old title',
+        })
+        self.channel.partial_error = 'About page scrape failed'
+        self.channel.content_partial = False
+        self.channel.video_ids = {'v1'}
+        with self.assertRaises(ChannelPartialScrapeError):
+            await self._scrape()
+        full: dict = await self.fm.read_file(FILENAME)
+        self.assertEqual(full['title'], 'Old title')
+        data: dict = await self.fm.read_file(PARTIAL)
+        self.assertEqual(data['video_ids'], ['v1'])
+
+    async def test_complete_scrape_writes_full_file(self) -> None:
+        self._metadata_only_result()
+        self.channel.video_ids = {'v1'}
+        await self._scrape()
+        data: dict = await self.fm.read_file(FILENAME)
+        self.assertEqual(data['title'], 'Fresh title')
+        self.assertIn('playlists', data)
+        self.assertFalse((self.fm.base_dir / PARTIAL).exists())
+
+    async def test_complete_scrape_retires_older_partial(self) -> None:
+        # Otherwise a later partial scrape would carry the old playlists
+        # over, and they would override those of the complete record.
+        old: dict = {
+            'channel_id': CHANNEL_ID, 'playlists': ['old'],
+            'video_ids': ['old1'],
+        }
+        self._metadata_only_result()
+        uploaded: bool
+        for uploaded in (False, True):
+            with self.subTest(uploaded=uploaded):
+                await self.fm.write_file(PARTIAL, old)
+                if uploaded:
+                    await self.fm.mark_uploaded(PARTIAL)
+                self.channel.video_ids = {'v1'}
+                await self._scrape()
+                full: dict = await self.fm.read_file(FILENAME)
+                self.assertEqual(sorted(full['video_ids']), ['old1', 'v1'])
+                await self._scrape(metadata_only=True)
+                data: dict = await self.fm.read_file(PARTIAL)
+                self.assertNotIn('playlists', data)
+                self.assertEqual(data['video_ids'], ['old1', 'v1'])
+
+    async def test_metadata_only_run_keeps_partial_content(self) -> None:
+        await self.fm.write_file(PARTIAL, {
+            'channel_id': CHANNEL_ID, 'title': 'Old title',
+            'playlists': ['p'], 'video_ids': ['old1'],
+        })
+        self._metadata_only_result()
+        await self._scrape(metadata_only=True)
+        data: dict = await self.fm.read_file(PARTIAL)
+        self.assertEqual(data['title'], 'Fresh title')
+        self.assertEqual(data['playlists'], ['p'])
+        self.assertEqual(data['video_ids'], ['old1'])
+        self.assertFalse((self.fm.base_dir / FILENAME).exists())
+
+    async def test_metadata_only_run_keeps_uploaded_video_ids(self) -> None:
+        await self.fm.write_file(PARTIAL, {
+            'channel_id': CHANNEL_ID, 'playlists': ['p'],
+            'video_ids': ['old1'],
+        })
+        await self.fm.mark_uploaded(PARTIAL)
+        self._metadata_only_result()
+        await self._scrape(metadata_only=True)
+        data: dict = await self.fm.read_file(PARTIAL)
+        self.assertEqual(data['video_ids'], ['old1'])
+        self.assertNotIn('playlists', data)
+
+    async def test_unusable_partial_file_is_replaced(self) -> None:
+        raw: bytes
+        for raw in (b'corrupt', brotli.compress(b'[1]')):
+            with self.subTest(raw=raw):
+                (self.fm.base_dir / PARTIAL).write_bytes(raw)
+                with self.assertRaises(ChannelPartialScrapeError):
+                    await self._scrape()
+                data: dict = await self.fm.read_file(PARTIAL)
+                self.assertEqual(data['title'], 'Fresh title')
 
     async def test_privacy_limits_still_apply(self) -> None:
         self.privacy.return_value = True
         with self.assertRaises(scraper.ChannelTooSmallError):
             await self._scrape()
         self.video_ids.assert_not_awaited()
+
+
+class TestListPathPartial(unittest.IsolatedAsyncioTestCase):
+    '''The list-driven path, which scrapes without a queue.'''
+
+    async def asyncSetUp(self) -> None:
+        directory: tempfile.TemporaryDirectory = (
+            tempfile.TemporaryDirectory()
+        )
+        self.addCleanup(directory.cleanup)
+        self.settings: MagicMock = _settings(directory.name)
+        self.fm: AssetFileManagement = AssetFileManagement(directory.name)
+        self.channel: YouTubeChannel = _partial_channel()
+        self.channel.video_ids = {'v1'}
+        await self.fm.write_file(FILENAME, {
+            'channel_id': CHANNEL_ID, 'title': 'Old title',
+        })
+        for target, value in (
+            ('YouTubeChannel', MagicMock(return_value=self.channel)),
+            ('_try_scrape_channel_typed', AsyncMock(return_value=None)),
+            ('_apply_privacy_limits', AsyncMock(return_value=False)),
+            ('enrich_channel_category', AsyncMock()),
+            ('set_channel_country', AsyncMock()),
+        ):
+            patcher = patch.object(scraper, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def _scrape(self) -> bool:
+        succeeded: bool
+        succeeded, _, _ = await scraper._do_scrape_channel_to_disk(
+            self.settings, self.fm, CHANNEL_ID, FILENAME,
+            {'channel_id': CHANNEL_ID},
+        )
+        return succeeded
+
+    async def test_failed_about_page_writes_partial_file(self) -> None:
+        self.channel.partial_error = 'About page scrape failed'
+        self.channel.content_partial = False
+        self.assertTrue(await self._scrape())
+        full: dict = await self.fm.read_file(FILENAME)
+        self.assertEqual(full['title'], 'Old title')
+        data: dict = await self.fm.read_file(PARTIAL)
+        self.assertEqual(data['video_ids'], ['v1'])
+
+    async def test_list_path_rejects_incomplete_content(self) -> None:
+        self.assertFalse(await self._scrape())
+        full: dict = await self.fm.read_file(FILENAME)
+        self.assertEqual(full['title'], 'Old title')
+        self.assertFalse((self.fm.base_dir / PARTIAL).exists())
 
 
 class TestScrapeOnePartial(unittest.IsolatedAsyncioTestCase):

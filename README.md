@@ -258,7 +258,7 @@ The containers expect data in these paths:
 | Container path | Purpose |
 |---|---|
 | `/data/proxies` | Optional proxy files referenced by `PROXY_FILES` |
-| `/data/channels` | Scraped channel metadata (`channel-*.json.br`) |
+| `/data/channels` | Scraped channel metadata (`channel-*.json.br`; `channel-partial-*.json.br` holds scrapes that fetched only some fields) |
 | `/data/videos` | Scraped video metadata (`video-min-*.json.br`, `video-dlp-*.json.br`) |
 | `/data/tiktok/creators` | Scraped TikTok creator metadata (`tiktok-creatorid-*.json.br`) |
 | `/data/tiktok/videos` | Scraped TikTok video metadata (`tiktok-video-*.json.br`) |

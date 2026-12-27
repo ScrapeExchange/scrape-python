@@ -24,6 +24,7 @@ from scrape_exchange.file_management import (
     COMPRESSED_JSON_SUFFIX,
     LOW_SUBS_SUFFIX,
 )
+from scrape_exchange.youtube.youtube_channel import YouTubeChannel
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,47 @@ def partial_channel_filename(channel_id: str) -> str:
     return (
         f'{CHANNEL_PARTIAL_FILE_PREFIX}{channel_id}{COMPRESSED_JSON_SUFFIX}'
     )
+
+
+def is_complete_channel_scrape(
+    channel: YouTubeChannel, *, metadata_only: bool,
+) -> bool:
+    '''Whether the scrape fetched everything, so that its record may
+    replace the channel's complete record.'''
+    return (
+        not metadata_only
+        and channel.partial_error is None
+        and not channel.content_partial
+        and not channel.scrape_stopped_early
+        and channel.about_page_succeeded
+    )
+
+
+def _video_ids(record: dict | None) -> set[str]:
+    video_ids: object = (record or {}).get('video_ids')
+    if not isinstance(video_ids, list):
+        return set()
+    return {item for item in video_ids if isinstance(item, str)}
+
+
+def merge_partial_channel(
+    pending: dict | None, uploaded: dict | None, new: dict,
+) -> dict:
+    '''Add a partial scrape to the channel's pending partial record.
+
+    Fields that *new* did not fetch are kept from *pending*. From
+    *uploaded* only the ``video_ids`` are kept: its other fields were
+    sent, but uploads leave out ``video_ids``, and the uploaded file is
+    deleted once this newer record is written.
+    '''
+    merged: dict = {**(pending or {}), **new}
+    video_ids: set[str] = (
+        _video_ids(pending) | _video_ids(uploaded) | _video_ids(new)
+    )
+    merged.pop('video_ids', None)
+    if video_ids:
+        merged['video_ids'] = sorted(video_ids)
+    return merged
 
 
 async def iter_local_channel_records(

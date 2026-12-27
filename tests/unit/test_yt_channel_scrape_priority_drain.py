@@ -584,6 +584,14 @@ class TestPriorityPostCleanupSuccess(
         )
         self.assertFalse(self.priority_entry.exists())
 
+    async def test_priority_entry_done_with_partial_file(self) -> None:
+        name: str = f'channel-partial-{_HANDLE}.json.br'
+        (self.base_dir / name).write_text('')
+        _MOD._priority_post_cleanup(
+            self._priority_handles(), self._make_fm(),
+        )
+        self.assertEqual(list(self.priority_dir.iterdir()), [])
+
     async def test_scraped_in_uploaded_dir_is_ignored(
         self,
     ) -> None:

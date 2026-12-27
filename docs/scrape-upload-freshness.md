@@ -58,6 +58,8 @@ The list-driven path currently writes a result with a failed `/about` page as a 
 
 A partial write updates an existing pending partial file instead of replacing it. Under the file lock, the newly fetched fields replace the old ones, other fields stay, and `video_ids` are combined, including those from an already uploaded partial file. Otherwise a metadata-only run would erase playlists and video IDs that an earlier partial scrape had fetched but not yet uploaded.
 
+A complete scrape deletes the channel's older partial files. If they stayed, the next partial scrape would carry their old fields over, and those would then override the complete record. Its `video_ids` are added to the complete record first.
+
 ### Readers of channel files
 
 These changes must be in place before the scraper starts writing partial files:
