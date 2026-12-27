@@ -44,6 +44,7 @@ from scrape_exchange.asset_names import (
 )
 from scrape_exchange.bulk_upload import (
     BulkBatchOutcome,
+    BulkUploadState,
     bulk_state_is_stale,
     delete_bulk_state,
     list_bulk_states,
@@ -2132,10 +2133,19 @@ async def _orphaned_job_count(
     submitted more than ``bulk_orphan_max_age_hours`` ago are dead:
     their state files are deleted and not counted, so they stop
     holding ``max_active_bulk_jobs`` slots.'''
-    owned: set[str] = set(target.upload.in_flight_job_ids.values())
     max_age: timedelta = _orphan_max_age(settings)
     count: int = 0
-    for state in list_bulk_states(target.fm):
+    owned: set[str]
+    states: list[BulkUploadState]
+    while True:
+        owned = set(target.upload.in_flight_job_ids.values())
+        states = await asyncio.to_thread(list_bulk_states, target.fm)
+        if owned == set(target.upload.in_flight_job_ids.values()):
+            break
+        # A job ended meanwhile. Whether it left its state file behind
+        # is not certain from this list, so read it again.
+    state: BulkUploadState
+    for state in states:
         if state.job_id in owned:
             continue
         if bulk_state_is_stale(state, max_age=max_age):
@@ -2365,6 +2375,11 @@ class _BatchBuilder:
     def __init__(self) -> None:
         # By content id, or by filename for a record without one.
         self.slots: dict[tuple[str, str], _BatchSlot] = {}
+        # A file can be listed twice, and hold another account the
+        # second time. The outcome of a job is applied by filename, so
+        # only the first version is in the batch; the other stays
+        # pending, because it is not the file that was submitted.
+        self.filenames: set[str] = set()
         self.size: int = 0
 
     def _slot(self, asset: PreparedAsset) -> _BatchSlot | None:
@@ -2392,7 +2407,7 @@ class _BatchBuilder:
     ) -> bool:
         '''Whether adding this file keeps the batch within its caps.
         An empty batch always takes it.'''
-        if not self.slots:
+        if not self.slots or asset.filename in self.filenames:
             return True
         slot: _BatchSlot | None = self._slot(asset)
         if slot is None:
@@ -2400,12 +2415,13 @@ class _BatchBuilder:
                 len(self.slots) < max_records
                 and self.size + len(asset.line) <= max_bytes
             )
-        if any(file.filename == asset.filename for file in slot.files):
-            return True
         _files, merged = self._merged(slot, asset)
         return self.size - len(slot.line) + len(merged) <= max_bytes
 
     def add(self, asset: PreparedAsset) -> None:
+        if asset.filename in self.filenames:
+            return
+        self.filenames.add(asset.filename)
         slot: _BatchSlot | None = self._slot(asset)
         if slot is None:
             self.slots[self._key(asset)] = _BatchSlot(
@@ -2413,8 +2429,6 @@ class _BatchBuilder:
                 line=asset.line,
             )
             self.size += len(asset.line)
-            return
-        if any(file.filename == asset.filename for file in slot.files):
             return
         files: list[PreparedAsset]
         merged: bytes

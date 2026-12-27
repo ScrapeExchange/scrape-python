@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import tempfile
 import threading
@@ -145,6 +146,31 @@ class TestLock(AssetFilesTestCase):
                 pass
         locks: list[Path] = list((self.root / '.locks').iterdir())
         self.assertLessEqual(len(locks), 1024)
+
+    def test_locks_are_as_accessible_as_the_directory(self) -> None:
+        # Another user who may write in the data directory must be able
+        # to take the locks, whatever the umask of the first user.
+        root_mode: int
+        lock_mode: int
+        for root_mode, lock_mode in ((0o770, 0o660), (0o755, 0o644)):
+            with self.subTest(root_mode=oct(root_mode)):
+                shutil.rmtree(self.root / '.locks', ignore_errors=True)
+                self.root.chmod(root_mode)
+                umask: int = os.umask(0o022)
+                try:
+                    with asset_lock(self.path):
+                        pass
+                finally:
+                    os.umask(umask)
+                locks: Path = self.root / '.locks'
+                file: Path
+                file, = locks.iterdir()
+                self.assertEqual(
+                    stat.S_IMODE(locks.stat().st_mode), root_mode,
+                )
+                self.assertEqual(
+                    stat.S_IMODE(file.stat().st_mode), lock_mode,
+                )
 
     def test_network_filesystem_warns_once(self) -> None:
         with (

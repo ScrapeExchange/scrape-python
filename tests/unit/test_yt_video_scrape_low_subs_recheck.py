@@ -8,12 +8,15 @@ import os
 import shutil
 import tempfile
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import fakeredis.aioredis
 
-from scrape_exchange.asset_files import install_asset
+from scrape_exchange import file_management
+from scrape_exchange.asset_files import asset_lock, install_asset
 from scrape_exchange.file_management import (
     VIDEO_MIN_FILE_PREFIX,
     VIDEO_YTDLP_FILE_PREFIX,
@@ -216,6 +219,29 @@ class TestRecheckLowSubsVideos(unittest.IsolatedAsyncioTestCase):
         os.utime(await self._plain_copy(), (1000, 1000))
         summary: VideoRecheckSummary = await self._run()
         self.assertEqual(summary.already_exists, 1)
+        self.assertTrue(os.path.exists(low_subs))
+
+    async def test_release_keeps_marker_when_copy_goes_away(self) -> None:
+        # The uploader rejects the regular copy just before the release
+        # deletes the marker as redundant.
+        await self._meta('5000')
+        low_subs: str = await self._low_subs_file()
+        plain: Path = Path(await self._plain_copy())
+
+        @contextmanager
+        def lock(path: Path) -> Iterator[None]:
+            plain.unlink(missing_ok=True)
+            with asset_lock(path):
+                yield
+
+        with (
+            patch.object(file_management, 'asset_lock', lock),
+            patch.object(
+                yt_video_scrape, 'asset_lock', lock, create=True,
+            ),
+        ):
+            await self._run()
+        self.assertFalse(plain.exists())
         self.assertTrue(os.path.exists(low_subs))
 
     async def test_release_drops_marker_when_same_variant_is_newer(

@@ -33,6 +33,8 @@ from scrape_exchange.asset_files import (
     AssetSnapshot,
     FileIdentity,
     FileReplacedError,
+    asset_lock,
+    check_identity,
     install_asset,
     read_snapshot,
 )
@@ -680,13 +682,20 @@ class _LowSubsVideoRecheck:
         :raises FileNotFoundError: If it is gone.
         '''
         filename: str = name.removesuffix(LOW_SUBS_SUFFIX)
-        if not _same_copy_is_current(
-            self.video_dir, filename, marker.identity,
-        ):
-            return
-        fm: AssetFileManagement = AssetFileManagement(self.video_dir)
-        await fm.delete(name, expected=marker.identity)
-        self.index.remove([name])
+        if await asyncio.to_thread(self._delete_copied, filename, marker):
+            self.index.remove([name])
+
+    def _delete_copied(self, filename: str, marker: _LoadedMarker) -> bool:
+        # Under one lock, or the regular copy can be rejected and moved
+        # away between the check and the delete.
+        with asset_lock(marker.path):
+            check_identity(marker.path, marker.identity)
+            if not _same_copy_is_current(
+                self.video_dir, filename, marker.identity,
+            ):
+                return False
+            os.remove(marker.path)
+            return True
 
     def _conflict(self, name: str, channel_id: str | None) -> bool:
         '''Leave a replaced marker file to the next run.'''

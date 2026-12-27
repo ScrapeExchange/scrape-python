@@ -292,6 +292,9 @@ def list_bulk_states(
         try:
             data: dict = orjson.loads(entry.read_bytes())
             states.append(BulkUploadState.from_dict(data))
+        except FileNotFoundError:
+            # Its job was finished while the directory was being read.
+            continue
         except (
             OSError,
             orjson.JSONDecodeError,
@@ -348,7 +351,9 @@ async def resume_pending_bulk_uploads(
     ``ExchangeClient`` is connected and *before* the live
     scrape / upload loop begins.
     '''
-    states: list[BulkUploadState] = list_bulk_states(fm)
+    states: list[BulkUploadState] = await asyncio.to_thread(
+        list_bulk_states, fm,
+    )
     if not states:
         return
     _LOGGER.info(

@@ -11,6 +11,7 @@ import os
 import signal
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -1410,6 +1411,31 @@ class TestPreparedAsset(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(lines), 2)
                 self.assertEqual(companions, {})
 
+    def test_filename_is_in_a_batch_only_once(self) -> None:
+        # Listed twice, and replaced by another account in between.
+        name: str = 'instagram-creator-alex.json.br'
+        first: scrape_upload.PreparedAsset
+        again: scrape_upload.PreparedAsset
+        first, again = (
+            scrape_upload.PreparedAsset(
+                content_id=content_id, filename=name,
+                line=b'{}\n', record={},
+                identity=FileIdentity(1, inode, 3, inode),
+                scraped_at=None,
+            )
+            for content_id, inode in (('1', 10), ('2', 20))
+        )
+        batch: scrape_upload._BatchBuilder = scrape_upload._BatchBuilder()
+        batch.add(first)
+        # It takes no room, so it does not end a full batch either.
+        self.assertTrue(batch.fits(again, max_records=1, max_bytes=1))
+        batch.add(again)
+        self.assertEqual(batch.build(), (
+            bytearray(b'{}\n'), [('1', name)], {},
+            {name: first.identity},
+        ))
+        self.assertEqual(batch.size, 3)
+
     async def test_merge_prefers_newest_scrape_over_mtime(self) -> None:
         lines, records, companions, _ = await self._build(
             self._youtube_target('channel'), {
@@ -2579,6 +2605,52 @@ class TestOrphanMaxAge(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(orphans, 0)
         self.assertEqual(remaining, 1)
+
+    async def test_state_files_are_read_off_the_event_loop(self) -> None:
+        threads: list[int] = []
+
+        def listing(_fm: AssetFileManagement) -> list[BulkUploadState]:
+            threads.append(threading.get_ident())
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fm: AssetFileManagement = AssetFileManagement(tmp)
+            with (
+                patch.object(scrape_upload, 'list_bulk_states', listing),
+                patch.object(bulk_upload, 'list_bulk_states', listing),
+            ):
+                await scrape_upload._orphaned_job_count(
+                    _settings(), self._target(fm),
+                )
+                await bulk_upload.resume_pending_bulk_uploads(
+                    fm, MagicMock(), 'https://scrape.exchange',
+                    max_age=timedelta(hours=1),
+                )
+        self.assertEqual(len(threads), 2)
+        self.assertNotIn(threading.get_ident(), threads)
+
+    async def test_job_finished_during_listing_is_not_an_orphan(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fm: AssetFileManagement = AssetFileManagement(tmp)
+            await self._write_state(fm, 'done', timedelta(0))
+            states: list[BulkUploadState] = list_bulk_states(fm)
+            target: scrape_upload.AssetUploadTarget = self._target(fm)
+            task: asyncio.Task = asyncio.create_task(asyncio.sleep(0))
+            target.upload.in_flight_job_ids[task] = 'done'
+
+            def listing(_fm: AssetFileManagement) -> list[BulkUploadState]:
+                if not target.upload.in_flight_job_ids:
+                    return []
+                target.upload.in_flight_job_ids.clear()
+                return states
+
+            with patch.object(scrape_upload, 'list_bulk_states', listing):
+                self.assertEqual(await scrape_upload._orphaned_job_count(
+                    _settings(), target,
+                ), 0)
+            await task
 
     async def test_expired_orphans_free_cap_for_new_batch(self) -> None:
         fake: FakeBulkExchange = FakeBulkExchange(hold_finalize=True)

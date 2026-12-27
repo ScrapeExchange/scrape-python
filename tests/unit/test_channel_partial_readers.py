@@ -7,8 +7,10 @@ a complete record.
 import os
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from scrape_exchange.brotli import brotli_write_async
 from scrape_exchange.file_management import (
@@ -113,6 +115,27 @@ class TestChannelPartialReaders(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await self._counts(), ((True, None), (None, None)),
         )
+
+    async def test_record_uploaded_while_reading_is_found(self) -> None:
+        await self._write(PARTIAL, mtime=1000, subscriber_count=300)
+        pending: Path = self.fm.base_dir / PARTIAL
+        real_open: Callable[..., Any] = open
+
+        def upload_first(path: Any, *args: Any, **kwargs: Any) -> Any:
+            # The uploader wins the race for the pending file.
+            if Path(path) == pending and pending.exists():
+                pending.rename(self.fm.uploaded_dir / PARTIAL)
+            return real_open(path, *args, **kwargs)
+
+        # Path.read_bytes() uses the second name.
+        with (
+            patch('builtins.open', upload_first),
+            patch('io.open', upload_first),
+        ):
+            counts: object = await scraper._local_subscribers(
+                self.fm, CHANNEL_ID,
+            )
+        self.assertEqual(counts, (True, 300))
 
     async def test_backfill_scan_reads_full_files_only(self) -> None:
         name: str

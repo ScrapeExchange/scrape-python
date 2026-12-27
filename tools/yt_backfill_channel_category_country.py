@@ -920,14 +920,15 @@ def evidence_fm_path(evidence: ChannelEvidence | VideoEvidence) -> Path:
 async def _replace_evidence_file(
     evidence: ChannelEvidence | VideoEvidence, data: dict,
 ) -> None:
-    '''Replace the file *evidence* was read from, and only that one.'''
+    '''Replace the file *evidence* was read from, and only that one. It
+    keeps its mtime: it is not a newer scrape.'''
     if evidence.identity is None:
         raise ValueError('local evidence is missing its file identity')
     if evidence.scraped_timestamp is not None:
         data['scraped_timestamp'] = evidence.scraped_timestamp
     await asyncio.to_thread(
         install_asset, evidence_fm_path(evidence), data,
-        expected=evidence.identity,
+        expected=evidence.identity, mtime_ns=evidence.identity.mtime_ns,
     )
 
 

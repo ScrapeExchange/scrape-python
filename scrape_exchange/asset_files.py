@@ -23,6 +23,7 @@ two asset locks at once.
 import fcntl
 import logging
 import os
+import stat
 import tempfile
 import threading
 import zlib
@@ -174,6 +175,53 @@ def _warn_about_unreliable_locks(root: Path) -> None:
         )
 
 
+def _share_like(fd: int, directory: os.stat_result) -> None:
+    '''Give a file or directory this process just made the group and
+    the access rights of the data directory. With only the umask to go
+    by, a data directory shared by several users would have locks that
+    only the first of them can take.'''
+    info: os.stat_result = os.fstat(fd)
+    if info.st_uid != os.geteuid():
+        return
+    rights: int = stat.S_IMODE(directory.st_mode) & (
+        0o777 if stat.S_ISDIR(info.st_mode) else 0o666
+    )
+    try:
+        if info.st_gid != directory.st_gid:
+            os.fchown(fd, -1, directory.st_gid)
+        if info.st_mode & 0o777 != rights:
+            os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o777 | rights)
+    except OSError as exc:
+        _LOGGER.debug(
+            'Could not share a lock file with other users',
+            extra={'error': str(exc)},
+        )
+
+
+def _open_lock(lock_path: Path) -> int:
+    root: Path = lock_path.parent.parent
+    flags: int = os.O_RDWR | os.O_CLOEXEC
+    try:
+        return os.open(lock_path, flags)
+    except FileNotFoundError:
+        pass
+    info: os.stat_result = os.stat(root)
+    fd: int
+    try:
+        lock_path.parent.mkdir()
+    except FileExistsError:
+        pass
+    else:
+        fd = os.open(lock_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            _share_like(fd, info)
+        finally:
+            os.close(fd)
+    fd = os.open(lock_path, flags | os.O_CREAT, 0o666)
+    _share_like(fd, info)
+    return fd
+
+
 @contextmanager
 def asset_lock(path: Path) -> Iterator[None]:
     '''Hold the lock of the asset at *path*, across processes.
@@ -185,10 +233,7 @@ def asset_lock(path: Path) -> Iterator[None]:
     '''
     lock_path: Path = _lock_path(path)
     _warn_about_unreliable_locks(lock_path.parent.parent)
-    lock_path.parent.mkdir(exist_ok=True)
-    fd: int = os.open(
-        lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o666,
-    )
+    fd: int = _open_lock(lock_path)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -210,7 +255,9 @@ def check_identity(path: Path, expected: FileIdentity | None) -> None:
         raise FileReplacedError(f'File was replaced: {path}')
 
 
-def _write_temp(path: Path, encoded: bytes) -> str:
+def _write_temp(
+    path: Path, encoded: bytes, mtime_ns: int | None = None,
+) -> str:
     '''Write *encoded* durably to a temp file next to *path*.'''
     tmp_dir: Path = path.parent / TMP_SUBDIR_NAME
     tmp_dir.mkdir(exist_ok=True)
@@ -222,6 +269,8 @@ def _write_temp(path: Path, encoded: bytes) -> str:
             handle.write(encoded)
             handle.flush()
             os.fchmod(handle.fileno(), WORLD_READABLE_FILE_MODE)
+            if mtime_ns is not None:
+                os.utime(handle.fileno(), ns=(mtime_ns, mtime_ns))
             os.fsync(handle.fileno())
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -253,6 +302,7 @@ def install_asset(
     create_only: bool = False,
     consume: tuple[Path, FileIdentity] | None = None,
     indent: int | None = 2,
+    mtime_ns: int | None = None,
 ) -> FileIdentity:
     '''Write *data* to *path* as Brotli-compressed JSON. The file is on
     disk, not only in the page cache, once this returns.
@@ -263,6 +313,8 @@ def install_asset(
         *path* in one step. Nothing is written if the source was
         replaced, or if *path* or its copy in ``uploaded/`` exists.
     :param indent: see :func:`scrape_exchange.brotli.brotli_encode`.
+    :param mtime_ns: the mtime to give the file, for a rewrite that is
+        not a newer scrape. Of two copies, the newer one is kept.
     :returns: the identity of the written file.
     :raises FileReplacedError: if *expected* or the source was replaced.
     :raises FileNotFoundError: if *expected* or the source is gone.
@@ -272,7 +324,9 @@ def install_asset(
     '''
     if consume is not None and _lock_path(consume[0]) != _lock_path(path):
         raise ValueError(f'{consume[0]} and {path} are different assets')
-    tmp: str = _write_temp(path, brotli_encode(data, indent=indent))
+    tmp: str = _write_temp(
+        path, brotli_encode(data, indent=indent), mtime_ns,
+    )
     try:
         with asset_lock(path):
             check_identity(path, expected)

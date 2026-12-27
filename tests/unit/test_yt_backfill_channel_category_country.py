@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 
 from pathlib import Path
@@ -461,6 +462,21 @@ class TestLocalWrites(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(summary.local_skipped, 1)
                     self.assertEqual(summary.local_writes, 0)
                     self.assertEqual(self._contents(), contents)
+
+    async def test_backfill_keeps_file_time(self) -> None:
+        # The uploader takes an uploaded file with a newer mtime for a
+        # newer scrape, and deletes the pending file.
+        entity: str
+        for entity in ('channel', 'video'):
+            with self.subTest(entity=entity):
+                self.setUp()
+                path: Path = await self._write(entity, uploaded=True)
+                os.utime(path, ns=(1_000_000_001, 1_000_000_001))
+                before: bytes = path.read_bytes()
+                summary: RunSummary = await self._run()
+                self.assertEqual(summary.local_writes, 1)
+                self.assertNotEqual(path.read_bytes(), before)
+                self.assertEqual(path.stat().st_mtime_ns, 1_000_000_001)
 
     async def test_backfill_keeps_scraped_timestamp(self) -> None:
         entity: str

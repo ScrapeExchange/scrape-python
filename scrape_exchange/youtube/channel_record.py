@@ -11,11 +11,12 @@ be pending or in ``uploaded/``.
 :license    : GPLv3
 '''
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from scrape_exchange.brotli import brotli_read_async
+from scrape_exchange.asset_files import AssetSnapshot, read_snapshot
 from scrape_exchange.file_management import (
     AssetFileManagement,
     CHANNEL_FILE_PREFIX,
@@ -43,6 +44,7 @@ async def iter_local_channel_records(
 ) -> AsyncIterator[LocalChannelRecord]:
     '''Yield the complete and partial records of a channel, pending and
     uploaded, most recently written first. Unreadable files are skipped.
+    A file that is uploaded meanwhile can be yielded twice.
 
     :param include_parked: also yield records that were kept back for
         having too few subscribers.
@@ -51,7 +53,7 @@ async def iter_local_channel_records(
     names: list[str] = [full, partial_channel_filename(channel_id)]
     if include_parked:
         names.append(f'{full}{LOW_SUBS_SUFFIX}')
-    found: list[tuple[int, bool, Path]] = []
+    found: list[tuple[AssetSnapshot, bool]] = []
     name: str
     for name in names:
         uploaded: bool
@@ -59,15 +61,19 @@ async def iter_local_channel_records(
             path: Path = fm.resolve_path(
                 fm.uploaded_dir if uploaded else fm.base_dir, name,
             )
+            # Read the pending file before looking in uploaded/, where
+            # it can be moved to at any time.
             try:
-                if path.is_file():
-                    found.append((path.stat().st_mtime_ns, uploaded, path))
+                found.append((
+                    await asyncio.to_thread(read_snapshot, path), uploaded,
+                ))
             except OSError:
                 continue
-    found.sort(key=lambda item: item[0], reverse=True)
-    for _mtime_ns, uploaded, path in found:
+    found.sort(key=lambda item: item[0].identity.mtime_ns, reverse=True)
+    snapshot: AssetSnapshot
+    for snapshot, uploaded in found:
         try:
-            data: object = await brotli_read_async(path)
+            data: object = await asyncio.to_thread(snapshot.decode)
         except Exception:  # noqa: BLE001 - corrupt record is skipped
             continue
         if isinstance(data, dict):
