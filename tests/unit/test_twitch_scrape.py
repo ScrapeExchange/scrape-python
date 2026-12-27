@@ -29,6 +29,12 @@ from tools.tw_creator_scrape import (
     process_creator,
     save_creator,
 )
+from tests.unit._fake_freshness import (
+    fake_freshness,
+    published,
+    version_of,
+)
+from typing import Any
 
 
 class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
@@ -122,6 +128,17 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state['state'], 'queued')
         self.assertEqual(state['scrape_status'], 'scraped')
 
+    async def test_scrape_time_is_published(self) -> None:
+        index_redis: Any = fake_freshness(self)
+        with patch('tools.tw_creator_scrape.fetch_profile',
+                   AsyncMock(return_value=self.creator)):
+            self.assertIsNone(await self.process())
+        self.assertEqual(await published(index_redis), {
+            'fresh:1:twitch:creator:123': version_of(
+                self.creator.to_dict(),
+            ),
+        })
+
     async def test_missing_count_keeps_refresh_tier(self) -> None:
         previous_tier: int = await self.queue.get_tier('example')
         self.creator.follower_count = None
@@ -171,7 +188,7 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
     async def test_write_failure_does_not_mark_success(self) -> None:
         with patch('tools.tw_creator_scrape.fetch_profile',
                    AsyncMock(return_value=self.creator)), patch.object(
-            self.fm, 'write_file', AsyncMock(side_effect=OSError('disk full')),
+            self.fm, 'write_scrape', AsyncMock(side_effect=OSError('disk full')),
         ):
             self.assertEqual(await self.process(), 'storage')
         state: dict = await self.queue.get_scrape_state('example')

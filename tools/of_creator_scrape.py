@@ -18,10 +18,16 @@ from scrape_exchange.asset_names import (
     creator_username_prefixes,
     is_creator_name_file,
 )
+from scrape_exchange.async_scope import run_async
 from scrape_exchange.browser_tmpdir import isolate_browser_tmpdir
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import RedisCreatorQueue
 from scrape_exchange.file_management import AssetFileManagement
+from scrape_exchange.freshness import (
+    FreshnessIndex,
+    freshness_index,
+    save_scrape,
+)
 from scrape_exchange.logging import configure_logging
 from scrape_exchange.metrics_server import start_metrics_server
 from scrape_exchange.onlyfans.onlyfans_browser import (
@@ -251,7 +257,10 @@ async def process_queued_creator(
             if not await _owns_claim(queue, username, owner):
                 return 'claim_lost'
             try:
-                await save_creator(creator, fm)
+                await save_creator(
+                    creator, fm,
+                    index=freshness_index(settings, LABELS['scraper']),
+                )
             except OSError as exc:
                 raise CreatorPersistenceError(type(exc).__name__) from exc
             if not await _owns_claim(queue, username, owner):
@@ -514,12 +523,20 @@ def load_creators(settings: OnlyFansScraperSettings) -> list[str]:
 
 
 async def save_creator(
-    creator: OnlyFansCreator, fm: AssetFileManagement,
+    creator: OnlyFansCreator, fm: AssetFileManagement, *,
+    index: FreshnessIndex | None = None,
 ) -> None:
+    '''Write *creator* to disk.
+
+    :param index: tells other hosts about the saved scrape.
+    '''
     filename: str = creator_filename(
         'onlyfans', creator.user_id, creator.username,
     )
-    await fm.write_file(filename, creator.to_dict())
+    await save_scrape(
+        fm, filename, creator.to_dict(), platform='onlyfans',
+        entity='creator', index=index,
+    )
     if is_creator_name_file(filename):
         METRIC_FILES_WITHOUT_STABLE_ID.labels(**LABELS).inc()
     METRIC_SCRAPE_RECORDS_WRITTEN.labels(**LABELS).inc()
@@ -554,7 +571,11 @@ async def scrape_creators(
                             creator: OnlyFansCreator = await fetch_profile(
                                 context, username, limiter, proxy, settings,
                             )
-                            await save_creator(creator, fm)
+                            await save_creator(
+                                creator, fm, index=freshness_index(
+                                    settings, LABELS['scraper'],
+                                ),
+                            )
                             outcome = 'scraped'
                             _LOGGER.info(
                                 f'Saved creator @{username}',
@@ -660,9 +681,9 @@ def main() -> None:
             isolate_browser_tmpdir(
                 config_labels['scraper'], config_labels['worker_id'],
             )
-            asyncio.run(run_daemon(settings))
+            run_async(run_daemon(settings))
             return
-        failed: int = asyncio.run(scrape_creators(creators, settings))
+        failed: int = run_async(scrape_creators(creators, settings))
     except asyncio.CancelledError:
         return
     except KeyboardInterrupt:

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 from tests.unit.test_channel_min_subscribers import (
     yt_rss_scrape as _yt_rss_scrape,
 )
+from datetime import UTC, datetime
 
 
 yt_rss_scrape: ModuleType = _yt_rss_scrape
@@ -130,6 +131,7 @@ class TestWriteChannelMarker(unittest.IsolatedAsyncioTestCase):
     async def test_low_subs_suffix(self) -> None:
         await yt_rss_scrape._write_channel(
             _record(3), _settings(self.tmp), marker_suffix='.low_subs',
+            scraped_at=datetime.now(UTC),
         )
         base: Path = Path(self.tmp) / f'channel-rss-{CHANNEL_ID}.json.br'
         self.assertTrue((base.parent / 'marked'

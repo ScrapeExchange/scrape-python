@@ -32,6 +32,11 @@ from tools.of_creator_scrape import (
     process_queued_creator,
     queue_worker,
 )
+from tests.unit._fake_freshness import (
+    fake_freshness,
+    published,
+    version_of,
+)
 
 
 class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
@@ -83,6 +88,17 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
                 'example', self.context, self.queue, self.fm, self.settings,
                 self.limiter, 'http://localhost:8888', self.owner,
             )
+
+    async def test_scrape_time_is_published(self) -> None:
+        index_redis: Any = fake_freshness(self)
+        await self.claim()
+        self.assertEqual(await self.process(), 'scraped')
+        record: dict[str, Any] = await self.fm.read_file(
+            'onlyfans-creatorid-123.json.br',
+        )
+        self.assertEqual(await published(index_redis), {
+            'fresh:1:onlyfans:creator:123': version_of(record),
+        })
 
     async def test_success_reschedules_by_likes_not_fans(self) -> None:
         await self.claim()

@@ -46,6 +46,10 @@ from scrape_exchange.creator_queue import (
     parse_priority_queues,
 )
 from scrape_exchange.file_management import AssetFileManagement
+from scrape_exchange.freshness import (
+    freshness_index,
+    save_scrape,
+)
 from scrape_exchange.instagram import (
     InstagramCreator,
     InstagramProfileData,
@@ -672,8 +676,10 @@ async def _process_creator(
         creator: InstagramCreator = InstagramCreator.from_profile_data(
             profile,
         )
-        await fm.write_file(
-            _creator_filename(creator), creator.to_dict(),
+        await save_scrape(
+            fm, _creator_filename(creator), creator.to_dict(),
+            platform=PLATFORM, entity=ENTITY,
+            index=freshness_index(settings, SCRAPER_LABEL),
         )
         METRIC_SCRAPE_RECORDS_WRITTEN.labels(
             platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,

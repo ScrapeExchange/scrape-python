@@ -61,6 +61,10 @@ from scrape_exchange.creator_queue import (
 from scrape_exchange.file_management import (
     AssetFileManagement,
 )
+from scrape_exchange.freshness import (
+    freshness_index,
+    save_scrape,
+)
 from scrape_exchange.handle_map import (
     HandleMap,
     RedisHandleMap,
@@ -1620,9 +1624,11 @@ async def _process_creator(
                 )
             else:
                 with _local_failures('file write'):
-                    await fm.write_file(
-                        _creator_filename(creator),
+                    await save_scrape(
+                        fm, _creator_filename(creator),
                         creator.to_dict(),
+                        platform=PLATFORM, entity=ENTITY,
+                        index=freshness_index(settings, SCRAPER_LABEL),
                     )
                 METRIC_SCRAPE_RECORDS_WRITTEN.labels(
                     platform=PLATFORM,

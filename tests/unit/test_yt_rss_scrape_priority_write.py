@@ -12,6 +12,7 @@ from unittest import mock
 
 import brotli
 import orjson
+from datetime import UTC, datetime
 
 
 def _load_yt_rss_scrape() -> ModuleType:
@@ -60,6 +61,8 @@ class TestWriteChannelPriority(
     def _settings(self) -> mock.MagicMock:
         s: mock.MagicMock = mock.MagicMock()
         s.channel_data_directory = self.base_dir
+        s.redis_dsn = None
+        s.freshness_rss_min_subscribers = 100_000
         return s
 
     async def test_writes_correct_filename(self) -> None:
@@ -76,7 +79,7 @@ class TestWriteChannelPriority(
             'description': '',
         }
         await yt_rss_scrape._write_channel(
-            record, self._settings(),
+            record, self._settings(), scraped_at=datetime.now(UTC),
         )
         path: Path = (
             Path(self.base_dir)
@@ -98,7 +101,7 @@ class TestWriteChannelPriority(
             'description': '',
         }
         await yt_rss_scrape._write_channel(
-            record, self._settings(),
+            record, self._settings(), scraped_at=datetime.now(UTC),
         )
         path: Path = (
             Path(self.base_dir)
@@ -108,6 +111,7 @@ class TestWriteChannelPriority(
         decoded: dict = orjson.loads(
             brotli.decompress(raw),
         )
+        decoded.pop('scraped_timestamp')
         self.assertEqual(decoded, record)
 
     async def test_os_error_propagates(self) -> None:
@@ -130,7 +134,7 @@ class TestWriteChannelPriority(
         }
         with self.assertRaises(OSError):
             await yt_rss_scrape._write_channel(
-                record, s,
+                record, s, scraped_at=datetime.now(UTC),
             )
 
 
@@ -207,6 +211,8 @@ class TestUpdateChannelWritesPriority(
         fields.'''
         settings: mock.MagicMock = mock.MagicMock()
         settings.channel_data_directory = self.tmp
+        settings.redis_dsn = None
+        settings.freshness_rss_min_subscribers = 100_000
         # Record-shape tests: privacy limits are covered in
         # test_yt_rss_scrape_privacy.
         settings.channel_min_subscribers = 0
@@ -280,6 +286,8 @@ class TestUpdateChannelWritesPriority(
         last-known value on the server).'''
         settings: mock.MagicMock = mock.MagicMock()
         settings.channel_data_directory = self.tmp
+        settings.redis_dsn = None
+        settings.freshness_rss_min_subscribers = 100_000
         # Record-shape tests: privacy limits are covered in
         # test_yt_rss_scrape_privacy.
         settings.channel_min_subscribers = 0
@@ -369,6 +377,8 @@ class TestUnknownSubscriberCountOmitsField(
     def _settings(self) -> mock.MagicMock:
         settings: mock.MagicMock = mock.MagicMock()
         settings.channel_data_directory = self.tmp
+        settings.redis_dsn = None
+        settings.freshness_rss_min_subscribers = 100_000
         # Record-shape tests: privacy limits are covered in
         # test_yt_rss_scrape_privacy.
         settings.channel_min_subscribers = 0
@@ -529,6 +539,8 @@ class TestUpdateChannelTopicFlag(unittest.IsolatedAsyncioTestCase):
     async def _run(self, title: str) -> bool:
         settings: mock.MagicMock = mock.MagicMock()
         settings.channel_data_directory = self.tmp
+        settings.redis_dsn = None
+        settings.freshness_rss_min_subscribers = 100_000
         settings.channel_min_subscribers = 0
         settings.channel_privacy_subscribers = 0
         settings.channel_views_per_subscriber = 100

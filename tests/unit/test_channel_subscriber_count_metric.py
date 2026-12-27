@@ -183,6 +183,8 @@ class TestRssUpdateChannelRecordsMetric(
         settings.channel_privacy_subscribers = 0
         settings.channel_views_per_subscriber = 100
         settings.channel_data_directory = self.tmp
+        settings.redis_dsn = None
+        settings.freshness_rss_min_subscribers = 100_000
         validator: mock.MagicMock = mock.MagicMock()
         validator.validate.return_value = None
         with mock.patch.object(

@@ -13,6 +13,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import tools.ig_creator_scrape as tool
 from scrape_exchange.file_management import AssetFileManagement
+from tests.unit._fake_freshness import (
+    fake_freshness,
+    published,
+    use_freshness,
+    version_of,
+)
+from typing import Any
 
 
 class _AsyncSession:
@@ -406,6 +413,8 @@ class TestInstagramCreatorFiles(unittest.IsolatedAsyncioTestCase):
             directory.name, prefix_rankings=tool.PREFIX_RANKINGS,
             username_prefixes=tool.USERNAME_PREFIXES,
         )
+        self.redis: Any = fake_freshness(self)
+        self.settings: MagicMock = use_freshness(MagicMock())
 
     async def scrape(self, user_id: str | None) -> None:
         creator: tool.InstagramCreator = tool.InstagramCreator(
@@ -425,13 +434,22 @@ class TestInstagramCreatorFiles(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIsNone(await tool._process_creator(
                 'alex', '__direct__', MagicMock(), AsyncMock(), self.fm,
-                MagicMock(), 'worker-1', 'none',
+                self.settings, 'worker-1', 'none',
             ))
 
     def saved(self) -> list[str]:
         return sorted(
             path.name for path in self.fm.base_dir.glob('*.json.br')
         )
+
+    async def test_scrape_time_is_published(self) -> None:
+        await self.scrape('1')
+        record: dict = await self.fm.read_file(
+            'instagram-creatorid-1.json.br',
+        )
+        self.assertEqual(await published(self.redis), {
+            'fresh:1:instagram:creator:1': version_of(record),
+        })
 
     async def test_reassigned_username_keeps_both_files(self) -> None:
         old: str = 'instagram-creator-alex.json.br'

@@ -24,6 +24,11 @@ from scrape_exchange.tiktok.tiktok_metrics import (
     API_CALL_TOTAL,
 )
 from tools import tt_creator_scrape as tool
+from tests.unit._fake_freshness import (
+    fake_freshness,
+    published,
+    version_of,
+)
 
 
 def _raw_user(
@@ -111,6 +116,8 @@ def _settings(**overrides: object) -> MagicMock:
         'creator_data_directory', '/tmp/x',
     )
     s.redis_dsn = overrides.get('redis_dsn', 'redis://h:6379/0')
+    s.freshness_generation = 1
+    s.freshness_ttl_days = 60
     s.session_state_dir = overrides.get(
         'session_state_dir', '/tmp/state',
     )
@@ -1074,6 +1081,16 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
             ['tiktok-creatorid-S1.json.br', 'tiktok-creatorid-S2.json.br'],
         )
         self.assertTrue(old.exists())
+
+    async def test_scrape_time_is_published(self) -> None:
+        redis: Any = fake_freshness(self)
+        await self._scrape(_raw_user('charli', sec_uid='S1'))
+        record: dict = await self.fm.read_file(
+            'tiktok-creatorid-S1.json.br',
+        )
+        self.assertEqual(await published(redis), {
+            'fresh:1:tiktok:creator:S1': version_of(record),
+        })
 
     async def test_unsafe_id_is_saved_under_username(self) -> None:
         await self._scrape(_raw_user('charli', sec_uid='../S1'))

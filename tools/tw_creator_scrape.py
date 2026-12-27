@@ -26,6 +26,11 @@ from scrape_exchange.creator_queue import (
     parse_priority_queues,
 )
 from scrape_exchange.file_management import AssetFileManagement
+from scrape_exchange.freshness import (
+    FreshnessIndex,
+    freshness_index,
+    save_scrape,
+)
 from scrape_exchange.scraper_metrics import (
     METRIC_CREATOR_SCRAPE_STATE_SIZE,
     METRIC_FILES_WITHOUT_STABLE_ID,
@@ -90,16 +95,23 @@ def _check_identity(creator: TwitchCreator, previous_id: str | None) -> None:
 
 async def save_creator(
     creator: TwitchCreator, fm: AssetFileManagement,
-    previous_id: str | None = None,
+    previous_id: str | None = None, *,
+    index: FreshnessIndex | None = None,
 ) -> str:
-    '''Write *creator* to disk and return the filename.'''
+    '''Write *creator* to disk and return the filename.
+
+    :param index: tells other hosts about the saved scrape.
+    '''
     if normalize_creator(creator.username) != creator.username:
         raise ProfileIdentityError('Invalid filename identity')
     _check_identity(creator, previous_id)
     filename: str = creator_filename(
         PLATFORM, creator.user_id, creator.username,
     )
-    await fm.write_file(filename, creator.to_dict())
+    await save_scrape(
+        fm, filename, creator.to_dict(), platform=PLATFORM,
+        entity='creator', index=index,
+    )
     if is_creator_name_file(filename):
         METRIC_FILES_WITHOUT_STABLE_ID.labels(
             platform=PLATFORM, scraper=SCRAPER, entity='creator',
@@ -148,7 +160,10 @@ async def process_creator(
             return 'claim_lost'
         state: dict = await queue.get_scrape_state(username)
         async with asyncio.timeout(30):
-            await save_creator(creator, fm, state.get('user_id'))
+            await save_creator(
+                creator, fm, state.get('user_id'),
+                index=freshness_index(settings, SCRAPER),
+            )
         METRIC_SCRAPE_RECORDS_WRITTEN.labels(
             platform=PLATFORM, scraper=SCRAPER, entity='creator',
         ).inc()
@@ -312,7 +327,9 @@ async def run_worker(ctx: ScraperRunContext) -> None:
                 creator: TwitchCreator = await fetch_profile(
                     page, settings.username, settings, pool.limiter, proxy,
                 )
-            filename: str = await save_creator(creator, fm)
+            filename: str = await save_creator(
+                creator, fm, index=freshness_index(settings, SCRAPER),
+            )
             _LOGGER.info(f'Saved {filename}')
             return
         queue = build_queue(settings, worker_id)

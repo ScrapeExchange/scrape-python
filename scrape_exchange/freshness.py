@@ -29,13 +29,18 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from scrape_exchange.asset_names import safe_stable_id
 from scrape_exchange.file_management import (
+    AssetFileManagement,
     CHANNEL_FILE_PREFIX,
     CHANNEL_PARTIAL_FILE_PREFIX,
     CHANNEL_RSS_FILE_PREFIX,
     COMPRESSED_JSON_SUFFIX,
 )
 from scrape_exchange.redis_client import redis_from_url
-from scrape_exchange.scrape_time import CLOCK_MARGIN, to_version
+from scrape_exchange.scrape_time import (
+    CLOCK_MARGIN,
+    parse_scraped_at,
+    to_version,
+)
 from scrape_exchange.scraper_metrics import (
     METRIC_FRESHNESS_LOOKUP_FAILURES,
     METRIC_FRESHNESS_PUBLICATIONS,
@@ -309,6 +314,46 @@ def freshness_index(
         connections[dsn], settings.freshness_generation,
         settings.freshness_ttl_days,
     )
+
+
+async def publish_scrape(
+    target: FreshnessTarget | None, data: dict[str, Any],
+    index: FreshnessIndex | None,
+) -> None:
+    '''Publish the time of the scrape *data*, which has been saved.'''
+    if target is None or index is None:
+        return
+    scraped_at: datetime | None = parse_scraped_at(
+        data.get('scraped_timestamp'),
+    )
+    if scraped_at is not None:
+        await index.publish(target, scraped_at)
+
+
+async def save_scrape(
+    fm: AssetFileManagement, filename: str, data: dict[str, Any], *,
+    platform: str, entity: str, index: FreshnessIndex | None,
+) -> bool:
+    '''Write the new scrape *data* and publish its time.
+
+    A file without a usable account ID is written unconditionally: it
+    is named after a username, so an existing file of that name can
+    belong to another account.
+
+    :param data: the record, with a valid ``scraped_timestamp``.
+    :returns: ``False`` if a newer scrape was kept.
+    :raises OSError: if the file cannot be written.
+    '''
+    target: FreshnessTarget | None = freshness_target(
+        platform, entity, filename, data,
+    )
+    if target is None:
+        await fm.write_file(filename, data)
+        return True
+    if not await fm.write_scrape(filename, data):
+        return False
+    await publish_scrape(target, data, index)
+    return True
 
 
 async def close_freshness_clients() -> None:

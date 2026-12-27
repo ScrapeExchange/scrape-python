@@ -26,7 +26,7 @@ from datetime import datetime
 from typing import Any, Awaitable, TypeVar
 from uuid import uuid4
 
-from scrape_exchange.asset_files import install_asset
+from scrape_exchange.asset_files import install_asset, install_scrape
 from scrape_exchange.brotli import brotli_read
 import orjson
 import untangle
@@ -50,6 +50,11 @@ from scrape_exchange.file_management import (
     CHANNEL_RSS_FILE_PREFIX,
     LOW_SUBS_SUFFIX,
     AssetFileManagement,
+)
+from scrape_exchange.freshness import (
+    freshness_index,
+    freshness_target,
+    publish_scrape,
 )
 from scrape_exchange.schema_validator import (
     SchemaValidator,
@@ -559,6 +564,21 @@ class RssSettings(YouTubeScraperSettings):
             'banned (returns 404 on /feeds/videos.xml) but still '
             'serves for HTML and InnerTube. Same line format as '
             'PROXY_FILES.'
+        ),
+    )
+
+    freshness_rss_min_subscribers: int = Field(
+        default=100_000,
+        ge=0,
+        validation_alias=AliasChoices(
+            'FRESHNESS_RSS_MIN_SUBSCRIBERS',
+            'freshness_rss_min_subscribers',
+        ),
+        description=(
+            'Tell other hosts about saved RSS scrapes of channels with '
+            'at least this many subscribers, so that they do not upload '
+            'older ones later. Each channel takes about 100 bytes of '
+            'Redis memory. 0 includes every channel with a known count.'
         ),
     )
 
@@ -2158,7 +2178,7 @@ def _apply_rss_privacy_limits(
 
 async def _write_channel(
     record_dict: dict, settings: RssSettings,
-    marker_suffix: str = '',
+    marker_suffix: str = '', *, scraped_at: datetime,
 ) -> None:
     '''Persist the RSS-derived channel-stat record under
     ``settings.channel_data_directory`` as
@@ -2172,11 +2192,14 @@ async def _write_channel(
     (no write), a warning is logged, and the
     ``reason="no_channel_id"`` failure metric is bumped.
 
-    The file is written via ``install_asset`` so the
-    consumer never sees a torn file. Concurrent writers
-    for the same channel_id are last-writer-wins; both
-    records carry the same RSS-derived stats so the lost
-    write is functionally identical.
+    An uploadable file also gets ``scraped_timestamp``, which
+    the uploader removes again. It never replaces a newer
+    scrape. The time is published for the other hosts if the
+    channel has at least ``FRESHNESS_RSS_MIN_SUBSCRIBERS``.
+
+    :param marker_suffix: set for a record that is kept but
+        never uploaded.
+    :param scraped_at: when the scrape started.
 
     :raises OSError: filesystem write failed; propagated
         so the streamer's outer exception handler logs it
@@ -2211,7 +2234,23 @@ async def _write_channel(
         f'{CHANNEL_RSS_FILE_PREFIX}{channel_id}.json.br{marker_suffix}',
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    await asyncio.to_thread(install_asset, target, record_dict)
+    if marker_suffix:
+        await asyncio.to_thread(install_asset, target, record_dict)
+        return
+    data: dict = {
+        **record_dict, 'scraped_timestamp': scraped_at.isoformat(),
+    }
+    if await asyncio.to_thread(install_scrape, target, data) is None:
+        return
+    subscribers: int | None = record_dict.get('subscriber_count')
+    if (
+        subscribers is not None
+        and subscribers >= settings.freshness_rss_min_subscribers
+    ):
+        await publish_scrape(
+            freshness_target('youtube', 'channel', target.name, data),
+            data, freshness_index(settings, 'rss_scraper'),
+        )
 
 
 def _resolve_creator_handle(
@@ -2268,6 +2307,7 @@ async def update_channel(
     :raises: (none)
     '''
 
+    scraped_at: datetime = datetime.now(UTC)
     proxy_ip: str = _extract_proxy_ip(proxy) if proxy else 'none'
     proxy_port: str = _extract_proxy_port(proxy) if proxy else 'none'
     try:
@@ -2425,7 +2465,9 @@ async def update_channel(
         )
         return False, parsed_subscriber_count, resolved_handle, False
 
-    await _write_channel(record_dict, settings, marker_suffix)
+    await _write_channel(
+        record_dict, settings, marker_suffix, scraped_at=scraped_at,
+    )
     METRIC_CHANNEL_PRIORITY_WRITES.labels(
         platform='youtube',
         scraper='rss_scraper',
