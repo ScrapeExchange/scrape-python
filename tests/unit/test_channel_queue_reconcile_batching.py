@@ -51,7 +51,7 @@ async def _seed(
                 mapping={'state': 'scheduled', 'handle': f'h{index}'},
             )
         if index not in (1, 2):  # missing RSS accounting
-            await redis.hset('rss:youtube:creators', cid, f'h{index}')
+            await redis.hset('rss:youtube:tiers', cid, '4')
         if index != 3:  # identity map missing
             await redis.hset('youtube:creator_map', cid, f'h{index}')
         # tier mismatch for every fourth member

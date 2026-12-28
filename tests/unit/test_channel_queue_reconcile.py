@@ -163,10 +163,10 @@ class TestAuditorInspectedCardinalities(
         self,
     ) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
+            'rss:youtube:tiers',
             mapping={
-                'UCaaaaaaaaaaaaaaaaaaaaaa': 'a',
-                'UCbbbbbbbbbbbbbbbbbbbbbb': 'b',
+                'UCaaaaaaaaaaaaaaaaaaaaaa': '1',
+                'UCbbbbbbbbbbbbbbbbbbbbbb': '4',
             },
         )
         await self.redis.hset(
@@ -214,8 +214,8 @@ class TestRssMissingScan(
         self,
     ) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCaaaaaaaaaaaaaaaaaaaaaa', 'a',
+            'rss:youtube:tiers',
+            'UCaaaaaaaaaaaaaaaaaaaaaa', '4',
         )
         await self.redis.zadd(
             'youtube:channel:queue:scheduled:0',
@@ -240,8 +240,8 @@ class TestRssMissingScan(
         self,
     ) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCxxxxxxxxxxxxxxxxxxxxxx', 'x',
+            'rss:youtube:tiers',
+            'UCxxxxxxxxxxxxxxxxxxxxxx', '4',
         )
         report: ReconcileReport = (
             await self.auditor.scan()
@@ -259,8 +259,8 @@ class TestRssMissingScan(
         self,
     ) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCyyyyyyyyyyyyyyyyyyyyyy', 'y',
+            'rss:youtube:tiers',
+            'UCyyyyyyyyyyyyyyyyyyyyyy', '4',
         )
         await self.redis.hset(
             'youtube:channel:not_found',
@@ -281,8 +281,8 @@ class TestRssMissingScan(
         self,
     ) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
-            'not-a-channel-id', 'bad',
+            'rss:youtube:tiers',
+            'not-a-channel-id', '4',
         )
         report: ReconcileReport = (
             await self.auditor.scan()
@@ -301,7 +301,7 @@ class TestRssMissingScan(
         for i in range(5):
             cid: str = f'UC{chr(ord("a") + i) * 22}'
             await self.redis.hset(
-                'rss:youtube:creators', cid, cid,
+                'rss:youtube:tiers', cid, '4',
             )
         report: ReconcileReport = (
             await self.auditor.scan()
@@ -344,8 +344,8 @@ class TestStateMissingRssScan(
             {'i:UCaaaaaaaaaaaaaaaaaaaaaa': 0.0},
         )
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCaaaaaaaaaaaaaaaaaaaaaa', 'a',
+            'rss:youtube:tiers',
+            'UCaaaaaaaaaaaaaaaaaaaaaa', '4',
         )
         report: ReconcileReport = (
             await self.auditor.scan()
@@ -848,8 +848,8 @@ class TestEndToEndScan(
         # rss_creator_missing_channel_state
         # UCmissingxxxxxxxxxxxxxxx = UC + 22 chars ✓
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCmissingxxxxxxxxxxxxxxx', 'm',
+            'rss:youtube:tiers',
+            'UCmissingxxxxxxxxxxxxxxx', '4',
         )
         # channel_state_missing_rss_accounting
         # (label present -> not unseedable)

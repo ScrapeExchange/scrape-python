@@ -129,6 +129,7 @@ from scrape_exchange.name_map import (
     RedisNameMap,
 )
 from scrape_exchange.creator_queue import (
+    YOUTUBE_NAMES_KEY,
     CreatorQueue,
     DEFAULT_ORPHAN_RECOVERY_INTERVAL_SECONDS,
     FileCreatorQueue,
@@ -3328,6 +3329,7 @@ async def _run_worker(
             platform='youtube',
             eligibility_fraction=settings.eligibility_fraction,
             reschedule_jitter=settings.reschedule_jitter,
+            names_key=YOUTUBE_NAMES_KEY,
         )
     else:
         creator_queue = FileCreatorQueue(

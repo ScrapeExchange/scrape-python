@@ -1668,10 +1668,6 @@ class TestBackfillRssCommand(
             'UCe0000000000000000000ij': (5, 4),
             'UCf0000000000000000000kl': (6, 5),
         }
-        await redis.hset(
-            'rss:youtube:creators',
-            mapping={cid: cid for cid in channel_tiers},
-        )
         for cid, (rss_tier, _channel_tier) in (
             channel_tiers.items()
         ):
@@ -1748,7 +1744,6 @@ class TestBackfillRssCommand(
             ),
         )
         cid: str = 'UCa0000000000000000000ab'
-        await redis.hset('rss:youtube:creators', cid, 'A')
         await redis.hset('rss:youtube:tiers', cid, '2')
         await redis.zadd(
             'rss:youtube:queue:2', {cid: 123.0},
@@ -2113,8 +2108,8 @@ class TestReconcileCommand(
         self,
     ) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCxxxxxxxxxxxxxxxxxxxxxx', 'x',
+            'rss:youtube:tiers',
+            'UCxxxxxxxxxxxxxxxxxxxxxx', '4',
         )
         buf: io.StringIO = io.StringIO()
         with patch('sys.stdout', buf):
@@ -2133,8 +2128,8 @@ class TestReconcileCommand(
         self,
     ) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCxxxxxxxxxxxxxxxxxxxxxx', 'x',
+            'rss:youtube:tiers',
+            'UCxxxxxxxxxxxxxxxxxxxxxx', '4',
         )
         buf: io.StringIO = io.StringIO()
         with patch('sys.stdout', buf):
@@ -2159,8 +2154,8 @@ class TestReconcileCommand(
 
     async def _seed_rss_only_creator(self) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCxxxxxxxxxxxxxxxxxxxxxx', 'x',
+            'rss:youtube:tiers',
+            'UCxxxxxxxxxxxxxxxxxxxxxx', '4',
         )
 
     async def test_repair_skips_drift_report_by_default(
@@ -2258,7 +2253,7 @@ class TestReconcileCommand(
                 self.queue, self.redis,
             )
         label: str | None = await self.redis.hget(
-            'rss:youtube:creators',
+            'youtube:creator_map',
             'UCxxxxxxxxxxxxxxxxxxxxxx',
         )
         self.assertEqual(label, 'ExampleHandle')
@@ -2267,54 +2262,14 @@ class TestReconcileCommand(
             'UCxxxxxxxxxxxxxxxxxxxxxx',
         )
         self.assertEqual(tier, '4')
-        self.assertTrue(
-            await self.redis.sismember(
-                'rss:youtube:names',
-                'examplehandle',
-            )
-        )
-
-    async def test_repair_rss_seed_heals_missing_name_index(
-        self,
-    ) -> None:
-        await self.queue.enqueue_scheduled(
-            'UCxxxxxxxxxxxxxxxxxxxxxx',
-            source='test',
-            priority=True,
-        )
-        await self.redis.hset(
-            'rss:youtube:creators',
-            'UCxxxxxxxxxxxxxxxxxxxxxx',
-            'ExampleHandle',
-        )
-        with patch('sys.stdout', io.StringIO()):
-            await cmd_reconcile(
-                self._ns(repair='rss-seed'),
-                self.queue, self.redis,
-            )
-        self.assertTrue(
-            await self.redis.sismember(
-                'rss:youtube:names',
-                'examplehandle',
-            )
-        )
 
     async def test_repair_rss_suppress_removes_active_rss(
         self,
     ) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
-            'UCxxxxxxxxxxxxxxxxxxxxxx',
-            'ExampleHandle',
-        )
-        await self.redis.hset(
             'rss:youtube:tiers',
             'UCxxxxxxxxxxxxxxxxxxxxxx',
             '4',
-        )
-        await self.redis.sadd(
-            'rss:youtube:names',
-            'examplehandle',
         )
         await self.redis.zadd(
             'rss:youtube:queue:4',
@@ -2331,7 +2286,7 @@ class TestReconcileCommand(
             )
         self.assertFalse(
             await self.redis.hexists(
-                'rss:youtube:creators',
+                'rss:youtube:tiers',
                 'UCxxxxxxxxxxxxxxxxxxxxxx',
             )
         )
@@ -2345,12 +2300,6 @@ class TestReconcileCommand(
             await self.redis.zscore(
                 'rss:youtube:queue:4',
                 'UCxxxxxxxxxxxxxxxxxxxxxx',
-            )
-        )
-        self.assertFalse(
-            await self.redis.sismember(
-                'rss:youtube:names',
-                'examplehandle',
             )
         )
 
@@ -2718,11 +2667,14 @@ class TestExportRssCommand(
 
     async def test_export_creators(self) -> None:
         await self.redis.hset(
-            'rss:youtube:creators',
+            'rss:youtube:tiers',
             mapping={
-                'UCaaaaaaaaaaaaaaaaaaaaaa': 'alpha',
-                'UCbbbbbbbbbbbbbbbbbbbbbb': 'beta',
+                'UCaaaaaaaaaaaaaaaaaaaaaa': '4',
+                'UCbbbbbbbbbbbbbbbbbbbbbb': '2',
             },
+        )
+        await self.redis.hset(
+            'youtube:creator_map', 'UCaaaaaaaaaaaaaaaaaaaaaa', 'alpha',
         )
         buf: StringIO = StringIO()
         with patch('sys.stdout', buf), patch(
@@ -2744,6 +2696,9 @@ class TestExportRssCommand(
         self.assertEqual(
             by_cid['UCaaaaaaaaaaaaaaaaaaaaaa']['kind'],
             'creators',
+        )
+        self.assertIsNone(
+            by_cid['UCbbbbbbbbbbbbbbbbbbbbbb']['label'],
         )
 
     async def test_export_suppressed_parses_envelope(
@@ -2905,7 +2860,7 @@ class TestExportRssCommand(
         for i in range(5):
             cid: str = f'UC{chr(ord("a") + i) * 22}'
             await self.redis.hset(
-                'rss:youtube:creators', cid, f'label-{i}',
+                'rss:youtube:tiers', cid, '4',
             )
         buf: StringIO = StringIO()
         with patch('sys.stdout', buf), patch(

@@ -368,7 +368,7 @@ class RunImportTests(unittest.IsolatedAsyncioTestCase):
         hits: list[str] = ids[:2]
         for channel_id in hits:
             await self.redis.hset(
-                'rss:youtube:creators', channel_id, '1',
+                'rss:youtube:tiers', channel_id, '1',
             )
         path: str = self._write('\n'.join(ids) + '\n')
         stream: io.BufferedReader = self._stream(path)

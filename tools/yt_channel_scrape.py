@@ -64,6 +64,7 @@ from scrape_exchange.creator_map import (
     RedisCreatorMap,
 )
 from scrape_exchange.creator_queue import (
+    YOUTUBE_NAMES_KEY,
     RedisCreatorQueue,
     TierConfig,
     parse_priority_queues,
@@ -3773,6 +3774,7 @@ def _rss_queue_for(settings: ChannelSettings) -> RedisCreatorQueue | None:
         _RSS_TIERS = parse_priority_queues(settings.rss_priority_queues)
         _RSS_QUEUE = RedisCreatorQueue(
             settings.redis_dsn, get_worker_id(), platform='youtube',
+            names_key=YOUTUBE_NAMES_KEY,
         )
     return _RSS_QUEUE
 

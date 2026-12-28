@@ -62,7 +62,7 @@ class _RepairTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def _in_rss(self, channel_id: str) -> bool:
         return bool(
-            await self.redis.hexists('rss:youtube:creators', channel_id),
+            await self.redis.hexists('rss:youtube:tiers', channel_id),
         )
 
 
@@ -123,31 +123,37 @@ class TestRssSeedHoldBack(_RepairTestCase):
         self.assertFalse(await self._in_rss(low_subs))
         self.assertFalse(await self._in_rss(suppressed))
 
-    async def test_existing_rss_creator_only_heals_names_index(
-        self,
-    ) -> None:
+    async def test_existing_rss_creator_is_left_alone(self) -> None:
         channel_id: str = _cid('known')
         await self._scheduled(
             channel_id,
             {'state': 'scheduled', 'successful_scrapes': '1'},
         )
-        await self.redis.hset(
-            'rss:youtube:creators', channel_id, 'KnownHandle',
-        )
+        await self.redis.hset('rss:youtube:tiers', channel_id, '2')
 
-        first: dict[str, int] = await self.repairer.repair(
-            RepairOptions(mode='rss-seed'),
-        )
-        second: dict[str, int] = await self.repairer.repair(
+        repaired: dict[str, int] = await self.repairer.repair(
             RepairOptions(mode='rss-seed'),
         )
 
-        self.assertEqual(first['rss-seed'], 1)
-        self.assertEqual(second['rss-seed'], 0)
-        self.assertTrue(
-            await self.redis.sismember('rss:youtube:names', 'knownhandle'),
+        self.assertEqual(repaired['rss-seed'], 0)
+        self.assertEqual(
+            await self.redis.hget('rss:youtube:tiers', channel_id), '2',
         )
         self.assertEqual(await self.redis.zcard('rss:youtube:queue:4'), 0)
+
+    async def test_seeding_stores_no_copy_of_the_name(self) -> None:
+        channel_id: str = _cid('nocopy')
+        await self._scheduled(
+            channel_id,
+            {'state': 'scheduled', 'successful_scrapes': '1'},
+        )
+
+        await self.repairer.repair(RepairOptions(mode='rss-seed'))
+
+        self.assertTrue(await self._in_rss(channel_id))
+        self.assertEqual(await self.redis.exists(
+            'rss:youtube:creators', 'rss:youtube:names',
+        ), 0)
 
     async def test_channel_without_label_is_not_seeded(self) -> None:
         channel_id: str = _cid('nolabel')
@@ -183,7 +189,7 @@ class TestRssSeedBudgetAcrossBatches(_RepairTestCase):
 
         self.assertEqual(repaired['rss-seed'], 3)
         self.assertEqual(
-            await self.redis.hlen('rss:youtube:creators'), 3,
+            await self.redis.hlen('rss:youtube:tiers'), 3,
         )
 
     async def test_all_members_seeded_without_budget(self) -> None:
