@@ -43,6 +43,7 @@ from .channel_state_reader import (
     MAX_IDS_PER_COMMAND,
     is_valid_channel_id,
 )
+from .reconnect_backoff import MAX_WAIT_SECONDS, ReconnectBackoff
 
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -55,7 +56,8 @@ _OVERSIZED_RESUME_WARNED: bool = False
 COMMAND_TIMEOUT_SECONDS: float = 2.0
 
 #: Delays before the second, third and fourth attempt of a read or of
-#: a retry-safe write.
+#: a retry-safe write that the server refused because it is busy.
+#: Without an answer, :class:`ReconnectBackoff` sets the delay.
 RETRY_DELAYS: tuple[float, ...] = (0.2, 0.4, 0.8)
 
 #: The back-pressure reply ``-BUSY store full`` carries no seconds.
@@ -331,6 +333,9 @@ class BacklogChannelScrapeQueue(ChannelScrapeQueue):
         )
         self._tiers = self._embedded._tiers
         self._tokens: dict[str, int] = {}
+        self._backoff: ReconnectBackoff = ReconnectBackoff(
+            'channel-server',
+        )
 
     @property
     def num_tiers(self) -> int:
@@ -358,24 +363,37 @@ class BacklogChannelScrapeQueue(ChannelScrapeQueue):
     ) -> Any:
         '''Run one command with the split's retry policy: reads and
         retry-safe writes are re-sent after a timeout or a lost
-        connection, other writes are sent once.'''
+        connection, other writes are sent once. While the server does
+        not answer, every command first waits for its turn.'''
         is_read: bool = (
             COMMAND_IS_READ[command] if read is None else read
         )
         retried: bool = is_read or command in RETRY_SAFE_WRITES
         attempts: int = len(RETRY_DELAYS) + 1 if retried else 1
         last: BaseException | None = None
+        first_started: float | None = None
         attempt: int
         for attempt in range(attempts):
-            if attempt:
-                await asyncio.sleep(RETRY_DELAYS[attempt - 1])
+            started: float = await self._backoff.wait()
+            if first_started is None:
+                first_started = started
+            elif started - first_started > MAX_WAIT_SECONDS:
+                break
             try:
-                return await asyncio.wait_for(
+                reply: Any = await asyncio.wait_for(
                     self._server.execute_command(command, *args),
                     timeout=COMMAND_TIMEOUT_SECONDS,
                 )
+                self._backoff.succeeded()
+                return reply
             except Exception as exc:  # noqa: BLE001 - classified below
                 kind: str = _error_kind(exc)
+                if kind == 'connection':
+                    self._backoff.failed(started)
+                else:
+                    self._backoff.succeeded()
+                if kind == 'scan_busy' and attempt < attempts - 1:
+                    await asyncio.sleep(RETRY_DELAYS[attempt])
                 if kind == 'store_full':
                     raise ChannelStoreFull() from exc
                 if retried and kind in ('scan_busy', 'connection'):
