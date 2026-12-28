@@ -39,7 +39,10 @@ from scrape_exchange.channel_state_reader import (
     ChannelStateUnavailable,
     channel_state_reader_from_settings,
 )
-from scrape_exchange.creator_queue import RedisCreatorQueue
+from scrape_exchange.creator_queue import (
+    YOUTUBE_NAMES_KEY,
+    RedisCreatorQueue,
+)
 from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.youtube.privacy import parse_count
 from scrape_exchange.youtube.settings import (
@@ -298,6 +301,7 @@ async def run(settings: PruneSettings) -> int:
         worker_id=WORKER_ID,
         platform=PLATFORM,
         key_namespace=KEY_NAMESPACE,
+        names_key=YOUTUBE_NAMES_KEY,
     )
     redis: Any = queue.redis_client
     reader: ChannelStateReader = channel_state_reader_from_settings(

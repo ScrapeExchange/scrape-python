@@ -224,13 +224,13 @@ class TestPublicRedisHelpers(_QueueInterfaceTestBase):
         await self.redis.zadd(
             self.queue.scheduled_tier_key(0), {'i:UCa': 1.0},
         )
-        await self.redis.hset('rss:youtube:creators', 'UCa', 'a')
+        await self.redis.hset('rss:youtube:tiers', 'UCa', '4')
         await self.queue.clear_all_keys()
         self.assertFalse(await self.redis.exists(
             self.queue.scheduled_tier_key(0),
         ))
         self.assertTrue(await self.redis.exists(
-            'rss:youtube:creators',
+            'rss:youtube:tiers',
         ))
 
     async def test_scan_scheduled_tier_keys_sorted(self) -> None:

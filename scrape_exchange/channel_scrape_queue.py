@@ -64,7 +64,6 @@ KnownScope = Literal['queue', 'inventories']
 
 INVENTORY_KEYS: tuple[tuple[str, Literal['hash', 'set']], ...] = (
     ('youtube:creator_map', 'hash'),
-    ('rss:youtube:creators', 'hash'),
     ('rss:youtube:suppressed', 'hash'),
     ('rss:youtube:tiers', 'hash'),
     ('youtube:channel_country', 'hash'),

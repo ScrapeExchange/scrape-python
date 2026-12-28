@@ -321,7 +321,7 @@ class TestChannelScrapeQueueAdmit(
     ) -> None:
         cid: str = _cid('wti0')
         await self.redis.set(
-            'rss:youtube:creators', 'not-a-hash',
+            'rss:youtube:tiers', 'not-a-hash',
         )
         with self.assertRaises(ResponseError):
             await self.queue.precheck_inventories([cid])

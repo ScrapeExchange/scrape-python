@@ -352,7 +352,7 @@ def _build_parser() -> ArgumentParser:
     c_backfill = sub.add_parser(
         'backfill-rss',
         help=(
-            'One-shot backfill from rss:youtube:creators into '
+            'One-shot backfill from rss:youtube:tiers into '
             'the subscriber-equivalent channel priority tier. '
             'Only channel IDs with no existing channel queue '
             'state are inserted; new entries are due immediately.'
@@ -1834,7 +1834,7 @@ async def cmd_backfill_rss(
     cursor: int | str = 0
     while True:
         cursor, data = await redis.hscan(
-            'rss:youtube:creators',
+            'rss:youtube:tiers',
             cursor,
             count=ns.batch_size,
         )
@@ -2319,7 +2319,9 @@ async def _build_rss_scan_plan(
         if ns.tier is not None:
             sys.stderr.write(_RSS_TIER_FLAG_HINT)
             return [], 2
-        return [(f'rss:youtube:{kind}', kind, None)], None
+        # The tiers hash holds one field per active channel.
+        source: str = 'tiers' if kind == 'creators' else kind
+        return [(f'rss:youtube:{source}', kind, None)], None
     if kind == 'queue':
         if ns.tier is not None:
             return [(
@@ -2367,8 +2369,9 @@ async def cmd_export_rss(
     Walks one of the ``rss:youtube:*`` keys depending on
     ``ns.kind`` and emits one record per channel:
 
-    * ``creators`` — every ``channel_id -> label`` mapping
-      from ``rss:youtube:creators`` (active RSS inventory).
+    * ``creators`` — every channel in ``rss:youtube:tiers``
+      (active RSS inventory), with its handle from
+      ``youtube:creator_map`` as label (null when unknown).
     * ``suppressed`` — every ``channel_id -> JSON envelope``
       from ``rss:youtube:suppressed``. The envelope's fields
       (``reason``, ``source``, ``ts``) are merged into the
@@ -2425,16 +2428,6 @@ async def cmd_export_rss(
     return 0
 
 
-def _rss_creators_record(
-    channel_id: str, value: str,
-) -> dict[str, object]:
-    return {
-        'channel_id': channel_id,
-        'kind': 'creators',
-        'label': value,
-    }
-
-
 def _rss_tiers_record(
     channel_id: str, value: str,
 ) -> dict[str, object]:
@@ -2475,7 +2468,6 @@ def _rss_suppressed_record(
 _RSS_HASH_BUILDERS: dict[
     str, Callable[[str, str], dict[str, object]],
 ] = {
-    'creators': _rss_creators_record,
     'tiers': _rss_tiers_record,
     'suppressed': _rss_suppressed_record,
 }
@@ -2491,13 +2483,18 @@ async def _iter_rss_members(
     '''Yield one dict per channel in the RSS key.
 
     Shape depends on ``kind``; per-kind builders live in
-    ``_RSS_HASH_BUILDERS`` (for the three hash-backed
-    inventories) and inline for ``queue`` (which is a zset).
+    ``_RSS_HASH_BUILDERS`` (for the hash-backed inventories)
+    and inline for ``creators`` (which adds the handles) and
+    ``queue`` (which is a zset).
     '''
     if kind == 'queue':
         async for record in _iter_rss_queue(
             redis, key, tier, batch_size,
         ):
+            yield record
+        return
+    if kind == 'creators':
+        async for record in _iter_rss_creators(redis, key, batch_size):
             yield record
         return
     builder: Callable[
@@ -2507,6 +2504,31 @@ async def _iter_rss_members(
         redis, key, builder, batch_size,
     ):
         yield record
+
+
+async def _iter_rss_creators(
+    redis: aioredis.Redis,
+    key: str,
+    batch_size: int,
+):
+    cursor: int = 0
+    while True:
+        cursor, items_map = await redis.hscan(
+            key, cursor=cursor, count=batch_size,
+        )
+        channel_ids: list[str] = list(items_map)
+        labels: list[str | None] = (
+            await redis.hmget(_CREATOR_MAP_KEY, channel_ids)
+            if channel_ids else []
+        )
+        for channel_id, label in zip(channel_ids, labels):
+            yield {
+                'channel_id': channel_id,
+                'kind': 'creators',
+                'label': label,
+            }
+        if cursor == 0:
+            return
 
 
 async def _iter_rss_queue(
@@ -2744,10 +2766,6 @@ class _RetierSubscriberCounts:
         identifier: str | None = await self._redis.hget(
             _CREATOR_MAP_KEY, channel_id,
         )
-        if not identifier:
-            identifier = await self._redis.hget(
-                'rss:youtube:creators', channel_id,
-            )
         identifier = identifier or channel_id
         url: str = (
             f'{self._client.exchange_url.rstrip("/")}'

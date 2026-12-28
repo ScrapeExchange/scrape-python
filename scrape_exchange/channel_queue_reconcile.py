@@ -35,7 +35,8 @@ from scrape_exchange.channel_scrape_queue import (
 )
 
 
-KEY_RSS_CREATORS: str = 'rss:youtube:creators'
+# One field per channel the RSS queue knows, so also its inventory.
+KEY_RSS_TIERS: str = 'rss:youtube:tiers'
 KEY_RSS_SUPPRESSED: str = 'rss:youtube:suppressed'
 KEY_CREATOR_MAP: str = 'youtube:creator_map'
 
@@ -319,7 +320,7 @@ class ChannelQueueAuditor:
       channel-state server backends.
     * ``redis.asyncio.Redis`` — used directly for
       RSS-side keys that the queue object does not own
-      (``rss:youtube:creators``,
+      (``rss:youtube:tiers``,
       ``rss:youtube:suppressed``, ``youtube:creator_map``).
 
     Checks that only exist because channel state is spread over
@@ -469,7 +470,7 @@ class ChannelQueueAuditor:
         # structures (unresolved + identity-failure
         # terminals) are out of scope for the RSS
         # accounting scan because
-        # ``rss:youtube:creators`` is keyed by
+        # ``rss:youtube:tiers`` is keyed by
         # channel_id.
         seen: set[str] = set()
         inspected: int = 0
@@ -559,7 +560,7 @@ class ChannelQueueAuditor:
         )
         for member in batch:
             channel_id: str = member[2:]
-            pipe.hexists(KEY_RSS_CREATORS, channel_id)
+            pipe.hexists(KEY_RSS_TIERS, channel_id)
             pipe.hexists(KEY_RSS_SUPPRESSED, channel_id)
             pipe.hget(KEY_CREATOR_MAP, channel_id)
         results: list[Any] = await pipe.execute()
@@ -597,7 +598,7 @@ class ChannelQueueAuditor:
     async def _scan_rss_missing(
         self,
     ) -> DriftClassReport:
-        '''Scan ``rss:youtube:creators``. Report any
+        '''Scan ``rss:youtube:tiers``. Report any
         channel_id that is absent from every channel-side
         active or terminal structure.
         '''
@@ -634,11 +635,11 @@ class ChannelQueueAuditor:
         cursor: int = 0
         while True:
             cursor, items = await self._redis.hscan(
-                KEY_RSS_CREATORS,
+                KEY_RSS_TIERS,
                 cursor=cursor,
                 count=self._batch_size,
             )
-            for cid, _label in items.items():
+            for cid in items:
                 if not _CHANNEL_ID_RE.match(cid):
                     continue
                 batch.append(cid)
@@ -1369,7 +1370,7 @@ class ChannelQueueAuditor:
         pipe: aioredis.client.Pipeline = (
             self._redis.pipeline(transaction=False)
         )
-        pipe.hlen(KEY_RSS_CREATORS)
+        pipe.hlen(KEY_RSS_TIERS)
         pipe.hlen(KEY_RSS_SUPPRESSED)
         results: list[int] = await pipe.execute()
         report.inspected['rss_creators'] = results[0]
@@ -1391,7 +1392,7 @@ class ChannelQueueAuditor:
         pipe: aioredis.client.Pipeline = (
             self._redis.pipeline(transaction=False)
         )
-        pipe.hlen(KEY_RSS_CREATORS)
+        pipe.hlen(KEY_RSS_TIERS)
         pipe.hlen(KEY_RSS_SUPPRESSED)
         pipe.zcard(self._queue._k_unresolved())
         for t in range(self._queue.num_tiers):
@@ -1732,7 +1733,7 @@ class ChannelQueueRepairer:
         cursor: int = 0
         while True:
             cursor, items = await self._redis.hscan(
-                KEY_RSS_CREATORS,
+                KEY_RSS_TIERS,
                 cursor=cursor,
                 count=self._batch_size,
             )
@@ -1929,7 +1930,7 @@ class ChannelQueueRepairer:
             for state in states:
                 pipe.hexists(self._queue._k_state(state), member)
             pipe.hexists(KEY_RSS_SUPPRESSED, channel_id)
-            pipe.hget(KEY_RSS_CREATORS, channel_id)
+            pipe.hexists(KEY_RSS_TIERS, channel_id)
             pipe.hmget(
                 self._queue._k_meta(member),
                 [
@@ -1959,20 +1960,18 @@ class ChannelQueueRepairer:
                 None,
             )
             in_suppressed: Any
-            existing_label: str | None
+            in_rss: Any
             meta: list[str | None]
             map_handle: str | None
-            in_suppressed, existing_label, meta, map_handle = (
+            in_suppressed, in_rss, meta, map_handle = (
                 group[len(states):]
             )
-            if terminal in RSS_SUPPRESSING_STATES or in_suppressed:
+            if (
+                terminal in RSS_SUPPRESSING_STATES
+                or in_suppressed or in_rss
+            ):
                 continue
-            if existing_label is not None:
-                if existing_label and await self._redis.sadd(
-                    'rss:youtube:names', existing_label.lower(),
-                ):
-                    repaired += 1
-            elif awaiting_first_full_scrape(
+            if awaiting_first_full_scrape(
                 meta[0], meta[1], meta[2],
             ):
                 continue
@@ -2016,7 +2015,7 @@ class ChannelQueueRepairer:
         for member in members:
             channel_id: str = member[2:]
             pipe.hexists(KEY_RSS_SUPPRESSED, channel_id)
-            pipe.hget(KEY_RSS_CREATORS, channel_id)
+            pipe.hexists(KEY_RSS_TIERS, channel_id)
             pipe.hget(KEY_CREATOR_MAP, channel_id)
         results: list[Any] = await pipe.execute()
         repaired: int = 0
@@ -2028,11 +2027,11 @@ class ChannelQueueRepairer:
             done.add(member)
             fields: dict[str, str | None] = meta[member]
             in_suppressed: Any
-            existing_label: str | None
+            in_rss: Any
             map_handle: str | None
             (
                 in_suppressed,
-                existing_label,
+                in_rss,
                 map_handle,
             ) = results[index * 3:(index + 1) * 3]
             terminal: ChannelState | None = None
@@ -2047,14 +2046,12 @@ class ChannelQueueRepairer:
                     and candidate in ChannelState.terminal_states()
                 ):
                     terminal = candidate
-            if terminal in RSS_SUPPRESSING_STATES or in_suppressed:
+            if (
+                terminal in RSS_SUPPRESSING_STATES
+                or in_suppressed or in_rss
+            ):
                 continue
-            if existing_label is not None:
-                if existing_label and await self._redis.sadd(
-                    'rss:youtube:names', existing_label.lower(),
-                ):
-                    repaired += 1
-            elif awaiting_first_full_scrape(
+            if awaiting_first_full_scrape(
                 fields['state'],
                 fields['successful_scrapes'],
                 fields['last_attempt_at'],
@@ -2356,9 +2353,8 @@ class ChannelQueueRepairer:
         pipe: aioredis.client.Pipeline = (
             self._redis.pipeline(transaction=True)
         )
-        pipe.hset(KEY_RSS_CREATORS, channel_id, label)
-        pipe.hset('rss:youtube:tiers', channel_id, str(tier))
-        pipe.sadd('rss:youtube:names', label.lower())
+        pipe.hset(KEY_RSS_TIERS, channel_id, str(tier))
+        pipe.hsetnx(KEY_CREATOR_MAP, channel_id, label)
         pipe.zadd(f'rss:youtube:queue:{tier}', {channel_id: score})
         pipe.hdel(KEY_RSS_SUPPRESSED, channel_id)
         await pipe.execute()
@@ -2373,11 +2369,8 @@ class ChannelQueueRepairer:
             self._redis.pipeline(transaction=False)
         )
         pipe.hexists(KEY_RSS_SUPPRESSED, channel_id)
-        pipe.hexists(KEY_RSS_CREATORS, channel_id)
-        pipe.hget(KEY_RSS_CREATORS, channel_id)
-        exists_suppressed, exists_creator, label = (
-            await pipe.execute()
-        )
+        pipe.hexists(KEY_RSS_TIERS, channel_id)
+        exists_suppressed, exists_creator = await pipe.execute()
         changed: bool = bool(
             not exists_suppressed or exists_creator
         )
@@ -2388,10 +2381,7 @@ class ChannelQueueRepairer:
         })
         pipe = self._redis.pipeline(transaction=True)
         pipe.hset(KEY_RSS_SUPPRESSED, channel_id, record)
-        pipe.hdel(KEY_RSS_CREATORS, channel_id)
-        pipe.hdel('rss:youtube:tiers', channel_id)
-        if label:
-            pipe.srem('rss:youtube:names', label.lower())
+        pipe.hdel(KEY_RSS_TIERS, channel_id)
         for tier in options.rss_queue_tiers:
             pipe.zrem(f'rss:youtube:queue:{tier}', channel_id)
         await pipe.execute()

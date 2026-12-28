@@ -23,7 +23,7 @@ from scrape_exchange.channel_scrape_queue import (
     RedisChannelScrapeQueue,
 )
 
-KEY_RSS_CREATORS: str = 'rss:youtube:creators'
+KEY_RSS_TIERS: str = 'rss:youtube:tiers'
 KEY_RSS_SUPPRESSED: str = 'rss:youtube:suppressed'
 KEY_CREATOR_MAP: str = 'youtube:creator_map'
 
@@ -190,7 +190,7 @@ async def _seed_redis(
     await redis.hset(
         queue._k_state(ChannelState.REMOVED), f'i:{_cid(2)}', '{}',
     )
-    await redis.hset(KEY_RSS_CREATORS, _cid(100), 'h100')
+    await redis.hset(KEY_RSS_TIERS, _cid(100), '4')
     await redis.hset(KEY_RSS_SUPPRESSED, _cid(1), '{}')
     await redis.hset(KEY_CREATOR_MAP, _cid(0), 'h0')
 
@@ -288,7 +288,7 @@ class TestServerBackendRepairs(_BackendTestCase):
             self.redis, ChannelScrapeQueueSettings(),
         )
         self.fake = FakeServerQueue()
-        await self.redis.hset(KEY_RSS_CREATORS, _cid(100), 'h100')
+        await self.redis.hset(KEY_RSS_TIERS, _cid(100), '4')
 
     async def test_repairs_use_state_commands(self) -> None:
         channel_id: str = _cid(100)

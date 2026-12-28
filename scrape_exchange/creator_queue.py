@@ -53,6 +53,10 @@ DEFAULT_CLAIM_TTL: int = 600
 # Full creator orphan-recovery scans run at most once per day.
 DEFAULT_ORPHAN_RECOVERY_INTERVAL_SECONDS: int = 24 * 60 * 60
 
+# Channel ID to handle, kept up to date by the YouTube scrapers. The
+# YouTube RSS queue reads its names here (``names_key``).
+YOUTUBE_NAMES_KEY: str = 'youtube:creator_map'
+
 # No-feeds entries expire after 24 hours in Redis so
 # creators that were temporarily broken get retried.
 _NO_FEEDS_TTL: int = 86400
@@ -1474,6 +1478,8 @@ return out
 # ARGV[4]      = tier (string)
 # ARGV[5]      = score (now)
 # ARGV[6]      = number of tier queues (N)
+# ARGV[7]      = '1' when the name lives in another hash (names_key):
+#                KEYS[N+1] is that hash and is only filled in
 
 _LUA_SCHEDULE_IF_ABSENT: str = '''\
 local num_q = tonumber(ARGV[6])
@@ -1490,9 +1496,15 @@ for i = 1, num_q do
     end
 end
 redis.call('ZADD', KEYS[num_q + 6], ARGV[5], cid)
-redis.call('HSET', KEYS[num_q + 1], cid, ARGV[2])
 redis.call('HSET', KEYS[num_q + 2], cid, ARGV[4])
-redis.call('SADD', KEYS[num_q + 3], ARGV[3])
+if ARGV[7] == '1' then
+    if ARGV[2] ~= '' and ARGV[2] ~= cid then
+        redis.call('HSETNX', KEYS[num_q + 1], cid, ARGV[2])
+    end
+else
+    redis.call('HSET', KEYS[num_q + 1], cid, ARGV[2])
+    redis.call('SADD', KEYS[num_q + 3], ARGV[3])
+end
 return 1
 '''
 
@@ -1578,6 +1590,11 @@ class RedisCreatorQueue(CreatorQueue):
     Case-insensitive name index: ``{prefix}:names``
     set (lowercased channel names for dedup).
 
+    With *names_key*, names come from that hash (creator ID to
+    name), which other code keeps up to date. The queue then has
+    no creators hash or names set of its own: the tiers hash says
+    which creators it knows, and names are not used for dedup.
+
     Uses ``redis.asyncio`` following the pattern
     established by :class:`_RedisBackend` in
     ``scrape_exchange/rate_limiter.py``.
@@ -1593,9 +1610,11 @@ class RedisCreatorQueue(CreatorQueue):
         *,
         reschedule_jitter: float = 0.0,
         rng: random.Random | None = None,
+        names_key: str | None = None,
     ) -> None:
         self._reschedule_jitter: float = reschedule_jitter
         self._rng: random.Random = rng or random.Random()
+        self._shared_names: bool = names_key is not None
         self._redis = (
             redis_from_url(
                 redis_dsn,
@@ -1611,10 +1630,15 @@ class RedisCreatorQueue(CreatorQueue):
         )
 
         self._key_creators: str = (
-            f'{self._key_prefix}:creators'
+            names_key or f'{self._key_prefix}:creators'
         )
         self._key_tiers: str = (
             f'{self._key_prefix}:tiers'
+        )
+        # The hash whose fields are the creators this queue knows.
+        self._key_known: str = (
+            self._key_tiers if self._shared_names
+            else self._key_creators
         )
         # Per-tier cid counts from the last full scan of the tiers
         # hash, and the lock that spaces those scans fleet-wide.
@@ -1662,6 +1686,17 @@ class RedisCreatorQueue(CreatorQueue):
         a member from every queue without a preceding ``populate()``.'''
         self._key_queues = list(keys)
 
+    def _store_name(
+        self, pipe: Any, creator_id: str, name: str,
+    ) -> None:
+        '''Queue the writes that record *name* on *pipe*. A shared
+        names hash only gets a name it does not have yet.'''
+        if not self._shared_names:
+            pipe.hset(self._key_creators, creator_id, name)
+            pipe.sadd(self._key_names, name.lower())
+        elif name and name != creator_id:
+            pipe.hsetnx(self._key_creators, creator_id, name)
+
     def _orphan_recovery_lock_key(self) -> str:
         return f'{self._key_prefix}:orphan_recovery_lock'
 
@@ -1675,7 +1710,7 @@ class RedisCreatorQueue(CreatorQueue):
         so concurrent workers running this are safe.
         '''
 
-        if self._names_indexed:
+        if self._names_indexed or self._shared_names:
             return
         self._names_indexed = True
 
@@ -1758,14 +1793,14 @@ class RedisCreatorQueue(CreatorQueue):
         '''
         Count how many ZADD NX operations succeeded.
 
-        Pipeline results are grouped as (zadd, hset,
-        hset) per creator; only the zadd at index 0
+        Pipeline results are grouped as (zadd, hset)
+        per creator; only the zadd at index 0
         of each group indicates a new member.
         '''
 
         return sum(
             1
-            for i in range(0, len(results), 3)
+            for i in range(0, len(results), 2)
             if results[i]
         )
 
@@ -1793,11 +1828,11 @@ class RedisCreatorQueue(CreatorQueue):
     # -- CreatorQueue interface --------------------------------
 
     async def known_creator_ids(self) -> set[str]:
-        '''Return all creator IDs from the creators
-        hash (superset of all tier queues).'''
+        '''Return the IDs of all creators the queue knows
+        (superset of all tier queues).'''
 
         keys: list[str] = await self._redis.hkeys(
-            self._key_creators,
+            self._key_known,
         )
         return set(keys)
 
@@ -1941,19 +1976,27 @@ class RedisCreatorQueue(CreatorQueue):
             ]
 
             # Batch membership check — one round-trip
-            # per chunk, O(1) per name in Redis.
-            exists_flags: list[int] = (
-                await self._redis.smismember(
-                    self._key_names, lowered,
-                )
-            )
+            # per chunk, O(1) per creator in Redis.
+            exists_flags: list[bool]
+            if self._shared_names:
+                exists_flags = [
+                    tier is not None
+                    for tier in await self._redis.hmget(
+                        self._key_tiers, [cid for cid, _ in chunk],
+                    )
+                ]
+            else:
+                exists_flags = [
+                    bool(flag)
+                    for flag in await self._redis.smismember(
+                        self._key_names, lowered,
+                    )
+                ]
 
             pipe = self._redis.pipeline()
-            new_names: list[str] = []
+            name_pipe = self._redis.pipeline()
             batch_count: int = 0
-            for (cid, name), lname, exists in zip(
-                chunk, lowered, exists_flags,
-            ):
+            for (cid, name), exists in zip(chunk, exists_flags):
                 if exists:
                     continue
                 count: int | None = (
@@ -1968,12 +2011,9 @@ class RedisCreatorQueue(CreatorQueue):
                     nx=True,
                 )
                 pipe.hset(
-                    self._key_creators, cid, name,
-                )
-                pipe.hset(
                     self._key_tiers, cid, str(tier),
                 )
-                new_names.append(lname)
+                self._store_name(name_pipe, cid, name)
                 batch_count += 1
 
             if batch_count:
@@ -1981,9 +2021,7 @@ class RedisCreatorQueue(CreatorQueue):
                     await pipe.execute()
                 )
                 added += self._count_added(results)
-                await self._redis.sadd(
-                    self._key_names, *new_names,
-                )
+                await name_pipe.execute()
 
         added += await self._recover_orphans()
         return added
@@ -2002,7 +2040,8 @@ class RedisCreatorQueue(CreatorQueue):
         full scrape has completed.
 
         :param creator_id: the creator (channel) ID
-        :param creator_name: display name used for name dedup
+        :param creator_name: display name; also used for dedup when
+            the queue keeps its own names
         :param tiers: the queue's tier configuration
         :param subscriber_count: picks the tier; None for unknown
         :returns: True when the creator was added, False when it was
@@ -2010,19 +2049,18 @@ class RedisCreatorQueue(CreatorQueue):
         '''
 
         pipe = self._redis.pipeline(transaction=False)
-        pipe.hexists(self._key_creators, creator_id)
-        pipe.sismember(self._key_names, creator_name.lower())
+        pipe.hexists(self._key_known, creator_id)
         pipe.sismember(self._key_excluded, creator_id)
-        known, named, excluded = await pipe.execute()
-        if known or named or excluded:
+        if not self._shared_names:
+            pipe.sismember(self._key_names, creator_name.lower())
+        if any(await pipe.execute()):
             return False
         tier: int = tier_for_subscriber_count(tiers, subscriber_count)
         now: float = datetime.now(UTC).timestamp()
         pipe = self._redis.pipeline(transaction=True)
         pipe.zadd(self._queue_key(tier), {creator_id: now}, nx=True)
-        pipe.hset(self._key_creators, creator_id, creator_name)
         pipe.hset(self._key_tiers, creator_id, str(tier))
-        pipe.sadd(self._key_names, creator_name.lower())
+        self._store_name(pipe, creator_id, creator_name)
         results: list[Any] = await pipe.execute()
         return bool(results[0])
 
@@ -2230,18 +2268,21 @@ class RedisCreatorQueue(CreatorQueue):
         # Hard-delete: unlike remove(), erase the creators/tiers/names
         # entries too so no 'absent' residue remains. The names set
         # stores name.lower() (see add_member), so purge that form.
-        name: str | None = await self._redis.hget(
-            self._key_creators, creator_id,
-        )
-        name_lower: str = (name or creator_id).lower()
+        # Shared names belong to other code and stay.
+        name: str | None = None
+        if not self._shared_names:
+            name = await self._redis.hget(
+                self._key_creators, creator_id,
+            )
         pipe = self._redis.pipeline()
         for key in self._key_queues:
             pipe.zrem(key, creator_id)
         pipe.hdel(self._key_claims, creator_id)
         pipe.hdel(self._key_tiers, creator_id)
-        pipe.hdel(self._key_creators, creator_id)
         pipe.srem(self._key_excluded, creator_id)
-        pipe.srem(self._key_names, name_lower)
+        if not self._shared_names:
+            pipe.hdel(self._key_creators, creator_id)
+            pipe.srem(self._key_names, (name or creator_id).lower())
         await pipe.execute()
 
     async def schedule_if_absent(
@@ -2267,6 +2308,7 @@ class RedisCreatorQueue(CreatorQueue):
                 str(tier),
                 str(now),
                 str(len(self._key_queues)),
+                '1' if self._shared_names else '0',
             ],
         )
         return int(result) == 1
@@ -2936,9 +2978,8 @@ class RedisCreatorQueue(CreatorQueue):
             nx=True,
         )
         pipe = self._redis.pipeline()
-        pipe.hset(self._key_creators, creator_id, name)
         pipe.hset(self._key_tiers, creator_id, str(tier))
-        pipe.sadd(self._key_names, name.lower())
+        self._store_name(pipe, creator_id, name)
         await pipe.execute()
         return bool(added)
 
@@ -2981,11 +3022,15 @@ class RedisCreatorQueue(CreatorQueue):
         state: str
         score: float | None
         state, score = await self._state_of(creator_id)
-        if name is None and state == 'absent':
-            return None
         tier_str: str | None = await self._redis.hget(
             self._key_tiers, creator_id,
         )
+        known: bool = (
+            tier_str is not None if self._shared_names
+            else name is not None
+        )
+        if not known and state == 'absent':
+            return None
         scrape_state: dict[str, Any] = await self.get_scrape_state(
             creator_id,
         )
@@ -3010,8 +3055,13 @@ class RedisCreatorQueue(CreatorQueue):
         cursor: int = 0
         while True:
             cursor, data = await self._redis.hscan(
-                self._key_creators, cursor, count=500,
+                self._key_known, cursor, count=500,
             )
+            if self._shared_names and data:
+                ids: list[str] = list(data)
+                data = dict(zip(ids, await self._redis.hmget(
+                    self._key_creators, ids,
+                )))
             for cid, name in data.items():
                 hay: str = f'{cid}\n{name or ""}'.lower()
                 if term_l not in hay:
@@ -3040,13 +3090,13 @@ class RedisCreatorQueue(CreatorQueue):
 
     async def iter_members(self) -> AsyncIterator[dict]:
         '''Yield a ``show_member`` record for every known creator,
-        including removed ones (the creators hash retains them).
+        including removed ones (they keep their record).
         Streams via ``HSCAN`` so the whole hash is never held in
         memory at once.'''
         cursor: int = 0
         while True:
             cursor, data = await self._redis.hscan(
-                self._key_creators, cursor, count=500,
+                self._key_known, cursor, count=500,
             )
             for cid in data:
                 rec: dict | None = await self.show_member(cid)
