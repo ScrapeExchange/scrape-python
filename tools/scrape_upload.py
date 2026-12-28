@@ -23,7 +23,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
@@ -42,6 +42,7 @@ from scrape_exchange.asset_names import (
     CREATOR_ID_PREFIXES,
     CREATOR_NAME_PREFIXES,
 )
+from scrape_exchange.async_scope import run_async
 from scrape_exchange.bulk_upload import (
     BulkBatchOutcome,
     BulkUploadState,
@@ -76,6 +77,13 @@ from scrape_exchange.file_management import (
     VIDEO_YTDLP_FILE_PREFIX,
     AssetFileManagement,
 )
+from scrape_exchange.freshness import (
+    FreshnessIndex,
+    FreshnessTarget,
+    freshness_index,
+    freshness_target,
+    freshness_variant,
+)
 from scrape_exchange.instagram import InstagramCreator
 from scrape_exchange.logging import (
     configure_logging as configure_shared_logging,
@@ -86,12 +94,19 @@ from scrape_exchange.name_map import NameMap, NullNameMap, RedisNameMap
 from scrape_exchange.onlyfans.onlyfans_creator import OnlyFansCreator
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.schema_validator import SchemaValidator, fetch_schema_dict
+from scrape_exchange.scrape_time import (
+    CLOCK_MARGIN,
+    parse_scraped_at,
+    to_version,
+)
 from scrape_exchange.scraper_metrics import (
     METRIC_ASSET_FILE_CONFLICTS,
     METRIC_BACKLOG_UPLOAD_STATE_ERRORS,
     METRIC_BULK_JOBS_IN_FLIGHT,
     METRIC_BULK_UPLOAD_DUPLICATES,
     METRIC_FILES_PENDING_UPLOAD,
+    METRIC_FRESHNESS_CHECKS,
+    METRIC_OLDEST_PENDING_FILE_AGE,
     METRIC_UPLOAD_BATCHES,
     METRIC_UPLOADS_FAILED,
     METRIC_UPLOADS_MISSING_RESULT,
@@ -100,8 +115,9 @@ from scrape_exchange.scraper_metrics import (
 from scrape_exchange.settings import ScraperSettings, normalize_log_level
 from scrape_exchange.streaming_listing import (
     LISTING_CHUNK_SIZE,
+    PendingFiles,
     StreamingListing,
-    count_matching_files,
+    scan_matching_files,
 )
 from scrape_exchange.tiktok import (
     TikTokCreator,
@@ -160,6 +176,9 @@ BULK_SHUTDOWN_DRAIN_SECONDS: float = 45.0
 SHUTDOWN_SIGNALS: tuple[signal.Signals, ...] = (
     signal.SIGTERM, signal.SIGINT,
 )
+# Files are normally uploaded within the hour. Only an older scrape can
+# have been overtaken by another host.
+FRESHNESS_MIN_AGE: timedelta = timedelta(hours=1)
 SCRAPE_UPLOAD_DEFAULT_LOG_FILE: str = (
     '/var/log/scrape/scrape_upload.log'
 )
@@ -676,8 +695,21 @@ class ScrapeUploadSettings(YouTubeVideoAgeSettings, ScraperSettings):
         gt=0,
         validation_alias='SCRAPE_UPLOAD_PENDING_COUNT_INTERVAL',
         description=(
-            'Seconds between counts of files waiting to upload, which '
-            'set the files_pending_upload gauge.'
+            'Seconds between scans of the files waiting to upload, '
+            'which set the files_pending_upload and '
+            'oldest_pending_file_age_seconds gauges.'
+        ),
+    )
+    freshness_mode: Literal['off', 'log', 'delete'] = Field(
+        default='log',
+        validation_alias=AliasChoices(
+            'SCRAPE_UPLOAD_FRESHNESS_MODE', 'freshness_mode',
+        ),
+        description=(
+            'What to do with a channel or creator file of more than an '
+            'hour old when another host has saved a newer scrape: '
+            'upload it without checking (off), upload it but log and '
+            'count it (log), or delete it (delete). Needs REDIS_DSN.'
         ),
     )
     background_drain_timeout_seconds: float = Field(
@@ -1713,11 +1745,114 @@ def _take_scraped_at(
     name: str
     for name in descriptor.local_only_fields:
         data.pop(name, None)
-    try:
-        scraped_at: datetime = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
+    return parse_scraped_at(value)
+
+
+async def _superseding_version(
+    filename: str, data: Any, scraped_at: datetime | None,
+    context: AssetProcessingContext,
+) -> int | None:
+    '''The version of the scrape on another host that makes this file
+    obsolete, or ``None`` if there is none or that is not certain.'''
+    settings: ScrapeUploadSettings = context.settings
+    platform: str = context.descriptor.platform
+    entity: str = context.descriptor.entity
+    variant: str | None = freshness_variant(platform, entity, filename)
+    if (
+        settings.freshness_mode == 'off' or variant is None
+        or not isinstance(data, dict)
+    ):
         return None
-    return scraped_at if scraped_at.tzinfo is not None else None
+    index: FreshnessIndex | None = freshness_index(
+        settings, SCRAPER_LABEL,
+    )
+    if index is None:
+        return None
+
+    target: FreshnessTarget | None = freshness_target(
+        platform, entity, filename, data,
+    )
+    newest: int | None = None
+    superseded: bool = False
+    outcome: str
+    if target is None:
+        outcome = 'no_id'
+    elif scraped_at is None:
+        outcome = 'no_timestamp'
+    elif datetime.now(UTC) - scraped_at <= FRESHNESS_MIN_AGE:
+        outcome = 'recent'
+    else:
+        newest = await index.lookup(target)
+        if newest is None:
+            outcome = 'unknown'
+        elif newest <= to_version(scraped_at + CLOCK_MARGIN):
+            outcome = 'current'
+        else:
+            superseded = True
+            outcome = 'superseded'
+    if not superseded or settings.freshness_mode == 'log':
+        # In delete mode, the result of the deletion is counted.
+        _count_freshness(context, variant, outcome)
+    return newest if superseded else None
+
+
+def _count_freshness(
+    context: AssetProcessingContext, variant: str, outcome: str,
+) -> None:
+    METRIC_FRESHNESS_CHECKS.labels(
+        platform=context.descriptor.platform,
+        entity=context.descriptor.entity,
+        variant=variant, outcome=outcome,
+    ).inc()
+
+
+async def _skip_superseded(
+    filename: str, data: Any, scraped_at: datetime | None,
+    context: AssetProcessingContext, identity: FileIdentity,
+) -> bool:
+    '''Delete a file that another host has scraped again since. In log
+    mode, only report it.
+
+    :returns: whether to leave the file out of this upload pass.
+    :raises FileReplacedError: if the file was replaced meanwhile.
+    :raises FileNotFoundError: if the file is gone.
+    '''
+    newest: int | None = await _superseding_version(
+        filename, data, scraped_at, context,
+    )
+    if newest is None:
+        return False
+    delete: bool = context.settings.freshness_mode == 'delete'
+    _LOGGER.log(
+        logging.DEBUG if delete else logging.INFO,
+        'Another host has a newer scrape of this asset',
+        extra={
+            'asset_filename': filename,
+            'scraped_at': str(scraped_at),
+            'newest_scrape': str(
+                datetime.fromtimestamp(newest / 1_000_000, UTC),
+            ),
+            'deleting': delete,
+        },
+    )
+    if not delete:
+        return False
+    variant: str = freshness_variant(
+        context.descriptor.platform, context.descriptor.entity, filename,
+    ) or ''
+    try:
+        await context.fm.delete(filename, fail_ok=True, expected=identity)
+    except (FileReplacedError, FileNotFoundError):
+        raise
+    except OSError as exc:
+        _LOGGER.warning(
+            'Could not delete a superseded file; not uploading it',
+            extra={'asset_filename': filename, 'error': repr(exc)},
+        )
+        _count_freshness(context, variant, 'delete_failed')
+        return True
+    _count_freshness(context, variant, 'deleted')
+    return True
 
 
 def _payload_content_id(
@@ -1794,6 +1929,10 @@ async def _prepare_file(
         return None
 
     scraped_at: datetime | None = _take_scraped_at(data, descriptor)
+    if await _skip_superseded(
+        filename, data, scraped_at, context, snapshot.identity,
+    ):
+        return None
     try:
         record: dict[str, Any] | None = (
             await active_processor.prepare_record(
@@ -2628,28 +2767,36 @@ def in_flight_tasks(
 async def publish_pending_counts(
     targets: list[AssetUploadTarget],
 ) -> None:
-    '''Count each target's upload files (without keeping names), set
-    ``files_pending_upload`` and log the count.'''
+    '''Count each target's upload files, find the oldest, set
+    ``files_pending_upload`` and ``oldest_pending_file_age_seconds``,
+    and log both.'''
     target: AssetUploadTarget
     for target in targets:
         descriptor: AssetDescriptor = target.descriptor
-        count: int = await asyncio.to_thread(
-            count_matching_files,
+        pending: PendingFiles = await asyncio.to_thread(
+            scan_matching_files,
             target.fm.base_dir,
             lambda name, d=descriptor: _is_target_upload_file(name, d),
         )
-        METRIC_FILES_PENDING_UPLOAD.labels(
-            platform=descriptor.platform,
-            scraper=SCRAPER_LABEL,
-            entity=descriptor.entity,
-            worker_id=get_worker_id(),
-        ).set(count)
+        labels: dict[str, str] = {
+            'platform': descriptor.platform,
+            'scraper': SCRAPER_LABEL,
+            'entity': descriptor.entity,
+            'worker_id': get_worker_id(),
+        }
+        METRIC_FILES_PENDING_UPLOAD.labels(**labels).set(pending.count)
+        age: float = (
+            0 if pending.oldest_mtime is None
+            else max(0, time.time() - pending.oldest_mtime)
+        )
+        METRIC_OLDEST_PENDING_FILE_AGE.labels(**labels).set(age)
         logging.info(
             'Files pending upload',
             extra={
                 'platform': descriptor.platform,
                 'entity': descriptor.entity,
-                'count': count,
+                'count': pending.count,
+                'oldest_age_seconds': round(age),
             },
         )
 
@@ -3313,7 +3460,7 @@ async def _run_with_client(settings: ScrapeUploadSettings) -> None:
 def main() -> None:
     settings: ScrapeUploadSettings = ScrapeUploadSettings()
     try:
-        asyncio.run(run(settings))
+        run_async(run(settings))
     except asyncio.CancelledError:
         # SIGTERM / SIGINT: run() already drained in-flight jobs.
         logging.info('scrape_upload stopped by signal')

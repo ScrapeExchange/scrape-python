@@ -7,7 +7,9 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -21,6 +23,7 @@ from scrape_exchange.asset_files import (
     FileReplacedError,
     asset_lock,
     install_asset,
+    install_scrape,
     read_snapshot,
     update_asset,
 )
@@ -285,6 +288,89 @@ class TestConsume(AssetFilesTestCase):
         source: FileIdentity = install_asset(other, {'v': 1})
         with self.assertRaises(ValueError):
             install_asset(self.path, {'v': 1}, consume=(other, source))
+
+
+
+class TestInstallScrape(AssetFilesTestCase):
+
+    NOW: datetime = datetime.now(UTC)
+
+    def record(self, hours_ago: float, **extra: Any) -> dict[str, Any]:
+        scraped_at: datetime = self.NOW - timedelta(hours=hours_ago)
+        return {'scraped_timestamp': scraped_at.isoformat(), **extra}
+
+    def test_keeps_newer_file(self) -> None:
+        kept: Path
+        for kept in (self.path, self.uploaded):
+            with self.subTest(kept=kept):
+                before: FileIdentity = install_asset(kept, self.record(1))
+                self.assertIsNone(
+                    install_scrape(self.path, self.record(2)),
+                )
+                self.assertEqual(read_snapshot(kept).identity, before)
+                self.assertEqual(self.path.exists(), kept == self.path)
+                self.assert_no_temp_files()
+                kept.unlink()
+
+    def test_replaces_file_that_is_not_newer(self) -> None:
+        old: dict[str, Any] | bytes | None
+        for old in (
+            self.record(2), self.record(1), {'v': 'no timestamp'},
+            self.record(-24 * 30), b'corrupt', [1], None,
+        ):
+            with self.subTest(old=old):
+                if isinstance(old, bytes):
+                    self.path.write_bytes(old)
+                elif old is not None:
+                    install_asset(self.path, old)
+                new: dict[str, Any] = self.record(1, v='new')
+                identity: FileIdentity | None = install_scrape(
+                    self.path, new,
+                )
+                self.assertEqual(
+                    read_snapshot(self.path).identity, identity,
+                )
+                self.assertEqual(self.content(self.path), new)
+                self.path.unlink()
+
+    def test_requires_timestamp(self) -> None:
+        with self.assertRaises(ValueError):
+            install_scrape(self.path, {'v': 1})
+        self.assertFalse(self.path.exists())
+        self.assert_no_temp_files()
+
+    def test_mtime_is_later_than_what_it_replaces(self) -> None:
+        # Of two copies, the uploader and the cleanup keep the one with
+        # the later mtime; a tie goes to the uploaded copy.
+        ahead: int = time.time_ns() + 3600 * 10**9
+        existing: Path
+        for existing in (self.path, self.uploaded):
+            with self.subTest(existing=existing):
+                install_asset(existing, self.record(2), mtime_ns=ahead)
+                identity: FileIdentity | None = install_scrape(
+                    self.path, self.record(1),
+                )
+                assert identity is not None
+                self.assertGreater(identity.mtime_ns, ahead)
+                self.path.unlink()
+                self.uploaded.unlink(missing_ok=True)
+
+    def test_mtime_is_set_when_installed(self) -> None:
+        # A temp file that waited for the lock.
+        write_temp: Any = asset_files._write_temp
+
+        def waited(*args: Any, **kwargs: Any) -> str:
+            tmp: str = write_temp(*args, **kwargs)
+            os.utime(tmp, (1000, 1000))
+            return tmp
+
+        before: int = time.time_ns()
+        with patch.object(asset_files, '_write_temp', waited):
+            identity: FileIdentity | None = install_scrape(
+                self.path, self.record(1),
+            )
+        assert identity is not None
+        self.assertGreaterEqual(identity.mtime_ns, before)
 
 
 if __name__ == '__main__':

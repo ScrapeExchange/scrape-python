@@ -23,6 +23,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from random import shuffle
 from typing import Any
@@ -72,6 +73,11 @@ from scrape_exchange.file_management import (
     LOW_SUBS_SUFFIX,
     AssetFileManagement,
     atomic_write_bytes,
+)
+from scrape_exchange.freshness import (
+    FreshnessIndex,
+    freshness_index,
+    save_scrape,
 )
 from scrape_exchange.handle_map import NullHandleMap, RedisHandleMap
 from scrape_exchange.name_map import (
@@ -4132,7 +4138,8 @@ async def _union_previous_video_ids(
 
 async def _persist_scraped_channel(
     fm: AssetFileManagement, channel: YouTubeChannel,
-    channel_handle: str, *, metadata_only: bool = False,
+    channel_handle: str, *, scraped_at: datetime,
+    index: FreshnessIndex | None, metadata_only: bool = False,
 ) -> bool:
     '''
     Write the freshly-scraped channel to disk. Returns True on success,
@@ -4141,6 +4148,10 @@ async def _persist_scraped_channel(
     A complete scrape replaces the channel's record. Any other scrape
     adds the fields it fetched to the channel's partial record, so that
     it does not clear what it did not fetch.
+
+    :param scraped_at: when the scrape started, saved with a complete
+        record.
+    :param index: tells other hosts about a complete record.
     '''
     complete: bool = is_complete_channel_scrape(
         channel, metadata_only=metadata_only,
@@ -4154,7 +4165,11 @@ async def _persist_scraped_channel(
             with_video_ids=True, only_fetched=not complete,
         )
         if complete:
-            await fm.write_file(filename, data)
+            data['scraped_timestamp'] = scraped_at.isoformat()
+            await save_scrape(
+                fm, filename, data, platform='youtube',
+                entity='channel', index=index,
+            )
         else:
             await fm.update_file(
                 filename,
@@ -4289,6 +4304,7 @@ async def _do_scrape_channel_to_disk(
     ``extra['channel_handle']`` for the fetch URL preference and
     logging only; it is never required.'''
     scrape_timer: ScrapeTimer = ScrapeTimer.start()
+    scraped_at: datetime = datetime.now(UTC)
     logging.debug(
         'Channel not scraped, scraping now', extra=extra,
     )
@@ -4346,7 +4362,10 @@ async def _do_scrape_channel_to_disk(
     )
     await set_channel_country(redis, channel_id, channel.country)
 
-    if not await _persist_scraped_channel(fm, channel, log_handle):
+    if not await _persist_scraped_channel(
+        fm, channel, log_handle, scraped_at=scraped_at,
+        index=freshness_index(settings, 'channel_scraper'),
+    ):
         return False, True, None
 
     # ``api`` reflects which path produced the scrape:
@@ -4442,6 +4461,7 @@ async def _do_scrape_channel_to_disk_typed(
         Other exceptions: propagated unchanged.
     '''
     scrape_timer: ScrapeTimer = ScrapeTimer.start()
+    scraped_at: datetime = datetime.now(UTC)
     channel: YouTubeChannel = YouTubeChannel(
         channel_handle=channel_handle,
         channel_id=extra.get('channel_id'),
@@ -4535,6 +4555,8 @@ async def _do_scrape_channel_to_disk_typed(
 
     if not await _persist_scraped_channel(
         fm, channel, channel_handle, metadata_only=metadata_only,
+        scraped_at=scraped_at,
+        index=freshness_index(settings, 'channel_scraper'),
     ):
         raise RuntimeError(
             f'failed to persist scraped channel '

@@ -1,13 +1,17 @@
 '''Tests for the chunked, resumable directory listing.'''
 
 import os
+import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from scrape_exchange import streaming_listing
 from scrape_exchange.streaming_listing import (
+    PendingFiles,
     StreamingListing,
-    count_matching_files,
+    scan_matching_files,
 )
 
 
@@ -96,17 +100,75 @@ class TestStreamingListing(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(listing._iterator)
 
 
-class TestCountMatchingFiles(unittest.TestCase):
+def _is_asset(name: str) -> bool:
+    return name.endswith('.json.br')
+
+
+class TestScanMatchingFiles(unittest.TestCase):
+
+    def setUp(self) -> None:
+        directory: tempfile.TemporaryDirectory = (
+            tempfile.TemporaryDirectory()
+        )
+        self.addCleanup(directory.cleanup)
+        self.tmp: str = directory.name
 
     def test_counts_only_matching_regular_files(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            _touch(tmp, 'asset-1.json.br', 'asset-2.json.br', 'x.tmp')
-            os.mkdir(os.path.join(tmp, 'uploaded'))
-            count: int = count_matching_files(
-                tmp, lambda name: name.endswith('.json.br'),
-            )
+        _touch(self.tmp, 'asset-1.json.br', 'asset-2.json.br', 'x.tmp')
+        os.mkdir(os.path.join(self.tmp, 'uploaded'))
+        self.assertEqual(scan_matching_files(self.tmp, _is_asset).count, 2)
 
-        self.assertEqual(count, 2)
+    def test_reports_oldest_match(self) -> None:
+        names: list[str] = ['a.json.br', 'b.json.br', 'c.json.br', 'old']
+        _touch(self.tmp, *names)
+        name: str
+        mtime: int
+        for name, mtime in zip(names, (300, 200, 400, 100), strict=True):
+            os.utime(Path(self.tmp, name), (mtime, mtime))
+        self.assertEqual(
+            scan_matching_files(self.tmp, _is_asset),
+            PendingFiles(count=3, oldest_mtime=200.0),
+        )
+
+    def test_empty_directory(self) -> None:
+        self.assertEqual(
+            scan_matching_files(self.tmp, _is_asset),
+            PendingFiles(count=0, oldest_mtime=None),
+        )
+
+    def test_samples_whole_listing(self) -> None:
+        names: set[str] = {f'{number}.json.br' for number in range(20)}
+        _touch(self.tmp, *names)
+        read: list[str] = []
+
+        def mtime(entry: os.DirEntry) -> float:
+            read.append(entry.name)
+            return 1.0
+
+        random.seed(1)
+        with mock.patch.object(streaming_listing, '_mtime', mtime):
+            pending: PendingFiles = scan_matching_files(
+                self.tmp, _is_asset, age_sample=5,
+            )
+            self.assertEqual(pending.count, 20)
+            self.assertEqual(len(read), 5)
+            self.assertEqual(len(set(read)), 5)
+            for _ in range(200):
+                scan_matching_files(self.tmp, _is_asset, age_sample=5)
+        self.assertEqual(set(read), names)
+
+    def test_skips_vanished_file(self) -> None:
+        _touch(self.tmp, 'a.json.br', 'gone.json.br')
+        os.utime(Path(self.tmp, 'a.json.br'), (300, 300))
+
+        def vanish(name: str) -> bool:
+            # Removed after the scan listed it, before its mtime is read.
+            Path(self.tmp, 'gone.json.br').unlink(missing_ok=True)
+            return _is_asset(name)
+
+        self.assertEqual(
+            scan_matching_files(self.tmp, vanish).oldest_mtime, 300.0,
+        )
 
 
 if __name__ == '__main__':

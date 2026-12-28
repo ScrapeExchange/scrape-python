@@ -9,8 +9,9 @@ of those steps safe against the others:
   file that was read earlier.
 * :func:`asset_lock` serialises the check of that identity and the
   move, delete or replace that follows it.
-* :func:`install_asset` and :func:`update_asset` write a file that
-  survives a power loss once they return.
+* :func:`install_asset`, :func:`install_scrape` and
+  :func:`update_asset` write a file that survives a power loss once
+  they return.
 
 Everything here blocks. Call it from a worker thread, and never hold
 two asset locks at once.
@@ -26,11 +27,13 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import zlib
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
@@ -46,6 +49,7 @@ from scrape_exchange.filesystem import (
     UNRELIABLE_LOCK_FS_TYPES,
     detect_fs_type,
 )
+from scrape_exchange.scrape_time import CLOCK_MARGIN, parse_scraped_at
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -68,6 +72,8 @@ MARKER_SUFFIXES: tuple[str, ...] = (
 )
 
 UPLOADED_DIRECTORY: str = 'uploaded'
+# Large enough for file systems that do not store nanoseconds.
+_MTIME_STEP_NS: int = 1_000_000
 # Marker files live outside the upload directory's nonrecursive scans.
 MARKED_DIRECTORY: str = 'marked'
 REJECTED_DIRECTORY: str = 'rejected'
@@ -380,3 +386,62 @@ def update_asset(
             return _replace_locked(tmp, path)
         finally:
             Path(tmp).unlink(missing_ok=True)
+
+
+def _is_newer_scrape(path: Path, scraped_at: datetime) -> bool:
+    '''Whether *path* holds a scrape from after *scraped_at*. A time in
+    the future comes from a wrong clock and does not count.'''
+    data: Any | None = _content_or_none(path)
+    if not isinstance(data, dict):
+        return False
+    existing: datetime | None = parse_scraped_at(
+        data.get('scraped_timestamp'),
+    )
+    return (
+        existing is not None
+        and scraped_at < existing <= datetime.now(UTC) + CLOCK_MARGIN
+    )
+
+
+def _mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
+def install_scrape(
+    path: Path, data: dict[str, Any],
+) -> FileIdentity | None:
+    '''Write a new scrape like :func:`install_asset`, unless *path* or
+    its copy in ``uploaded/`` is a newer scrape of the same target.
+
+    :param data: the record, with a valid ``scraped_timestamp``.
+    :returns: the identity of the written file, or ``None`` if a newer
+        scrape was kept.
+    '''
+    scraped_at: datetime | None = parse_scraped_at(
+        data.get('scraped_timestamp'),
+    )
+    if scraped_at is None:
+        raise ValueError(f'Scrape has no valid time: {path}')
+    uploaded: Path = _asset_root(path) / UPLOADED_DIRECTORY / path.name
+    tmp: str = _write_temp(path, brotli_encode(data))
+    try:
+        with asset_lock(path):
+            if (
+                _is_newer_scrape(path, scraped_at)
+                or _is_newer_scrape(uploaded, scraped_at)
+            ):
+                return None
+            # The uploader and the cleanup keep the copy with the later
+            # mtime, so make that this one, whatever the clock says.
+            mtime_ns: int = max(
+                time.time_ns(),
+                _mtime_ns(path) + _MTIME_STEP_NS,
+                _mtime_ns(uploaded) + _MTIME_STEP_NS,
+            )
+            os.utime(tmp, ns=(mtime_ns, mtime_ns))
+            return _replace_locked(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)

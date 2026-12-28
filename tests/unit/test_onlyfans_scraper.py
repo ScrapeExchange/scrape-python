@@ -41,6 +41,11 @@ from tools.of_creator_scrape import (
     save_creator,
     scrape_creators,
 )
+from tests.unit._fake_freshness import (
+    fake_freshness,
+    published,
+    version_of,
+)
 
 
 def settings(**overrides: Any) -> OnlyFansScraperSettings:
@@ -459,6 +464,36 @@ class TestOnlyFansLimiter(unittest.IsolatedAsyncioTestCase):
 
 
 class TestOnlyFansBatch(unittest.IsolatedAsyncioTestCase):
+    async def test_scrape_time_is_published(self) -> None:
+        redis: Any = fake_freshness(self)
+
+        @asynccontextmanager
+        async def browser(*args: Any) -> AsyncIterator[object]:
+            yield object()
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            'tools.of_creator_scrape.anonymous_browser', browser,
+        ), patch('tools.of_creator_scrape.fetch_profile', AsyncMock(
+            return_value=extract_profile(public_profile(), 'example'),
+        )):
+            config: OnlyFansScraperSettings = settings(
+                creator_data_directory=directory,
+            )
+            config.redis_dsn = 'redis://localhost'
+            with patch(
+                'tools.of_creator_scrape.OnlyFansRateLimiter',
+                return_value=AsyncMock(),
+            ):
+                self.assertEqual(
+                    await scrape_creators(['example'], config), 0,
+                )
+            record: dict[str, Any] = await AssetFileManagement(
+                directory,
+            ).read_file('onlyfans-creatorid-123.json.br')
+        self.assertEqual(await published(redis), {
+            'fresh:1:onlyfans:creator:123': version_of(record),
+        })
+
     async def test_all_proxies_are_used_and_failures_do_not_write_files(
         self,
     ) -> None:

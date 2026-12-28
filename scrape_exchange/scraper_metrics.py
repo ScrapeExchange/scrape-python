@@ -340,6 +340,19 @@ METRIC_FILES_PENDING_UPLOAD: Gauge = Gauge(
 )
 
 # ---------------------------------------------------------------------------
+# oldest_pending_file_age_seconds
+#   How long the oldest of these files has been waiting; 0 without files.
+#   A value of more than a few hours means that uploads fall behind.
+# ---------------------------------------------------------------------------
+METRIC_OLDEST_PENDING_FILE_AGE: Gauge = Gauge(
+    'oldest_pending_file_age_seconds',
+    'Age of the oldest file waiting to upload; from a random sample of '
+    '10,000 files if there are more, so a few old files can be missed',
+    ['platform', 'scraper', 'entity', 'worker_id'],
+    multiprocess_mode='livemostrecent',
+)
+
+# ---------------------------------------------------------------------------
 # worker_sleep_seconds
 #   Seconds the worker is sleeping before its next processing round.
 #   Set to 0 when active.
@@ -615,6 +628,39 @@ METRIC_FILES_WITHOUT_STABLE_ID: Counter = Counter(
     'files_without_stable_id_total',
     'Files named by username because the scrape had no account ID',
     ['platform', 'scraper', 'entity'],
+)
+
+# ---------------------------------------------------------------------------
+# freshness_publications_total
+#   Incremented when a scraper records the time of a saved scrape for the
+#   other hosts. ``outcome`` is ``published``, ``not_newer`` (a newer scrape
+#   was already recorded), ``future`` (the scrape time is ahead of the
+#   server's clock), ``clock`` (this host's clock is wrong), ``error`` or
+#   ``skipped`` (shortly after the server did not answer).
+# freshness_checks_total
+#   Incremented for each channel or creator file that is prepared for
+#   upload. ``outcome`` is ``recent`` (scraped within the hour, so not
+#   looked up), ``current``, ``unknown`` (no usable answer), ``no_id``,
+#   ``no_timestamp``, ``superseded`` (log mode, still uploaded),
+#   ``deleted`` or ``delete_failed``.
+# freshness_lookup_failures_total
+#   Incremented when the uploader cannot use the recorded time. ``reason``
+#   is ``timeout``, ``error``, ``malformed``, ``clock`` or ``skipped``.
+# ---------------------------------------------------------------------------
+METRIC_FRESHNESS_CHECKS: Counter = Counter(
+    'freshness_checks_total',
+    'Files checked for a newer scrape on another host before upload',
+    ['platform', 'entity', 'variant', 'outcome'],
+)
+METRIC_FRESHNESS_PUBLICATIONS: Counter = Counter(
+    'freshness_publications_total',
+    'Attempts to record the time of a saved scrape for other hosts',
+    ['platform', 'entity', 'variant', 'outcome'],
+)
+METRIC_FRESHNESS_LOOKUP_FAILURES: Counter = Counter(
+    'freshness_lookup_failures_total',
+    'Lookups of the newest scrape time that gave no usable answer',
+    ['platform', 'entity', 'reason'],
 )
 
 # ---------------------------------------------------------------------------

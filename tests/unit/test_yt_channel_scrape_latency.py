@@ -45,7 +45,7 @@ class TestDoScrapeChannelToDiskLatency(
             return scenario == 'no_content'
 
         async def stub_persist(
-            fm: Any, channel: Any, channel_handle: str,
+            fm: Any, channel: Any, channel_handle: str, **kwargs: Any,
         ) -> bool:
             return scenario != 'persist_failed'
 
@@ -118,7 +118,7 @@ class TestDoScrapeChannelToDiskLatency(
             return True, 'http://1.2.3.4:8080'
 
         async def stub_persist(
-            fm: Any, channel: Any, channel_handle: str,
+            fm: Any, channel: Any, channel_handle: str, **kwargs: Any,
         ) -> bool:
             return True
 
