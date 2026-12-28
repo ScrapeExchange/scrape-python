@@ -43,8 +43,10 @@ _CHANNEL_ID: re.Pattern[str] = re.compile(
 # A single ``MGETMETA`` carries at most this many IDs.
 MAX_IDS_PER_COMMAND: int = 500
 
-# One attempt may take at most this long.
-LOOKUP_TIMEOUT_SECONDS: float = 2.0
+# One attempt may take at most this long. The server's disk can stall
+# for several seconds, so a short limit fails lookups that would have
+# been answered.
+LOOKUP_TIMEOUT_SECONDS: float = 15.0
 
 # Delays before the second, third and fourth attempt after an error
 # reply. Without a reply, ``ReconnectBackoff`` sets the delay.
@@ -136,7 +138,7 @@ class RedisChannelStateReader(ChannelStateReader):
 class ServerChannelStateReader(ChannelStateReader):
     '''Reads channel state from ``channel-server`` with ``MGETMETA``.
 
-    Each attempt has a 2 s timeout; a timeout, a connection error or
+    Each attempt has a 15 s timeout; a timeout, a connection error or
     an ``-ERR`` reply is retried three times with back-off, then
     :class:`ChannelStateUnavailable` is raised with the cause
     chained.

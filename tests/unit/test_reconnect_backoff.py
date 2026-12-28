@@ -201,6 +201,26 @@ class TestStateReader(ClockTestCase):
         await reader.lookup([CHANNEL_ID], ('state',))
         self.assertEqual(len(self.waits), 2)
 
+    async def test_a_stalled_disk_does_not_fail_a_lookup(self) -> None:
+        # The server's disk can stall for about 9 seconds.
+        limits: list[float] = []
+        real: Any = asyncio.wait_for
+
+        async def wait_for(call: Any, timeout: float) -> Any:
+            limits.append(timeout)
+            return await real(call, timeout)
+
+        client: mock.AsyncMock = mock.AsyncMock()
+        client.execute_command.return_value = [['x']]
+        with mock.patch(
+            'scrape_exchange.channel_state_reader.asyncio.wait_for',
+            wait_for,
+        ):
+            await ServerChannelStateReader(client).lookup(
+                [CHANNEL_ID], ('state',),
+            )
+        self.assertGreater(limits[0], 9)
+
     async def test_lookup_gives_up(self) -> None:
         client: mock.AsyncMock = mock.AsyncMock()
         client.execute_command.side_effect = DOWN
