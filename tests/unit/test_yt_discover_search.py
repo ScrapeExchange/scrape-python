@@ -13,6 +13,9 @@ import httpx2  # word-source fetches migrated to httpx2
 from innertube.errors import RequestError as InnerTubeRequestError
 from innertube.errors import ResponseError as InnerTubeResponseError
 
+from scrape_exchange.backlog_channel_queue import ChannelServerUnavailable
+from scrape_exchange.channel_scrape_queue import RedisChannelScrapeQueue
+from tools import yt_discover_search
 from tools.yt_discover_search import (
     DiscoverSearchSettings,
     DiscoveredChannel,
@@ -1774,6 +1777,75 @@ class TestEnqueueDiscoveredChannels(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(counts['no_channel_id'], 2)
         self.queue.enqueue_new.assert_not_awaited()
+
+
+class TestQueueBackend(unittest.IsolatedAsyncioTestCase):
+    '''Discovered channels go to the queue the channel scraper reads.'''
+
+    async def _build(self, env: dict[str, str]) -> tuple:
+        settings: mock.Mock = mock.Mock(redis_dsn='redis://localhost/0')
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch(
+                'tools.yt_discover_search.redis_from_url',
+                return_value=mock.AsyncMock(),
+            ),
+        ):
+            return await yt_discover_search._build_queue_backends(settings)
+
+    async def test_channel_server(self) -> None:
+        server: mock.AsyncMock = mock.AsyncMock()
+        server.execute_command.return_value = 'enqueued'
+        with mock.patch(
+            'scrape_exchange.channel_state_reader.redis_from_url',
+            return_value=server,
+        ):
+            _, queue, redis = await self._build({
+                'CHANNEL_QUEUE_BACKEND': 'server',
+                'CHANNEL_SERVER_DSN': 'redis://localhost:6391/0',
+            })
+        channel_id: str = 'UC' + 'a' * 21 + 'A'
+        result: str = await queue.enqueue_new(
+            channel_id, source='discovered_popular',
+        )
+        self.assertEqual(result, 'enqueued')
+        server.execute_command.assert_awaited_once_with(
+            'CHANNEL.ENQUEUE', channel_id, 'new',
+            'discovered_popular', '0', '0',
+        )
+        redis.hset.assert_not_called()
+
+    async def test_server_failure_skips_the_channel(self) -> None:
+        queue: mock.AsyncMock = mock.AsyncMock()
+        queue.enqueue_new.side_effect = [
+            ChannelServerUnavailable('down'), 'enqueued',
+        ]
+        creator_map: mock.AsyncMock = mock.AsyncMock()
+        creator_map.get.return_value = None
+        channels: list[mock.Mock] = [
+            mock.Mock(
+                channel_id='UC' + letter * 21 + 'A', subscriber_count=None,
+            )
+            for letter in 'ab'
+        ]
+        with (
+            mock.patch(
+                'tools.yt_discover_search._channel_exists_on_exchange',
+                new=mock.AsyncMock(return_value=False),
+            ),
+            self.assertLogs(yt_discover_search._LOGGER, 'WARNING'),
+        ):
+            await enqueue_discovered_channels(
+                channels, creator_map=creator_map, queue=queue,
+                http_client=None, exchange_url='', source='test',
+                min_subscribers=0,
+            )
+        self.assertEqual(queue.enqueue_new.await_count, 2)
+
+    async def test_redis(self) -> None:
+        queue: object
+        _, queue, _ = await self._build({'CHANNEL_QUEUE_BACKEND': 'redis'})
+        self.assertIsInstance(queue, RedisChannelScrapeQueue)
 
 
 if __name__ == '__main__':

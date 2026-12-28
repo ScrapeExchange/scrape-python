@@ -129,6 +129,10 @@ Settings, on every scraper and tool that touches channel state:
 `CHANNEL_PRIORITY_QUEUES` everywhere: the client uses it to pick tiers and
 the server must be started with as many tiers (`CHANNEL_TIERS`, default 5).
 
+When the server does not answer, a scraper waits before it tries again: 1
+second at first, doubling to at most 32 seconds. The first answer resets
+the wait.
+
 Run it on one host, with the same compose profile as the video store:
 
 ```sh

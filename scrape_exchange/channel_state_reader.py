@@ -22,8 +22,11 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 import redis.asyncio as aioredis
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 
 from .channel_scrape_queue import KEY_PREFIX, ChannelScrapeQueueSettings
+from .reconnect_backoff import MAX_WAIT_SECONDS, ReconnectBackoff
 from .redis_client import redis_from_url
 
 
@@ -43,7 +46,8 @@ MAX_IDS_PER_COMMAND: int = 500
 # One attempt may take at most this long.
 LOOKUP_TIMEOUT_SECONDS: float = 2.0
 
-# Delays before the second, third and fourth attempt.
+# Delays before the second, third and fourth attempt after an error
+# reply. Without a reply, ``ReconnectBackoff`` sets the delay.
 RETRY_DELAYS: tuple[float, ...] = (0.2, 0.4, 0.8)
 
 
@@ -140,6 +144,9 @@ class ServerChannelStateReader(ChannelStateReader):
 
     def __init__(self, client: aioredis.Redis) -> None:
         self._client: aioredis.Redis = client
+        self._backoff: ReconnectBackoff = ReconnectBackoff(
+            'channel-server',
+        )
 
     async def _mgetmeta(
         self,
@@ -149,13 +156,15 @@ class ServerChannelStateReader(ChannelStateReader):
         args: list[Any] = [
             'CHANNEL.MGETMETA', str(len(fields)), *fields, *ids,
         ]
-        delay: float
         last: BaseException | None = None
+        first_started: float | None = None
         attempt: int
         for attempt in range(len(RETRY_DELAYS) + 1):
-            if attempt:
-                delay = RETRY_DELAYS[attempt - 1]
-                await asyncio.sleep(delay)
+            started: float = await self._backoff.wait()
+            if first_started is None:
+                first_started = started
+            elif started - first_started > MAX_WAIT_SECONDS:
+                break
             try:
                 reply: Any = await asyncio.wait_for(
                     self._client.execute_command(*args),
@@ -163,7 +172,16 @@ class ServerChannelStateReader(ChannelStateReader):
                 )
             except Exception as exc:  # noqa: BLE001 - retried below
                 last = exc
+                if isinstance(exc, ResponseError) and not isinstance(
+                    exc, RedisConnectionError,
+                ):
+                    self._backoff.succeeded()
+                    if attempt < len(RETRY_DELAYS):
+                        await asyncio.sleep(RETRY_DELAYS[attempt])
+                else:
+                    self._backoff.failed(started)
                 continue
+            self._backoff.succeeded()
             return list(reply)
         raise ChannelStateUnavailable(
             f'channel state unavailable after '
