@@ -1783,6 +1783,23 @@ class TestFreshnessCheck(PreparedAssetTestCase):
                 uploaded=False,
             )
 
+    async def test_restored_older_copy_does_not_retire_newer_scrape(
+        self,
+    ) -> None:
+        self.settings.freshness_mode = 'log'
+        name: str = 'channel-rss-UCabc.json.br'
+        target = await self.channel(_hours_ago(5), name)
+        uploaded: Path = target.fm.uploaded_dir / name
+        (self.root / name).rename(uploaded)
+        ahead: float = datetime.now(UTC).timestamp() + 60
+        os.utime(uploaded, (ahead, ahead))
+        self.assertTrue(await target.fm.write_scrape(
+            name, _youtube_record('channel') | {
+                'scraped_timestamp': _hours_ago(0.5).isoformat(),
+            },
+        ))
+        self.assertIsNotNone(await self._prepare(target, name))
+
     async def test_two_hosts(self) -> None:
         name: str = 'instagram-creatorid-42.json.br'
         hosts: list[scrape_upload.AssetUploadTarget] = []

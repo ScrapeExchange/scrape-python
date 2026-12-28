@@ -69,7 +69,7 @@ PAUSE_SECONDS: float = 60.0
 MAX_CLOCK_OFFSET: timedelta = CLOCK_MARGIN / 2
 
 _MICROSECOND: timedelta = timedelta(microseconds=1)
-_VERSION: re.Pattern[bytes] = re.compile(rb'[1-9][0-9]{15}')
+_VERSION: re.Pattern[str] = re.compile(r'[1-9][0-9]{15}')
 
 # Stores ARGV[1] itself: Lua would format the number with an exponent.
 _PUBLISH_SCRIPT: str = '''
@@ -93,6 +93,9 @@ end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
 return 'published'
 '''
+_PUBLISH_OUTCOMES: frozenset[str] = frozenset({
+    'clock', 'future', 'not_newer', 'published',
+})
 
 
 def _now() -> datetime:
@@ -147,6 +150,11 @@ def freshness_target(
     return FreshnessTarget(platform, entity, variant, stable_id)
 
 
+def _text(reply: bytes | str) -> str:
+    '''*reply* as text; ``REDIS_DSN`` can ask for decoded replies.'''
+    return reply if isinstance(reply, str) else reply.decode()
+
+
 class _Connection:
     '''The client of one event loop and DSN, and whether to use it.'''
 
@@ -170,7 +178,8 @@ class _Connection:
     async def call(
         self, command: Callable[[Any], Awaitable[Any]],
     ) -> tuple[Any, str | None]:
-        '''The reply to *command*, and why there is none.'''
+        '''The reply to *command*, and why there is none. *command* must
+        also parse the reply, so that a bad one is a failure too.'''
         if _monotonic() < self._paused_until:
             return None, 'skipped'
         try:
@@ -201,7 +210,8 @@ class _Connection:
 
     async def aclose(self) -> None:
         if self._client is not None:
-            await self._client.aclose()
+            # Without this, a client made from a pool leaves it open.
+            await self._client.aclose(close_connection_pool=True)
 
 
 # Async connections belong to the event loop they were opened on.
@@ -233,21 +243,23 @@ class FreshnessIndex:
         one is already recorded.'''
         if self._ttl_seconds == 0:
             return
-        reply: Any
-        failure: str | None
-        reply, failure = await self._connection.call(
-            lambda client: client.eval(
+        async def store(client: Any) -> str:
+            outcome: str = _text(await client.eval(
                 _PUBLISH_SCRIPT, 1, self._key(target),
                 str(to_version(scraped_at)),
                 CLOCK_MARGIN // _MICROSECOND,
                 self._ttl_seconds,
                 to_version(_now()),
                 MAX_CLOCK_OFFSET // _MICROSECOND,
-            ),
-        )
-        if failure is None:
-            outcome: str = reply.decode()
-        else:
+            ))
+            if outcome not in _PUBLISH_OUTCOMES:
+                raise ValueError(f'Unexpected reply: {outcome!r}')
+            return outcome
+
+        outcome: str | None
+        failure: str | None
+        outcome, failure = await self._connection.call(store)
+        if failure is not None:
             outcome = 'skipped' if failure == 'skipped' else 'error'
         METRIC_FRESHNESS_PUBLICATIONS.labels(
             platform=target.platform, entity=target.entity,
@@ -257,21 +269,23 @@ class FreshnessIndex:
     async def lookup(self, target: FreshnessTarget) -> int | None:
         '''The version of the newest saved scrape of *target*, or
         ``None`` if that is not known.'''
-        async def read(client: Any) -> Any:
+        async def read(client: Any) -> tuple[int | None, str | None]:
             pipe: Any = client.pipeline(transaction=False)
             pipe.get(self._key(target))
             pipe.time()
-            return await pipe.execute()
-
-        reply: Any
-        failure: str | None
-        reply, failure = await self._connection.call(read)
-        version: int | None = None
-        if failure is None:
-            value: bytes | None
+            value: bytes | str | None
             time: tuple[int, int]
-            value, time = reply
-            version, failure = self._check(value, time)
+            value, time = await pipe.execute()
+            return self._check(
+                None if value is None else _text(value), time,
+            )
+
+        checked: tuple[int | None, str | None] | None
+        failure: str | None
+        checked, failure = await self._connection.call(read)
+        version: int | None = None
+        if checked is not None:
+            version, failure = checked
         if failure is not None:
             METRIC_FRESHNESS_LOOKUP_FAILURES.labels(
                 platform=target.platform, entity=target.entity,
@@ -281,7 +295,7 @@ class FreshnessIndex:
 
     @staticmethod
     def _check(
-        value: bytes | None, time: tuple[int, int],
+        value: str | None, time: tuple[int, int],
     ) -> tuple[int | None, str | None]:
         now: int = time[0] * 1_000_000 + time[1]
         offset: int = abs(to_version(_now()) - now)

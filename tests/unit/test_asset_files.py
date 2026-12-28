@@ -7,6 +7,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -338,26 +339,38 @@ class TestInstallScrape(AssetFilesTestCase):
         self.assertFalse(self.path.exists())
         self.assert_no_temp_files()
 
-    def test_mtime_follows_install_order(self) -> None:
-        # The newer scrape writes its temp file, then waits while an
-        # older one is installed and uploaded.
+    def test_mtime_is_later_than_what_it_replaces(self) -> None:
+        # Of two copies, the uploader and the cleanup keep the one with
+        # the later mtime; a tie goes to the uploaded copy.
+        ahead: int = time.time_ns() + 3600 * 10**9
+        existing: Path
+        for existing in (self.path, self.uploaded):
+            with self.subTest(existing=existing):
+                install_asset(existing, self.record(2), mtime_ns=ahead)
+                identity: FileIdentity | None = install_scrape(
+                    self.path, self.record(1),
+                )
+                assert identity is not None
+                self.assertGreater(identity.mtime_ns, ahead)
+                self.path.unlink()
+                self.uploaded.unlink(missing_ok=True)
+
+    def test_mtime_is_set_when_installed(self) -> None:
+        # A temp file that waited for the lock.
         write_temp: Any = asset_files._write_temp
 
-        def overtaken(*args: Any, **kwargs: Any) -> str:
+        def waited(*args: Any, **kwargs: Any) -> str:
             tmp: str = write_temp(*args, **kwargs)
             os.utime(tmp, (1000, 1000))
-            self.uploaded.write_bytes(brotli.compress(
-                orjson.dumps(self.record(2)),
-            ))
             return tmp
 
-        with patch.object(asset_files, '_write_temp', overtaken):
-            self.assertIsNotNone(
-                install_scrape(self.path, self.record(1)),
+        before: int = time.time_ns()
+        with patch.object(asset_files, '_write_temp', waited):
+            identity: FileIdentity | None = install_scrape(
+                self.path, self.record(1),
             )
-        self.assertGreaterEqual(
-            self.path.stat().st_mtime_ns, self.uploaded.stat().st_mtime_ns,
-        )
+        assert identity is not None
+        self.assertGreaterEqual(identity.mtime_ns, before)
 
 
 if __name__ == '__main__':

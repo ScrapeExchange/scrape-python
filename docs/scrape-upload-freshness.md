@@ -151,7 +151,7 @@ Store the submitted IDs, their order and the identity of every file, including m
 
 ## Existing behavior that stays
 
-- **Local ranking.** `is_superseded` and the cleanup after a write keep comparing mtimes and ranking `video-dlp` above `video-min`.
+- **Local ranking.** `is_superseded` and the cleanup after a write keep comparing mtimes and ranking `video-dlp` above `video-min`. A newly saved scrape gets a later mtime than the pending and uploaded copies it replaces, even if the clock was set back.
 - **Uploaded YouTube videos.** The uploader retires any pending file whose video ID is already recorded as uploaded, even if the file is a newer scrape. This feature does not change that.
 - **Rejected or purged payloads.** A saved scrape stays the authority even if the API later rejects it. The older file may already be gone, and the asset then waits for its next scrape.
 

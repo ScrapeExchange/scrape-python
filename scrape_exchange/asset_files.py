@@ -27,6 +27,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import zlib
 
 from collections.abc import Callable, Iterator
@@ -71,6 +72,8 @@ MARKER_SUFFIXES: tuple[str, ...] = (
 )
 
 UPLOADED_DIRECTORY: str = 'uploaded'
+# Large enough for file systems that do not store nanoseconds.
+_MTIME_STEP_NS: int = 1_000_000
 # Marker files live outside the upload directory's nonrecursive scans.
 MARKED_DIRECTORY: str = 'marked'
 REJECTED_DIRECTORY: str = 'rejected'
@@ -400,6 +403,13 @@ def _is_newer_scrape(path: Path, scraped_at: datetime) -> bool:
     )
 
 
+def _mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
 def install_scrape(
     path: Path, data: dict[str, Any],
 ) -> FileIdentity | None:
@@ -424,10 +434,14 @@ def install_scrape(
                 or _is_newer_scrape(uploaded, scraped_at)
             ):
                 return None
-            # An older scrape may have been installed and uploaded while
-            # this one waited. Of two copies, the uploader keeps the one
-            # with the later mtime.
-            os.utime(tmp)
+            # The uploader and the cleanup keep the copy with the later
+            # mtime, so make that this one, whatever the clock says.
+            mtime_ns: int = max(
+                time.time_ns(),
+                _mtime_ns(path) + _MTIME_STEP_NS,
+                _mtime_ns(uploaded) + _MTIME_STEP_NS,
+            )
+            os.utime(tmp, ns=(mtime_ns, mtime_ns))
             return _replace_locked(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)

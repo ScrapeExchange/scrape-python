@@ -21,6 +21,7 @@ from scrape_exchange.freshness import (
     freshness_target,
     freshness_variant,
 )
+from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.scrape_time import to_version
 
 COLLATERAL: Path = Path(__file__).parents[1] / 'collateral'
@@ -288,8 +289,10 @@ class TestFreshnessIndex(IndexTestCase):
     async def test_no_index_without_dsn(self) -> None:
         self.assertIsNone(freshness_index(settings(redis_dsn=None), 'test'))
 
-    async def test_run_async_closes_client(self) -> None:
-        client: mock.Mock = mock.Mock(aclose=mock.AsyncMock())
+    async def test_run_async_closes_connections(self) -> None:
+        client: Any = redis_from_url('redis://localhost/0', component='t')
+        disconnect: mock.AsyncMock = mock.AsyncMock()
+        client.connection_pool.disconnect = disconnect
 
         async def body() -> None:
             self.index()._connection.client()
@@ -305,10 +308,41 @@ class TestFreshnessIndex(IndexTestCase):
             self.assertRaisesRegex(RuntimeError, 'boom'),
         ):
             await asyncio.to_thread(run_async, body())
-        client.aclose.assert_awaited_once()
+        disconnect.assert_awaited()
+
+    async def test_decoded_replies(self) -> None:
+        # REDIS_DSN can end in ?decode_responses=true.
+        self.factory.side_effect = lambda *a, **k: (
+            fakeredis.aioredis.FakeRedis(
+                server=self.server, decode_responses=True,
+            )
+        )
+        index: FreshnessIndex = self.index()
+        before: float = self.published('published')
+        await index.publish(CHANNEL, DAY_AGO)
+        self.assertEqual(self.published('published'), before + 1)
+        self.assertEqual(await index.lookup(CHANNEL), to_version(DAY_AGO))
 
 
 class TestFailures(IndexTestCase):
+
+    async def test_unexpected_replies(self) -> None:
+        index: FreshnessIndex = self.index()
+        client: Any = index._connection.client()
+        reply: Any
+        for reply in (None, 5, [b'x'], b'other'):
+            with self.subTest(reply=reply), mock.patch.object(
+                client, 'eval', mock.AsyncMock(return_value=reply),
+            ), mock.patch.object(client, 'pipeline') as pipeline:
+                pipeline.return_value.execute = mock.AsyncMock(
+                    return_value=reply,
+                )
+                published: float = self.published('error')
+                failed: float = self.failures('error')
+                await index.publish(CHANNEL, DAY_AGO)
+                self.assertIsNone(await index.lookup(CHANNEL))
+                self.assertEqual(self.published('error'), published + 1)
+                self.assertEqual(self.failures('error'), failed + 1)
 
     async def test_client_creation_error(self) -> None:
         self.factory.side_effect = ValueError('bad DSN')
@@ -345,7 +379,10 @@ class TestFailures(IndexTestCase):
             self.assertEqual(self.failures('skipped'), skipped + 99)
             self.assertEqual(len(logs.records), 1)
             # Publishing shares the pause.
+            paused: float = self.published('skipped')
             await index.publish(CHANNEL, DAY_AGO)
+            self.factory.side_effect().eval.assert_not_called()
+            self.assertEqual(self.published('skipped'), paused + 1)
             clock[0] += 61
             await asyncio.gather(*(
                 index.lookup(CHANNEL) for _ in range(3)
