@@ -118,6 +118,22 @@ class TestChannelQueue(ClockTestCase):
         await self.queue._execute('CHANNEL.POP')
         self.assertEqual([round(wait) for wait in self.waits], [1, 2, 4])
 
+    async def test_a_stalled_disk_does_not_fail_a_command(self) -> None:
+        # The server's disk can stall for about 9 seconds.
+        limits: list[float] = []
+        real: Any = asyncio.wait_for
+
+        async def wait_for(call: Any, timeout: float) -> Any:
+            limits.append(timeout)
+            return await real(call, timeout)
+
+        with mock.patch(
+            'scrape_exchange.backlog_channel_queue.asyncio.wait_for',
+            wait_for,
+        ):
+            await self.queue._execute('CHANNEL.POP')
+        self.assertGreater(limits[0], 9)
+
     async def test_unanswered_command_counts_as_failure(self) -> None:
         # The server still accepts connections while it is stuck.
         async def hang(*args: Any) -> None:

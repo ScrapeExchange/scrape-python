@@ -52,8 +52,10 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 #: channel whose token will never fit does not log on every save.
 _OVERSIZED_RESUME_WARNED: bool = False
 
-#: One attempt may take at most this long.
-COMMAND_TIMEOUT_SECONDS: float = 2.0
+#: One attempt may take at most this long. The server saves every change
+#: before it answers, and a consumer SSD can stall for several seconds.
+#: Giving up earlier leaves finished work to be done again.
+COMMAND_TIMEOUT_SECONDS: float = 15.0
 
 #: Delays before the second, third and fourth attempt of a read or of
 #: a retry-safe write that the server refused because it is busy.
