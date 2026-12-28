@@ -44,8 +44,9 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import CliPositionalArg, SettingsConfigDict
 
 from scrape_exchange.channel_scrape_queue import (
+    ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
-    RedisChannelScrapeQueue,
+    channel_queue_from_settings,
 )
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_map import CreatorMap, RedisCreatorMap
@@ -1363,7 +1364,7 @@ async def enqueue_discovered_channels(
     channels: Iterable[DiscoveredChannel],
     *,
     creator_map: CreatorMap,
-    queue: RedisChannelScrapeQueue,
+    queue: ChannelScrapeQueue,
     http_client: Any,
     exchange_url: str,
     source: str,
@@ -1443,7 +1444,7 @@ async def _build_queue_backends(
     settings: DiscoverSearchSettings,
 ) -> tuple[
     RedisCreatorMap | None,
-    RedisChannelScrapeQueue | None,
+    ChannelScrapeQueue | None,
     Any,
 ]:
     '''Build the creator_map, channel queue, and Redis client when
@@ -1464,8 +1465,8 @@ async def _build_queue_backends(
     creator_map: RedisCreatorMap = RedisCreatorMap(
         settings.redis_dsn, platform='youtube',
     )
-    queue: RedisChannelScrapeQueue = RedisChannelScrapeQueue(
-        redis, ChannelScrapeQueueSettings(),
+    queue: ChannelScrapeQueue = channel_queue_from_settings(
+        ChannelScrapeQueueSettings(), redis,
     )
     return creator_map, queue, redis
 

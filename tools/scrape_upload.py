@@ -43,6 +43,10 @@ from scrape_exchange.asset_names import (
     CREATOR_NAME_PREFIXES,
 )
 from scrape_exchange.async_scope import run_async
+from scrape_exchange.backlog_channel_queue import (
+    ChannelServerUnavailable,
+    ChannelStoreFull,
+)
 from scrape_exchange.bulk_upload import (
     BulkBatchOutcome,
     BulkUploadState,
@@ -52,9 +56,11 @@ from scrape_exchange.bulk_upload import (
     resume_pending_bulk_uploads,
 )
 from scrape_exchange.channel_scrape_queue import (
+    ChannelScrapeQueue,
     ChannelScrapeQueueSettings,
-    RedisChannelScrapeQueue,
+    channel_queue_from_settings,
 )
+from scrape_exchange.channel_state_reader import is_valid_channel_id
 from scrape_exchange.creator_map import (
     CreatorMap,
     FileCreatorMap,
@@ -874,7 +880,7 @@ class AssetProcessor:
 class YouTubeChannelProcessorState:
     creator_map: CreatorMap
     name_map: NameMap
-    scrape_queue: RedisChannelScrapeQueue | None
+    scrape_queue: ChannelScrapeQueue | None
     exchange_set: RedisExchangeChannelsSet | None
 
 
@@ -912,9 +918,8 @@ class YouTubeChannelProcessor(AssetProcessor):
             creator_map=creator_map,
             name_map=name_map,
             scrape_queue=(
-                RedisChannelScrapeQueue(
-                    redis_client,
-                    ChannelScrapeQueueSettings(),
+                channel_queue_from_settings(
+                    ChannelScrapeQueueSettings(), redis_client,
                 )
                 if redis_client is not None else None
             ),
@@ -978,11 +983,24 @@ class YouTubeChannelProcessor(AssetProcessor):
                 extra={'filename': filename, 'channel_id': content_id},
             )
             return True
-        await state.scrape_queue.force_rescrape(
-            f'i:{content_id}',
-            mode='full',
-            source='scrape_upload_corrupt_channel_file',
-        )
+        if not is_valid_channel_id(content_id):
+            # An old file named after a handle; the queue takes IDs.
+            return False
+        try:
+            await state.scrape_queue.force_rescrape(
+                f'i:{content_id}',
+                mode='full',
+                source='scrape_upload_corrupt_channel_file',
+            )
+        except (ChannelServerUnavailable, ChannelStoreFull) as exc:
+            logging.warning(
+                'Cannot reschedule corrupt channel, keeping the file',
+                exc_info=exc,
+                extra={
+                    'asset_filename': filename, 'channel_id': content_id,
+                },
+            )
+            return True
         await context.fm.delete(
             filename, fail_ok=False, expected=context.identity,
         )

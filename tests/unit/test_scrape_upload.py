@@ -22,6 +22,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import brotli
 import pydantic
 from prometheus_client import REGISTRY
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 
 from scrape_exchange import bulk_upload
 from scrape_exchange import upload as exchange_upload
@@ -3351,6 +3353,97 @@ class TestYouTubeUploadState(unittest.IsolatedAsyncioTestCase):
         ).background_kwargs(context, 'abc')
         await kwargs['on_success']()
         self.assertEqual(queue.marked, ['abc'])
+
+
+class TestCorruptChannelFile(unittest.IsolatedAsyncioTestCase):
+    '''A corrupt channel file is scraped again, through the queue the
+    channel scraper reads.'''
+
+    CHANNEL_ID: str = 'UC' + 'a' * 21 + 'A'
+
+    async def _handle(
+        self, server: AsyncMock, content_id: str = CHANNEL_ID,
+    ) -> tuple[bool, Path]:
+        tmp: tempfile.TemporaryDirectory = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fm: AssetFileManagement = AssetFileManagement(tmp.name)
+        path: Path = Path(tmp.name) / f'channel-{content_id}.json.br'
+        path.write_bytes(b'not brotli')
+        processor: scrape_upload.YouTubeChannelProcessor = (
+            scrape_upload.YouTubeChannelProcessor()
+        )
+        with (
+            patch.dict(os.environ, {
+                'CHANNEL_QUEUE_BACKEND': 'server',
+                'CHANNEL_SERVER_DSN': 'redis://localhost:6391/0',
+            }),
+            patch(
+                'scrape_exchange.channel_state_reader.redis_from_url',
+                return_value=server,
+            ),
+            patch(
+                'scrape_exchange.creator_map.redis_from_url',
+                return_value=AsyncMock(),
+            ),
+            patch(
+                'scrape_exchange.name_map.redis_from_url',
+                return_value=AsyncMock(),
+            ),
+        ):
+            state: Any = await processor.setup(
+                settings=SimpleNamespace(redis_dsn='redis://localhost/0'),
+                client=None, fm=fm, descriptor=None,
+            )
+        handled: bool = await processor.handle_brotli_error(
+            filename=path.name,
+            content_id=content_id,
+            context=SimpleNamespace(state=state, fm=fm, identity=None),
+            exc=brotli.error(),
+        )
+        return handled, path
+
+    async def test_rescrape_goes_to_channel_server(self) -> None:
+        server: AsyncMock = AsyncMock()
+        handled: bool
+        path: Path
+        handled, path = await self._handle(server)
+        self.assertTrue(handled)
+        server.execute_command.assert_awaited_once_with(
+            'CHANNEL.FORCE', self.CHANNEL_ID, 'full',
+            'scrape_upload_corrupt_channel_file',
+        )
+        self.assertFalse(path.exists())
+
+    async def test_file_is_kept_when_server_fails(self) -> None:
+        # An exception would end the upload of the whole batch.
+        error: Exception
+        for error in (
+            RedisConnectionError('down'),
+            ResponseError('BUSY store full'),
+        ):
+            with (
+                self.subTest(error=error),
+                patch(
+                    'scrape_exchange.backlog_channel_queue.RETRY_DELAYS',
+                    (),
+                ),
+                self.assertLogs(level='WARNING'),
+            ):
+                server: AsyncMock = AsyncMock()
+                server.execute_command.side_effect = error
+                handled: bool
+                path: Path
+                handled, path = await self._handle(server)
+                # Handled: not marked invalid, so it is tried again.
+                self.assertTrue(handled)
+                self.assertTrue(path.exists())
+
+    async def test_file_named_after_handle_is_marked_invalid(self) -> None:
+        server: AsyncMock = AsyncMock()
+        handled: bool
+        handled, _ = await self._handle(server, 'some-handle')
+        self.assertFalse(handled)
+        server.execute_command.assert_not_awaited()
 
 
 if __name__ == '__main__':
