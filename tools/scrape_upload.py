@@ -782,6 +782,22 @@ class PreparedAsset:
     scraped_at: datetime | None
 
 
+class AssetLookupError(RuntimeError):
+    '''A lookup needed to prepare files failed; retry them later.'''
+
+
+@dataclass(frozen=True)
+class LoadedAsset:
+    '''One file that has been read, but not yet checked or converted.'''
+
+    filename: str
+    content_id: str
+    # The decoded JSON; an object in every valid file.
+    data: Any
+    # Holds the identity of the version that was read.
+    context: AssetProcessingContext
+
+
 class AssetProcessor:
     async def setup(
         self,
@@ -1729,13 +1745,32 @@ async def prepare_asset_line(
         descriptor=descriptor,
         state=state,
     )
+
+    async def prepare() -> PreparedAsset | None:
+        loaded: LoadedAsset | None = await _load_file(
+            filename, content_id, context, active_processor,
+        )
+        if loaded is None:
+            return None
+        return await _finish_file(loaded, active_processor, validator)
+
+    return await _guard_file_changes(
+        prepare(), filename, content_id, descriptor,
+    )
+
+
+async def _guard_file_changes[T](
+    work: Awaitable[T], filename: str, content_id: str,
+    descriptor: AssetDescriptor,
+) -> T | None:
+    '''The result of *work* on one file, or ``None`` if the file was
+    replaced or removed meanwhile; a later pass picks up a new
+    version.'''
     log_extra: dict[str, Any] = {
         'filename': filename, 'content_id': content_id,
     }
     try:
-        return await _prepare_file(
-            filename, content_id, context, active_processor, validator,
-        )
+        return await work
     except FileReplacedError:
         METRIC_ASSET_FILE_CONFLICTS.labels(
             platform=descriptor.platform, entity=descriptor.entity,
@@ -1889,20 +1924,19 @@ def _payload_content_id(
     return content_id_from_filename(filename, descriptor)
 
 
-async def _prepare_file(
+async def _load_file(
     filename: str,
     content_id: str,
     context: AssetProcessingContext,
     active_processor: AssetProcessor,
-    validator: SchemaValidator,
-) -> PreparedAsset | None:
-    ''':func:`prepare_asset_line`, for a file that does not change.
+) -> LoadedAsset | None:
+    '''Read and decode one file. Returns ``None`` if there is nothing to
+    upload or the file cannot be read.
 
     :raises FileReplacedError: if the file was replaced meanwhile.
     :raises FileNotFoundError: if the file is gone.
     '''
     fm: AssetFileManagement = context.fm
-    descriptor: AssetDescriptor = context.descriptor
     try:
         probed: FileIdentity
         superseded: bool
@@ -1945,10 +1979,32 @@ async def _prepare_file(
             },
         )
         return None
+    return LoadedAsset(
+        filename=filename, content_id=content_id, data=data,
+        context=context,
+    )
 
+
+async def _finish_file(
+    loaded: LoadedAsset,
+    active_processor: AssetProcessor,
+    validator: SchemaValidator,
+) -> PreparedAsset | None:
+    '''Check, convert and validate a file that :func:`_load_file` read.
+
+    :raises FileReplacedError: if the file was replaced meanwhile.
+    :raises FileNotFoundError: if the file is gone.
+    '''
+    filename: str = loaded.filename
+    content_id: str = loaded.content_id
+    data: Any = loaded.data
+    context: AssetProcessingContext = loaded.context
+    identity: FileIdentity = context.identity
+    fm: AssetFileManagement = context.fm
+    descriptor: AssetDescriptor = context.descriptor
     scraped_at: datetime | None = _take_scraped_at(data, descriptor)
     if await _skip_superseded(
-        filename, data, scraped_at, context, snapshot.identity,
+        filename, data, scraped_at, context, identity,
     ):
         return None
     try:
@@ -1970,6 +2026,12 @@ async def _prepare_file(
         METRIC_VIDEO_UPLOAD_AGE.labels(outcome='deferred').inc()
         _LOGGER.warning(
             'Keeping old video for retry after age-policy failure',
+            extra={'asset_filename': filename, 'error': repr(exc)},
+        )
+        return None
+    except AssetLookupError as exc:
+        _LOGGER.warning(
+            'Keeping asset file for retry after a failed lookup',
             extra={'asset_filename': filename, 'error': repr(exc)},
         )
         return None
@@ -2002,7 +2064,7 @@ async def _prepare_file(
             'entity': descriptor.entity,
             'content_id': content_id,
         },
-        identity=snapshot.identity,
+        identity=identity,
     ):
         return None
 
@@ -2013,7 +2075,7 @@ async def _prepare_file(
         filename=filename,
         line=ndjson_line(record),
         record=record,
-        identity=snapshot.identity,
+        identity=identity,
         scraped_at=scraped_at,
     )
 

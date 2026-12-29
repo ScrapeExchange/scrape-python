@@ -1302,6 +1302,63 @@ class TestPreparedAsset(PreparedAssetTestCase):
                 )
                 queue.schedule_if_absent.assert_not_called()
 
+    async def test_file_replaced_between_load_and_finish_is_kept(
+        self,
+    ) -> None:
+        target = self._youtube_target('video')
+        name: str = 'video-min-dQw4w9WgXcQ.json.br'
+        path: Path = self.root / name
+        processor: scrape_upload.AssetProcessor = (
+            scrape_upload.YouTubeVideoProcessor()
+        )
+        await target.fm.write_file(
+            name, _youtube_record('video') | {'thumbnails': {}},
+        )
+        context = scrape_upload.AssetProcessingContext(
+            settings=self.settings, client=object(), fm=target.fm,
+            descriptor=target.descriptor, state=target.state,
+        )
+        loaded = await scrape_upload._load_file(
+            name, 'dQw4w9WgXcQ', context, processor,
+        )
+        self.assertIsNotNone(loaded)
+        install_asset(path, {'new': 'version'})
+        before: float = _conflicts('prepare')
+        prepared = await scrape_upload._guard_file_changes(
+            scrape_upload._finish_file(
+                loaded, processor, target.validator,
+            ),
+            name, 'dQw4w9WgXcQ', target.descriptor,
+        )
+        self.assertIsNone(prepared)
+        self.assertEqual(_conflicts('prepare') - before, 1)
+        self.assertEqual(
+            json.loads(brotli.decompress(path.read_bytes())),
+            {'new': 'version'},
+        )
+        self.assertEqual(os.listdir(self.root / 'marked'), [])
+
+    async def test_lookup_error_keeps_file(self) -> None:
+        class FailingProcessor(scrape_upload.AssetProcessor):
+            async def prepare_record(
+                self, data: dict[str, Any], **kwargs: Any,
+            ) -> dict[str, Any] | None:
+                raise scrape_upload.AssetLookupError('no server')
+
+        target = self._target('instagram', 'creator')
+        name: str = 'instagram-creatorid-42.json.br'
+        await target.fm.write_file(name, _instagram_record())
+        with self.assertLogs(level='WARNING') as logs:
+            prepared = await scrape_upload.prepare_asset_line(
+                name, fm=target.fm, descriptor=target.descriptor,
+                validator=target.validator, settings=self.settings,
+                client=object(), processor=FailingProcessor(),
+            )
+        self.assertIsNone(prepared)
+        self.assertEqual(len(logs.records), 1)
+        self.assertTrue((self.root / name).exists())
+        self.assertEqual(os.listdir(self.root / 'marked'), [])
+
     async def test_file_replaced_during_preparation_is_kept(self) -> None:
         name: str = 'video-min-dQw4w9WgXcQ.json.br'
         path: Path = self.root / name
