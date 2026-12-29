@@ -799,6 +799,11 @@ class LoadedAsset:
 
 
 class AssetProcessor:
+    # Prepare all files a batch still needs in one round instead of
+    # scrape_upload_concurrency files, so that one prefetch_records call
+    # covers them.
+    whole_batch_rounds: bool = False
+
     async def setup(
         self,
         *,
@@ -837,6 +842,20 @@ class AssetProcessor:
         all of them in one call. The default does nothing.'''
         del filenames
         del upcoming
+        del context
+
+    async def prefetch_records(
+        self,
+        records: list[Any],
+        context: AssetProcessingContext,
+    ) -> None:
+        '''Called with the decoded contents of a round of files before
+        they are converted, if ``whole_batch_rounds`` is set. The default
+        does nothing.
+
+        :raises AssetLookupError: to retry the whole round later.
+        '''
+        del records
         del context
 
     async def handle_brotli_error(
@@ -1061,9 +1080,15 @@ class YouTubeVideoProcessorState:
     # lookup (see YouTubeVideoProcessor.prefetch); each answer is used
     # once. Replaced on every prefetch, so it never outgrows a window.
     uploaded_cache: dict[str, bool] = field(default_factory=dict)
+    # Channel names of the round being prepared, by channel id; None for
+    # a channel that is not in the creator map. Replaced every round
+    # (see YouTubeVideoProcessor.prefetch_records).
+    handle_cache: dict[str, str | None] = field(default_factory=dict)
 
 
 class YouTubeVideoProcessor(AssetProcessor):
+    whole_batch_rounds: bool = True
+
     async def setup(
         self,
         *,
@@ -1117,9 +1142,16 @@ class YouTubeVideoProcessor(AssetProcessor):
                 return fallback_handle(video.channel_handle)
             except ValueError:
                 return None
-        cached: str | None = await state.creator_map.get(
-            video.channel_id,
-        )
+        cached: str | None
+        if video.channel_id in state.handle_cache:
+            cached = state.handle_cache[video.channel_id]
+        else:
+            try:
+                cached = await state.creator_map.get(video.channel_id)
+            except Exception as exc:
+                raise AssetLookupError(
+                    'Channel name lookup failed',
+                ) from exc
         if cached:
             return cached
         try:
@@ -1144,7 +1176,24 @@ class YouTubeVideoProcessor(AssetProcessor):
                 )
             except ValueError:
                 return None
-        await state.creator_map.put(video.channel_id, handle)
+            # Another video of this channel may have got its real name
+            # meanwhile; do not replace that with a fallback.
+            cached = state.handle_cache.get(video.channel_id)
+            if cached:
+                return cached
+        if video.channel_id in state.handle_cache:
+            state.handle_cache[video.channel_id] = handle
+        try:
+            await state.creator_map.put(video.channel_id, handle)
+        except Exception as exc:  # noqa: BLE001 - the name is known
+            logging.warning(
+                'Storing channel name failed; uploading anyway',
+                extra={
+                    'video_id': video.video_id,
+                    'channel_id': video.channel_id,
+                    'error': repr(exc),
+                },
+            )
         return handle
 
     async def prepare_record(
@@ -1290,6 +1339,34 @@ class YouTubeVideoProcessor(AssetProcessor):
         state.uploaded_cache.update(
             {video_id: bool(answers.get(video_id)) for video_id in ids},
         )
+
+    async def prefetch_records(
+        self,
+        records: list[Any],
+        context: AssetProcessingContext,
+    ) -> None:
+        '''Look up the channel names of all *records* in one call.'''
+        state: YouTubeVideoProcessorState = context.state
+        state.handle_cache.clear()
+        channel_ids: dict[str, None] = {}
+        record: Any
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            channel_id: Any = record.get('channel_id')
+            if channel_id and isinstance(channel_id, str):
+                channel_ids[channel_id] = None
+        if not channel_ids:
+            return
+        try:
+            state.handle_cache.update(
+                await state.creator_map.get_many(list(channel_ids)),
+            )
+        except Exception as exc:
+            # The files are prepared again later; their upload state may
+            # have changed by then.
+            state.uploaded_cache.clear()
+            raise AssetLookupError('Channel name lookup failed') from exc
 
     async def _is_uploaded(
         self,

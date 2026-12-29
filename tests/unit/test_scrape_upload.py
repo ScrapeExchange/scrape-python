@@ -3338,6 +3338,183 @@ class TestYouTubeUploadState(unittest.IsolatedAsyncioTestCase):
             metric.labels(op='lookup')._value.get() - before, 1,
         )
 
+    def _name_context(
+        self, names: dict[str, str | None] | None = None,
+    ) -> tuple[Any, Any]:
+        '''A context and its creator map, whose get_many answers from
+        *names*.'''
+        creator_map: Any = SimpleNamespace(
+            get=AsyncMock(return_value=None),
+            get_many=AsyncMock(side_effect=lambda ids: {
+                i: (names or {}).get(i) for i in ids
+            }),
+            put=AsyncMock(),
+        )
+        state = scrape_upload.YouTubeVideoProcessorState(
+            creator_map=creator_map, scrape_queue=None,
+        )
+        return self._context(state, object()), creator_map
+
+    @staticmethod
+    def _video(channel_id: str, handle: str | None = None) -> YouTubeVideo:
+        video: YouTubeVideo = YouTubeVideo(video_id='dQw4w9WgXcQ')
+        video.channel_id = channel_id
+        video.channel_handle = handle
+        return video
+
+    async def test_names_fetched_once_for_all_records(self) -> None:
+        context, creator_map = self._name_context(
+            {'UCa': 'alice', 'UCb': 'bob'},
+        )
+        processor = scrape_upload.YouTubeVideoProcessor()
+        await processor.prefetch_records(
+            [
+                {'channel_id': 'UCa'}, {'channel_id': 'UCb'},
+                {'channel_id': 'UCa'}, {'video_id': 'x'},
+                {'channel_id': ''}, {'channel_id': 5}, ['UCc'],
+            ],
+            context,
+        )
+        creator_map.get_many.assert_awaited_once_with(['UCa', 'UCb'])
+        self.assertEqual(
+            [
+                await processor._resolve_handle(
+                    self._video(channel_id), context.state,
+                )
+                for channel_id in ('UCa', 'UCb')
+            ],
+            ['alice', 'bob'],
+        )
+        creator_map.get.assert_not_awaited()
+
+    async def test_no_lookup_without_channel_ids(self) -> None:
+        context, creator_map = self._name_context()
+        await scrape_upload.YouTubeVideoProcessor().prefetch_records(
+            [{'video_id': 'x'}, []], context,
+        )
+        creator_map.get_many.assert_not_awaited()
+
+    async def test_missing_name_resolved_once(self) -> None:
+        context, creator_map = self._name_context()
+        processor = scrape_upload.YouTubeVideoProcessor()
+        await processor.prefetch_records([{'channel_id': 'UCa'}], context)
+        with patch.object(
+            YouTubeChannel, 'resolve_channel_id',
+            new=AsyncMock(return_value='handle'),
+        ) as resolve:
+            for _ in range(2):
+                self.assertEqual(
+                    await processor._resolve_handle(
+                        self._video('UCa'), context.state,
+                    ),
+                    'handle',
+                )
+        resolve.assert_awaited_once()
+        creator_map.put.assert_awaited_once_with('UCa', 'handle')
+        creator_map.get.assert_not_awaited()
+
+    async def test_resolved_name_beats_concurrent_fallback(self) -> None:
+        order: tuple[str, str]
+        for order in (('real', 'fallback'), ('fallback', 'real')):
+            with self.subTest(order=order):
+                context, creator_map = self._name_context()
+                processor = scrape_upload.YouTubeVideoProcessor()
+                await processor.prefetch_records(
+                    [{'channel_id': 'UCa'}], context,
+                )
+                gates: dict[str, asyncio.Event] = {
+                    'real': asyncio.Event(), 'fallback': asyncio.Event(),
+                }
+                started: list[str] = []
+
+                async def resolve(
+                    channel_id: str, started: list[str] = started,
+                    gates: dict[str, asyncio.Event] = gates,
+                ) -> str | None:
+                    role: str = ('real', 'fallback')[len(started)]
+                    started.append(role)
+                    await gates[role].wait()
+                    return 'handle' if role == 'real' else None
+
+                with patch.object(
+                    YouTubeChannel, 'resolve_channel_id', new=resolve,
+                ):
+                    tasks: dict[str, asyncio.Task] = {
+                        role: asyncio.create_task(
+                            processor._resolve_handle(
+                                self._video('UCa', 'other'), context.state,
+                            ),
+                        )
+                        for role in ('real', 'fallback')
+                    }
+                    await asyncio.sleep(0)
+                    self.assertEqual(started, ['real', 'fallback'])
+                    role: str
+                    for role in order:
+                        gates[role].set()
+                        await tasks[role]
+                self.assertEqual(tasks['real'].result(), 'handle')
+                self.assertEqual(
+                    tasks['fallback'].result(),
+                    'handle' if order[0] == 'real' else 'other',
+                )
+                self.assertEqual(
+                    context.state.handle_cache, {'UCa': 'handle'},
+                )
+                self.assertEqual(
+                    creator_map.put.await_args.args, ('UCa', 'handle'),
+                )
+
+    async def test_cache_replaced_each_round(self) -> None:
+        names: dict[str, str | None] = {'UCa': 'old', 'UCb': 'bob'}
+        context, _creator_map = self._name_context(names)
+        processor = scrape_upload.YouTubeVideoProcessor()
+        await processor.prefetch_records(
+            [{'channel_id': 'UCa'}, {'channel_id': 'UCb'}], context,
+        )
+        names['UCa'] = 'new'
+        await processor.prefetch_records([{'channel_id': 'UCa'}], context)
+        self.assertEqual(context.state.handle_cache, {'UCa': 'new'})
+        await processor.prefetch_records([{}], context)
+        self.assertEqual(context.state.handle_cache, {})
+
+    async def test_failed_name_lookup_raises_lookup_error(self) -> None:
+        context, creator_map = self._name_context({'UCa': 'alice'})
+        processor = scrape_upload.YouTubeVideoProcessor()
+        await processor.prefetch_records([{'channel_id': 'UCa'}], context)
+        creator_map.get_many.side_effect = RedisConnectionError('down')
+        creator_map.get.side_effect = RedisConnectionError('down')
+        context.state.uploaded_cache['x'] = False
+        with self.assertRaises(scrape_upload.AssetLookupError):
+            await processor.prefetch_records(
+                [{'channel_id': 'UCa'}], context,
+            )
+        self.assertEqual(context.state.uploaded_cache, {})
+        self.assertEqual(context.state.handle_cache, {})
+        with self.assertRaises(scrape_upload.AssetLookupError):
+            await processor._resolve_handle(
+                self._video('UCa'), context.state,
+            )
+
+    async def test_failed_name_write_still_returns_name(self) -> None:
+        context, creator_map = self._name_context()
+        creator_map.put.side_effect = RedisConnectionError('down')
+        processor = scrape_upload.YouTubeVideoProcessor()
+        await processor.prefetch_records([{'channel_id': 'UCa'}], context)
+        with (
+            patch.object(
+                YouTubeChannel, 'resolve_channel_id',
+                new=AsyncMock(return_value='handle'),
+            ),
+            self.assertLogs(level='WARNING'),
+        ):
+            self.assertEqual(
+                await processor._resolve_handle(
+                    self._video('UCa'), context.state,
+                ),
+                'handle',
+            )
+
     async def test_lookup_error_uploads_and_counts(self) -> None:
         class FakeQueue:
             async def uploaded_many(
