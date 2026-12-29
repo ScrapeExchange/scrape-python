@@ -107,6 +107,9 @@ scraper to its uploader.
    - `scrape_upload.py` reads video files, validates outbound video
      records, and uploads them through the exchange client/bulk-upload
      path.
+   - In bulk mode it reads the files for a whole batch first and then
+     looks up all their channel names in one request. If that request
+     fails, the files stay in place and are retried after 10 seconds.
 7. **Uploaded-file disposition + metrics**
    - Successfully uploaded video files move under `uploaded/` (or are
      deleted with `SCRAPE_UPLOAD_DELETE_AFTER_UPLOAD=true`); Redis

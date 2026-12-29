@@ -3917,3 +3917,352 @@ class TestPartialBatchInterval(unittest.IsolatedAsyncioTestCase):
             now[0] += 10
             self.assertEqual(await self._drain(settings, target), 0)
         self.assertEqual(len(fake.posts), 1)
+
+
+class TestWholeBatchRounds(PreparedAssetTestCase):
+    '''YouTube videos are prepared a whole batch at a time, with one
+    channel-name lookup per round.'''
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now: float = 1000.0
+        self.fake: FakeBulkExchange = FakeBulkExchange()
+        self.lookups: list[list[str]] = []
+        self.failures: int = 0
+        self.on_lookup: Any = None
+        self.enterContext(self.fake.patched())
+        self.enterContext(
+            patch.object(scrape_upload, 'monotonic', lambda: self.now),
+        )
+        self.creator_map: Any = SimpleNamespace(
+            get=AsyncMock(return_value='handle0'),
+            get_many=self._get_many, put=AsyncMock(),
+        )
+        self.target: scrape_upload.AssetUploadTarget = self._target(
+            'youtube', 'video',
+            scrape_upload.YouTubeVideoProcessorState(
+                creator_map=self.creator_map, scrape_queue=None,
+            ),
+            owner='boinko',
+        )
+
+    async def _get_many(self, ids: list[str]) -> dict[str, str | None]:
+        self.lookups.append(list(ids))
+        if self.on_lookup is not None:
+            self.on_lookup()
+        if self.failures:
+            self.failures -= 1
+            raise RedisConnectionError('down')
+        return {i: f'handle{i[2:]}' for i in ids}
+
+    @staticmethod
+    def _name(number: int) -> str:
+        return f'video-min-video-{number:05d}.json.br'
+
+    @staticmethod
+    def _record(number: int, **extra: Any) -> dict[str, Any]:
+        return _youtube_record('video') | {
+            'video_id': f'video-{number:05d}',
+            'channel_id': f'UC{number}',
+        } | extra
+
+    async def _write(
+        self, count: int, invalid: tuple[int, ...] = (),
+    ) -> list[str]:
+        '''Write *count* videos, those in *invalid* without thumbnails,
+        and queue them in order.'''
+        number: int
+        for number in range(count):
+            await self.target.fm.write_file(
+                self._name(number),
+                self._record(
+                    number,
+                    **({'thumbnails': {}} if number in invalid else {}),
+                ),
+            )
+        names: list[str] = [self._name(n) for n in range(count)]
+        self.target.upload.pending.extend(names)
+        self.target.upload.pass_ended = True
+        return names
+
+    async def _drain(self, **settings: Any) -> int:
+        posted: int = await scrape_upload.drain_bulk_target_once(
+            settings=_settings(**settings), target=self.target,
+            client=object(),
+        )
+        await asyncio.gather(*self.target.upload.in_flight_jobs)
+        return posted
+
+    def _posted(self) -> list[list[str]]:
+        return [
+            [name for _cid, name in records]
+            for _config, _buf, records in self.fake.posts
+        ]
+
+    def _marked(self) -> list[str]:
+        return os.listdir(self.root / 'marked')
+
+    async def test_one_name_lookup_per_batch(self) -> None:
+        queue: MagicMock = MagicMock()
+        queue.uploaded_many = AsyncMock(
+            side_effect=lambda ids: dict.fromkeys(ids, False),
+        )
+        queue.mark_uploaded = AsyncMock()
+        self.target = self._target(
+            'youtube', 'video',
+            scrape_upload.YouTubeVideoProcessorState(
+                creator_map=self.creator_map, scrape_queue=queue,
+            ),
+            owner='boinko',
+        )
+        names: list[str] = await self._write(5)
+        self.assertEqual(await self._drain(bulk_batch_size=5), 5)
+        self.assertEqual(
+            self.lookups, [['UC0', 'UC1', 'UC2', 'UC3', 'UC4']],
+        )
+        self.creator_map.get.assert_not_awaited()
+        queue.uploaded_many.assert_awaited_once()
+        self.assertEqual(self._posted(), [names])
+        records: list[dict[str, Any]] = [
+            json.loads(line) for line in self.fake.posts[0][1].splitlines()
+        ]
+        self.assertEqual(
+            [(r['video_id'], r['channel_handle']) for r in records],
+            [(f'video-{n:05d}', f'handle{n}') for n in range(5)],
+        )
+
+    async def test_round_keeps_concurrency_limit(self) -> None:
+        await self._write(6)
+        active: dict[str, int] = {}
+        most: dict[str, int] = {}
+
+        def track(name: str) -> Any:
+            real: Any = getattr(scrape_upload, name)
+
+            async def wrapper(*args: Any, **kwargs: Any) -> Any:
+                active[name] = active.get(name, 0) + 1
+                most[name] = max(most.get(name, 0), active[name])
+                await asyncio.sleep(0)
+                try:
+                    return await real(*args, **kwargs)
+                finally:
+                    active[name] -= 1
+
+            return patch.object(scrape_upload, name, wrapper)
+
+        with track('_load_file'), track('_finish_file'):
+            self.assertEqual(
+                await self._drain(
+                    bulk_batch_size=6, scrape_upload_concurrency=2,
+                ), 6,
+            )
+        self.assertEqual(most, {'_load_file': 2, '_finish_file': 2})
+
+    async def test_second_round_fills_gap(self) -> None:
+        names: list[str] = await self._write(3, invalid=(0,))
+        self.assertEqual(await self._drain(bulk_batch_size=2), 2)
+        self.assertEqual(self._posted(), [names[1:]])
+        self.assertEqual(self.lookups, [['UC0', 'UC1'], ['UC2']])
+
+    async def test_failed_lookup_ends_turn(self) -> None:
+        names: list[str] = await self._write(5)
+        self.failures = 1
+        with self.assertLogs(level='WARNING') as logs:
+            self.assertEqual(await self._drain(bulk_batch_size=2), 0)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(self.fake.posts, [])
+        self.assertEqual(list(self.target.upload.pending), names)
+        self.assertTrue(all((self.root / name).exists() for name in names))
+        self.assertEqual(self._marked(), [])
+
+    async def test_failed_lookup_sends_earlier_rounds(self) -> None:
+        names: list[str] = await self._write(3, invalid=(0,))
+
+        def fail_second() -> None:
+            self.failures = int(len(self.lookups) == 2)
+
+        self.on_lookup = fail_second
+        self.assertEqual(await self._drain(bulk_batch_size=2), 1)
+        self.assertEqual(self._posted(), [[names[1]]])
+        self.assertEqual(list(self.target.upload.pending), [names[2]])
+        self.assertTrue((self.root / names[2]).exists())
+
+    async def test_failed_lookup_waits_while_others_upload(self) -> None:
+        names: list[str] = await self._write(2)
+        self.failures = 100
+        other_dir: Path = self.root / 'other'
+        other_dir.mkdir()
+        other = scrape_upload.AssetUploadTarget(
+            descriptor=_other_descriptor(),
+            fm=scrape_upload.build_file_manager(
+                str(other_dir), _other_descriptor(),
+            ),
+            validator=_validator(),
+        )
+        asset_id: str
+        for asset_id in 'abc':
+            await other.fm.write_file(
+                f'other-{asset_id}.json.br',
+                {'id': asset_id, 'url': 'https://scrape.exchange/x'},
+            )
+        await scrape_upload.drain_targets_round_robin(
+            settings=_settings(bulk_batch_size=1, max_active_bulk_jobs=3),
+            targets=[self.target, other], client=object(),
+        )
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(
+            sorted(self._posted()),
+            [[f'other-{asset_id}.json.br'] for asset_id in 'abc'],
+        )
+        self.assertEqual(list(self.target.upload.pending), names)
+
+    async def test_poll_retries_failed_lookup(self) -> None:
+        names: list[str] = await self._write(3, invalid=(0,))
+
+        def fail_second() -> None:
+            self.failures = int(len(self.lookups) == 2)
+
+        self.on_lookup = fail_second
+        settings: SimpleNamespace = _settings(
+            bulk_batch_size=2, partial_batch_interval_seconds=300.0,
+            scrape_upload_poll_seconds=4.0,
+            scrape_upload_reconcile_seconds=10000.0,
+        )
+
+        def stat(path: Path) -> Any:
+            return SimpleNamespace(st_mtime_ns=1)
+
+        baseline: list[scrape_upload.TargetPollState] = (
+            scrape_upload.take_poll_baseline(
+                [self.target], self.now, stat=stat,
+            )
+        )
+        await self._drain(**vars(settings))
+        self.assertEqual(self._posted(), [[names[1]]])
+        posts: dict[float, int] = {}
+
+        async def sleep(seconds: float) -> None:
+            posts[self.now] = len(self.fake.posts)
+            if self.now >= 1016:
+                raise asyncio.CancelledError
+            self.now += seconds
+
+        with self.assertRaises(asyncio.CancelledError):
+            await scrape_upload.poll_targets(
+                settings=settings, targets=[self.target],
+                client=object(), baseline=baseline, sleep=sleep,
+                clock=lambda: self.now, stat=stat,
+            )
+        self.assertEqual(
+            posts, {1000: 1, 1004: 1, 1008: 1, 1012: 2, 1016: 2},
+        )
+        self.assertEqual(self._posted()[1], [names[2]])
+        self.assertIsNone(self.target.upload.lookup_retry_at)
+
+    async def test_retry_keeps_job_cap(self) -> None:
+        await self._write(2)
+        self.failures = 1
+        await self._drain(bulk_batch_size=2)
+        self.now += scrape_upload.LOOKUP_RETRY_SECONDS
+        blocker: asyncio.Task = asyncio.create_task(asyncio.sleep(0))
+        self.target.upload.in_flight_jobs.add(blocker)
+        posted: int = await scrape_upload.drain_bulk_target_once(
+            settings=_settings(bulk_batch_size=2, max_active_bulk_jobs=1),
+            target=self.target, client=object(),
+        )
+        self.assertEqual(posted, 0)
+        self.assertTrue(
+            scrape_upload.lookup_retry_due([self.target], self.now),
+        )
+        self.target.upload.in_flight_jobs.discard(blocker)
+        await blocker
+        self.assertEqual(await self._drain(bulk_batch_size=2), 2)
+
+    async def test_forced_pass_finds_failed_names(self) -> None:
+        names: list[str] = await self._write(3)
+        self.failures = 1
+        await self._drain(bulk_batch_size=3)
+        self.target.upload.force_pass = True
+        self.now += scrape_upload.LOOKUP_RETRY_SECONDS
+        self.assertEqual(await self._drain(bulk_batch_size=3), 3)
+        self.assertEqual(
+            sorted(name for batch in self._posted() for name in batch),
+            names,
+        )
+
+    async def test_replaced_during_lookup(self) -> None:
+        names: list[str] = await self._write(2, invalid=(1,))
+        old: FileIdentity = (await self.target.fm.probe(names[0]))[0]
+
+        def replace_files() -> None:
+            name: str
+            for name in names:
+                install_asset(self.root / name, {'new': name})
+
+        self.on_lookup = replace_files
+        self.fake.hold_finalize = True
+        posted: int = await scrape_upload.drain_bulk_target_once(
+            settings=_settings(bulk_batch_size=2), target=self.target,
+            client=object(),
+        )
+        self.assertEqual(posted, 1)
+        self.assertEqual(self._posted(), [[names[0]]])
+        self.assertEqual(self.fake.post_identities, [{names[0]: old}])
+        name: str
+        for name in names:
+            self.assertEqual(
+                json.loads(
+                    brotli.decompress((self.root / name).read_bytes()),
+                ),
+                {'new': name},
+            )
+        self.assertEqual(self._marked(), [])
+        self.fake.release.set()
+        await asyncio.gather(*self.target.upload.in_flight_jobs)
+
+    async def test_removed_during_lookup(self) -> None:
+        names: list[str] = await self._write(2, invalid=(0,))
+        self.on_lookup = lambda: (self.root / names[0]).unlink(
+            missing_ok=True,
+        )
+        with self.assertNoLogs(
+            scrape_upload.__name__, level='WARNING',
+        ):
+            self.assertEqual(await self._drain(bulk_batch_size=2), 1)
+        self.assertEqual(self._posted(), [[names[1]]])
+        self.assertEqual(self._marked(), [])
+
+    async def test_unusable_records_do_not_block_others(self) -> None:
+        names: list[str] = await self._write(3)
+        install_asset(self.root / names[0], ['not', 'an', 'object'])
+        await self.target.fm.write_file(names[1], self._record(
+            1, channel_id=None, channel_handle=None,
+        ))
+        self.assertEqual(await self._drain(bulk_batch_size=3), 1)
+        self.assertEqual(self._posted(), [[names[2]]])
+        self.assertEqual(self.lookups, [['UC2']])
+
+    async def test_other_processors_keep_chunks(self) -> None:
+        name: str = 'instagram-creatorid-42.json.br'
+        self.target = self._target('instagram', 'creator')
+        await self.target.fm.write_file(name, _instagram_record())
+        with patch.object(
+            scrape_upload, '_prepare_round', new=AsyncMock(),
+        ) as prepare_round:
+            self.assertEqual(await self._drain(), 1)
+        prepare_round.assert_not_awaited()
+
+    async def test_full_batch_requeues_rest(self) -> None:
+        names: list[str] = await self._write(3)
+        prepared = await self._prepare(self.target, names[0])
+        self.assertIsNotNone(prepared)
+        settings: dict[str, Any] = {
+            'bulk_batch_size': 3,
+            'bulk_max_batch_bytes': len(prepared.line) + 10,
+        }
+        self.assertEqual(await self._drain(**settings), 1)
+        self.assertEqual(list(self.target.upload.pending), names[1:])
+        await self._drain(**settings)
+        await self._drain(**settings)
+        self.assertEqual(self._posted(), [[name] for name in names])

@@ -176,6 +176,9 @@ ONLYFANS_CREATOR_PREFIX: str = 'onlyfans-creator-'
 # Longest wait in the round-robin before re-polling every target while
 # bulk jobs are still running.
 ROUND_ROBIN_POLL_SECONDS: float = 60.0
+# How long a target reads no files after a lookup for a whole round of
+# files failed.
+LOOKUP_RETRY_SECONDS: float = 10.0
 # Upper bound on the shutdown wait for in-flight bulk jobs; stays below
 # the container stop grace period so the drain finishes before SIGKILL.
 BULK_SHUTDOWN_DRAIN_SECONDS: float = 45.0
@@ -262,6 +265,9 @@ class TargetUploadState:
     # Set by the poller when this target's next drain turn must start a
     # fresh listing pass; consumed at the start of that drain turn.
     force_pass: bool = False
+    # monotonic() from which this target may read files again after a
+    # lookup for a whole round failed; None when no retry is waiting.
+    lookup_retry_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1186,7 +1192,7 @@ class YouTubeVideoProcessor(AssetProcessor):
         try:
             await state.creator_map.put(video.channel_id, handle)
         except Exception as exc:  # noqa: BLE001 - the name is known
-            logging.warning(
+            _LOGGER.warning(
                 'Storing channel name failed; uploading anyway',
                 extra={
                     'video_id': video.video_id,
@@ -2631,6 +2637,18 @@ def partial_batch_due(
     return False
 
 
+def lookup_retry_due(
+    targets: list[AssetUploadTarget], now: float,
+) -> bool:
+    '''True when a target whose lookup failed may try again, so a drain
+    should run even though no file changed.'''
+    return any(
+        target.upload.lookup_retry_at is not None
+        and now >= target.upload.lookup_retry_at
+        for target in targets
+    )
+
+
 @dataclass
 class _BatchSlot:
     '''One record of a batch being built: every file for its content
@@ -2784,6 +2802,54 @@ def consume_force_pass(upload: TargetUploadState) -> bool:
     return True
 
 
+async def _prepare_round(
+    names: list[str],
+    *,
+    settings: ScrapeUploadSettings,
+    target: AssetUploadTarget,
+    processor: AssetProcessor,
+    context: AssetProcessingContext,
+) -> list[PreparedAsset | None]:
+    '''Prepare *names* like :func:`prepare_asset_line`, but read them all
+    before converting any, so the processor can look up what they need
+    in one call. Handles at most ``scrape_upload_concurrency`` files at
+    once.
+
+    :returns: one entry per name, in the same order.
+    :raises AssetLookupError: if that lookup failed.
+    '''
+    descriptor: AssetDescriptor = target.descriptor
+    limit: asyncio.Semaphore = asyncio.Semaphore(
+        max(settings.scrape_upload_concurrency, 1),
+    )
+
+    async def load(filename: str) -> LoadedAsset | None:
+        content_id: str = content_id_from_filename(filename, descriptor)
+        async with limit:
+            return await _guard_file_changes(
+                _load_file(filename, content_id, context, processor),
+                filename, content_id, descriptor,
+            )
+
+    async def finish(asset: LoadedAsset | None) -> PreparedAsset | None:
+        if asset is None:
+            return None
+        async with limit:
+            return await _guard_file_changes(
+                _finish_file(asset, processor, target.validator),
+                asset.filename, asset.content_id, descriptor,
+            )
+
+    await processor.prefetch(names, [], context)
+    loaded: list[LoadedAsset | None] = await asyncio.gather(
+        *(load(name) for name in names),
+    )
+    await processor.prefetch_records(
+        [asset.data for asset in loaded if asset is not None], context,
+    )
+    return await asyncio.gather(*(finish(asset) for asset in loaded))
+
+
 async def drain_bulk_target_once(
     *,
     settings: ScrapeUploadSettings,
@@ -2794,11 +2860,17 @@ async def drain_bulk_target_once(
     for the server to finish it. Returns the number of records POSTed;
     0 when in-flight plus orphaned jobs already reach
     ``max_active_bulk_jobs``, a partial batch is held back (see
-    :func:`_hold_partial_batch`), the POST failed or the listing pass
-    ended without eligible files. Orphaned jobs at the cap with nothing
-    in flight start one background resume.'''
+    :func:`_hold_partial_batch`), the POST failed, the listing pass
+    ended without eligible files, or a lookup for a round of files failed
+    less than ``LOOKUP_RETRY_SECONDS`` ago. Orphaned jobs at the cap with
+    nothing in flight start one background resume.'''
     consume_force_pass(target.upload)
     upload: TargetUploadState = target.upload
+    if (
+        upload.lookup_retry_at is not None
+        and monotonic() < upload.lookup_retry_at
+    ):
+        return 0
     if upload.resume_task is not None:
         upload.partial_deferred = False
         return 0
@@ -2816,10 +2888,15 @@ async def drain_bulk_target_once(
             )
         upload.partial_deferred = False
         return 0
-    if await _hold_partial_batch(settings, target):
+    if upload.lookup_retry_at is not None:
+        # Retry now, also with less than a full batch.
+        upload.lookup_retry_at = None
+        upload.partial_deferred = False
+    elif await _hold_partial_batch(settings, target):
         return 0
     processor: AssetProcessor
-    processor, _context = _processing(settings, target, client)
+    context: AssetProcessingContext
+    processor, context = _processing(settings, target, client)
     concurrency: int = max(settings.scrape_upload_concurrency, 1)
     batch: _BatchBuilder = _BatchBuilder()
     # A pass can end right after earlier turns consumed its names, while
@@ -2828,35 +2905,59 @@ async def drain_bulk_target_once(
     # do"; at most one per release, so files that never prepare cannot
     # loop forever and an idle target is scanned once per call.
     while True:
-        names: list[str] = await _next_upload_names(target, concurrency)
+        count: int = concurrency
+        if processor.whole_batch_rounds:
+            count = max(settings.bulk_batch_size - len(batch.slots), 1)
+        names: list[str] = await _next_upload_names(target, count)
         if not names:
             if batch.slots or not upload.files_released:
                 break
             upload.files_released = False
             continue
-        # Let the processor batch its per-file lookups over the rest
-        # of this batch instead of making one call per file.
-        want: int = max(
-            settings.bulk_batch_size - len(batch.slots) - len(names), 0,
-        )
-        upcoming: list[str] = [
-            name for name in itertools.islice(upload.pending, want)
-            if name not in upload.in_flight_files
-        ]
-        await processor.prefetch(names, upcoming, _context)
-        prepared = await asyncio.gather(*(
-            prepare_asset_line(
-                filename,
-                fm=target.fm,
-                descriptor=target.descriptor,
-                validator=target.validator,
-                settings=settings,
-                client=client,
-                processor=processor,
-                state=target.state,
+        prepared: list[PreparedAsset | None]
+        if processor.whole_batch_rounds:
+            try:
+                prepared = await _prepare_round(
+                    names, settings=settings, target=target,
+                    processor=processor, context=context,
+                )
+            except AssetLookupError as exc:
+                _LOGGER.warning(
+                    'Lookup for a batch failed; retrying its files later',
+                    extra={
+                        'platform': target.descriptor.platform,
+                        'entity': target.descriptor.entity,
+                        'files': len(names),
+                        'error': repr(exc.__cause__ or exc),
+                    },
+                )
+                upload.pending.extendleft(reversed(names))
+                upload.lookup_retry_at = monotonic() + LOOKUP_RETRY_SECONDS
+                break
+        else:
+            # Let the processor batch its per-file lookups over the rest
+            # of this batch instead of making one call per file.
+            want: int = max(
+                settings.bulk_batch_size - len(batch.slots) - len(names), 0,
             )
-            for filename in names
-        ))
+            upcoming: list[str] = [
+                name for name in itertools.islice(upload.pending, want)
+                if name not in upload.in_flight_files
+            ]
+            await processor.prefetch(names, upcoming, context)
+            prepared = await asyncio.gather(*(
+                prepare_asset_line(
+                    filename,
+                    fm=target.fm,
+                    descriptor=target.descriptor,
+                    validator=target.validator,
+                    settings=settings,
+                    client=client,
+                    processor=processor,
+                    state=target.state,
+                )
+                for filename in names
+            ))
         index: int
         for index, entry in enumerate(prepared):
             if entry is None:
@@ -3369,7 +3470,10 @@ def due_targets(
             indices_to_force.append(index)
         if target_due:
             drain_needed = True
-    if not drain_needed and partial_batch_due(settings, targets):
+    if not drain_needed and (
+        partial_batch_due(settings, targets)
+        or lookup_retry_due(targets, now)
+    ):
         drain_needed = True
     return drain_needed, indices_to_force
 
@@ -3385,8 +3489,9 @@ async def poll_targets(
     stat: Callable[[Path], os.stat_result] | None = None,
 ) -> None:
     '''Poll every target directory until cancelled, draining when any
-    target's mtime or release count changes, a partial batch is due or
-    a target's reconcile interval passes.'''
+    target's mtime or release count changes, a partial batch or the
+    retry of a failed lookup is due, or a target's reconcile interval
+    passes.'''
     states: list[TargetPollState] = list(baseline)
     while True:
         sleep_fn: Callable[[float], Awaitable[None]] = (
