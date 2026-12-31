@@ -545,21 +545,13 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
             scrape_upload.descriptor_for('youtube', 'channel')
         )
         creator_puts: list[tuple[str, str]] = []
-        name_puts: list[tuple[str, str]] = []
 
         class FakeCreatorMap:
             async def put(self, channel_id: str, handle: str) -> None:
                 creator_puts.append((channel_id, handle))
 
-        class FakeNameMap:
-            async def put(
-                self, *, asset_title: str, asset_id: str,
-            ) -> None:
-                name_puts.append((asset_title, asset_id))
-
         state = scrape_upload.YouTubeChannelProcessorState(
             creator_map=FakeCreatorMap(),
-            name_map=FakeNameMap(),
             scrape_queue=None,
             exchange_set=None,
         )
@@ -586,27 +578,18 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(record)
         self.assertEqual(record['channel_handle'], 'ExampleHandle')
         self.assertEqual(creator_puts, [('UCabc', 'ExampleHandle')])
-        self.assertEqual(name_puts, [('Example Channel', 'UCabc')])
 
     def _channel_context(
         self,
     ) -> tuple[
         scrape_upload.AssetProcessingContext,
         list[tuple[str, str]],
-        list[tuple[str, str]],
     ]:
         creator_puts: list[tuple[str, str]] = []
-        name_puts: list[tuple[str, str]] = []
 
         class FakeCreatorMap:
             async def put(self, channel_id: str, handle: str) -> None:
                 creator_puts.append((channel_id, handle))
-
-        class FakeNameMap:
-            async def put(
-                self, *, asset_title: str, asset_id: str,
-            ) -> None:
-                name_puts.append((asset_title, asset_id))
 
         context = scrape_upload.AssetProcessingContext(
             settings=_settings(),
@@ -615,12 +598,11 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
             descriptor=scrape_upload.descriptor_for('youtube', 'channel'),
             state=scrape_upload.YouTubeChannelProcessorState(
                 creator_map=FakeCreatorMap(),
-                name_map=FakeNameMap(),
                 scrape_queue=None,
                 exchange_set=None,
             ),
         )
-        return context, creator_puts, name_puts
+        return context, creator_puts
 
     async def test_rss_channel_record_is_uploaded_as_partial(
         self,
@@ -629,7 +611,7 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
         upload field by field, so filling the other fields with empty
         defaults would wipe the stored banners, thumbnails, links and
         joined_date.'''
-        context, creator_puts, name_puts = self._channel_context()
+        context, creator_puts = self._channel_context()
         rss: dict[str, Any] = {
             'channel_id': 'UCabc',
             'channel_handle': 'ExampleHandle',
@@ -650,12 +632,11 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(record, rss)
         self.assertEqual(creator_puts, [('UCabc', 'ExampleHandle')])
-        self.assertEqual(name_puts, [('Example Channel', 'UCabc')])
 
     async def test_full_channel_record_is_still_complete(
         self,
     ) -> None:
-        context, _, _ = self._channel_context()
+        context, _ = self._channel_context()
         channel: YouTubeChannel = YouTubeChannel(
             'ExampleHandle', channel_id='UCabc',
             with_download_client=False,
@@ -675,7 +656,7 @@ class TestPrepareAssetLine(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         # A partial scrape leaves out what it did not fetch; adding
         # those keys back as empty values would wipe the stored ones.
-        context, _, _ = self._channel_context()
+        context, _ = self._channel_context()
         partial: dict = {
             'channel_id': 'UCabc',
             'channel_handle': 'ExampleHandle',
@@ -1129,7 +1110,6 @@ class PreparedAssetTestCase(unittest.IsolatedAsyncioTestCase):
             if entity == 'video' else
             scrape_upload.YouTubeChannelProcessorState(
                 creator_map=creator_map,
-                name_map=SimpleNamespace(put=AsyncMock()),
                 scrape_queue=queue, exchange_set=None,
             )
         )
@@ -3617,10 +3597,6 @@ class TestCorruptChannelFile(unittest.IsolatedAsyncioTestCase):
             ),
             patch(
                 'scrape_exchange.creator_map.redis_from_url',
-                return_value=AsyncMock(),
-            ),
-            patch(
-                'scrape_exchange.name_map.redis_from_url',
                 return_value=AsyncMock(),
             ),
         ):

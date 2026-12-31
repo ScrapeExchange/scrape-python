@@ -293,7 +293,6 @@ class TestStreamProcessorGate(unittest.IsolatedAsyncioTestCase):
                 creator_queue=queue,
                 client=MagicMock(),
                 creator_map_backend=MagicMock(),
-                name_map_backend=MagicMock(),
                 channel_validator=MagicMock(),
                 settings=settings,
                 video_queue=MagicMock(),
@@ -434,7 +433,6 @@ class TestStreamProcessorGate(unittest.IsolatedAsyncioTestCase):
                 creator_queue=queue,
                 client=client,
                 creator_map_backend=MagicMock(),
-                name_map_backend=MagicMock(),
                 channel_validator=MagicMock(),
                 settings=settings,
                 video_queue=MagicMock(),
@@ -577,7 +575,7 @@ class TestProcessChannelObservation(
         ):
             result: object = await process_channel(
                 'handle', CID, MagicMock(), queue, settings,
-                creator_map, MagicMock(), MagicMock(), 1, MagicMock(),
+                creator_map, MagicMock(), 1, MagicMock(),
                 None,
                 RssHistory(None, None, None),
             )
@@ -663,7 +661,6 @@ class TestUnavailableClaimRecovery(unittest.IsolatedAsyncioTestCase):
                 creator_queue=queue,
                 client=MagicMock(),
                 creator_map_backend=MagicMock(),
-                name_map_backend=MagicMock(),
                 channel_validator=MagicMock(),
                 settings=settings,
                 video_queue=MagicMock(),
@@ -793,7 +790,6 @@ class TestUnknownDeferralQueueScore(unittest.IsolatedAsyncioTestCase):
                 creator_queue=queue,
                 client=MagicMock(),
                 creator_map_backend=MagicMock(),
-                name_map_backend=MagicMock(),
                 channel_validator=MagicMock(),
                 settings=settings,
                 video_queue=MagicMock(),

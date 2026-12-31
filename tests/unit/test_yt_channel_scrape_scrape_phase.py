@@ -2093,16 +2093,12 @@ class TestScrapeOneHandleOptional(
         identity.bind.side_effect = ValueError(
             "channel_handle contains whitespace: 'anower fokir - topic'",
         )
-        name_map: AsyncMock = AsyncMock()
 
-        await _self_heal_identity(channel, identity, name_map)
+        await _self_heal_identity(channel, identity)
 
         identity.bind.assert_awaited_once()
-        name_map.put.assert_awaited_once_with(
-            'Anower Fokir - Topic', 'UCabc00000000000000000000',
-        )
 
-    async def test_self_heal_binds_and_name_maps(self) -> None:
+    async def test_self_heal_binds_identity(self) -> None:
         p_exists, p_scrape = self._patches()
         with p_exists, p_scrape as mock_scrape:
             channel = MagicMock()
@@ -2115,7 +2111,6 @@ class TestScrapeOneHandleOptional(
             creator_map = AsyncMock()
             creator_map.get.return_value = None
             identity = AsyncMock()
-            name_map = AsyncMock()
             from tools.yt_channel_scrape import _scrape_one_queued
             await _scrape_one_queued(
                 'UCabc00000000000000000000',
@@ -2125,13 +2120,9 @@ class TestScrapeOneHandleOptional(
                 creator_map_backend=creator_map,
                 http_client=MagicMock(),
                 identity=identity,
-                name_map=name_map,
             )
             identity.bind.assert_awaited_once_with(
                 'UCabc00000000000000000000', 'discovered',
-            )
-            name_map.put.assert_awaited_once_with(
-                'Discovered Title', 'UCabc00000000000000000000',
             )
 
     async def test_self_heal_bind_inconsistent_swallowed(
@@ -2162,7 +2153,6 @@ class TestScrapeOneHandleOptional(
                 creator_map_backend=creator_map,
                 http_client=MagicMock(),
                 identity=identity,
-                name_map=AsyncMock(),
             )
             # Bind raised, but the scrape still counts as success.
             queue.update_tier.assert_awaited_once()

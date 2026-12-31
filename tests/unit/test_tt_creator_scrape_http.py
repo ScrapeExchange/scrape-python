@@ -229,7 +229,6 @@ class TestProcessCreatorHttp(unittest.IsolatedAsyncioTestCase):
             maps: MagicMock = MagicMock()
             maps.user_id_to_username.put = AsyncMock()
             maps.username_to_user_id.put = AsyncMock()
-            maps.nickname_to_sec_uid.put = AsyncMock()
 
             outcome = await tool._process_creator(
                 'charli', PROXY, fetcher, queue, None, fm, _settings(),

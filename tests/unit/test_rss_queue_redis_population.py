@@ -808,7 +808,6 @@ class TestStreamProcessor(
 
         client = AsyncMock()
         creator_map_backend = AsyncMock()
-        name_map_backend = AsyncMock()
         channel_validator = unittest.mock.MagicMock()
         settings = unittest.mock.MagicMock(
             retry_interval=300,
@@ -826,7 +825,6 @@ class TestStreamProcessor(
                     creator_queue=queue,
                     client=client,
                     creator_map_backend=creator_map_backend,
-                    name_map_backend=name_map_backend,
                     channel_validator=channel_validator,
                     settings=settings,
                     video_queue=video_queue,
@@ -885,7 +883,6 @@ class TestStreamProcessor(
         queue.claim_batch.return_value = []
         client = AsyncMock()
         creator_map_backend = AsyncMock()
-        name_map_backend = AsyncMock()
         channel_validator = unittest.mock.MagicMock()
         settings = unittest.mock.MagicMock(
             retry_interval=300,
@@ -905,7 +902,6 @@ class TestStreamProcessor(
                     creator_queue=queue,
                     client=client,
                     creator_map_backend=creator_map_backend,
-                    name_map_backend=name_map_backend,
                     channel_validator=channel_validator,
                     settings=settings,
                     video_queue=video_queue,

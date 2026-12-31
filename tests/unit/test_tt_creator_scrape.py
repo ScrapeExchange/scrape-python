@@ -777,11 +777,9 @@ class TestCreatorIdentityMaps(unittest.IsolatedAsyncioTestCase):
         maps = tool.CreatorIdentityMaps(
             user_id_to_username=MagicMock(),
             username_to_user_id=MagicMock(),
-            nickname_to_sec_uid=MagicMock(),
         )
         maps.user_id_to_username.put = AsyncMock()
         maps.username_to_user_id.put = AsyncMock()
-        maps.nickname_to_sec_uid.put = AsyncMock()
         await tool._persist_creator_identity(creator, maps)
         maps.user_id_to_username.put.assert_awaited_once_with(
             '12345', 'charli',
@@ -789,31 +787,11 @@ class TestCreatorIdentityMaps(unittest.IsolatedAsyncioTestCase):
         maps.username_to_user_id.put.assert_awaited_once_with(
             'charli', '12345',
         )
-        maps.nickname_to_sec_uid.put.assert_awaited_once_with(
-            'Nick', 'SEC9',
-        )
-
-    async def test_persist_identity_skips_missing_nickname(
-        self,
-    ) -> None:
-        resp: dict = _raw_user('charli', sec_uid='SEC9')
-        resp['userInfo']['user'].pop('nickname')
-        creator = tool.TikTokCreator.from_user_info(resp)
-        maps = tool.CreatorIdentityMaps(
-            user_id_to_username=MagicMock(),
-            username_to_user_id=MagicMock(),
-            nickname_to_sec_uid=MagicMock(),
-        )
-        maps.user_id_to_username.put = AsyncMock()
-        maps.username_to_user_id.put = AsyncMock()
-        maps.nickname_to_sec_uid.put = AsyncMock()
-        await tool._persist_creator_identity(creator, maps)
-        maps.nickname_to_sec_uid.put.assert_not_awaited()
 
 
 class TestBuildCreatorIdentityMaps(unittest.TestCase):
 
-    def test_redis_builds_three_maps(self) -> None:
+    def test_redis_builds_two_maps(self) -> None:
         s: MagicMock = _settings(redis_dsn='redis://h:6379/0')
         creator_map: MagicMock = MagicMock()
         creator_map.redis_client = MagicMock()
@@ -821,9 +799,7 @@ class TestBuildCreatorIdentityMaps(unittest.TestCase):
             tool, 'RedisCreatorMap', return_value=creator_map,
         ) as cm, patch.object(
             tool, 'RedisHandleMap',
-        ) as hm, patch.object(
-            tool, 'RedisNameMap',
-        ) as nm:
+        ) as hm:
             maps = tool._build_creator_identity_maps(s)
         self.assertIsNotNone(maps)
         cm.assert_called_once_with(
@@ -831,9 +807,6 @@ class TestBuildCreatorIdentityMaps(unittest.TestCase):
         )
         hm.assert_called_once_with(
             creator_map.redis_client, platform='tiktok',
-        )
-        nm.assert_called_once_with(
-            'redis://h:6379/0', platform='tiktok',
         )
 
 
@@ -866,7 +839,6 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
         maps: MagicMock = MagicMock()
         maps.user_id_to_username.put = AsyncMock()
         maps.username_to_user_id.put = AsyncMock()
-        maps.nickname_to_sec_uid.put = AsyncMock()
         return maps
 
     def _video_queue(self) -> MagicMock:
@@ -922,9 +894,6 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
         )
         maps.username_to_user_id.put.assert_awaited_once_with(
             'charli', '123',
-        )
-        maps.nickname_to_sec_uid.put.assert_awaited_once_with(
-            'Nick', 'S9',
         )
         # re-tier by measured followers, then release
         q.update_tier.assert_awaited_once_with('charli', 42)
@@ -1047,7 +1016,6 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
         )
         maps.user_id_to_username.put.assert_not_awaited()
         maps.username_to_user_id.put.assert_not_awaited()
-        maps.nickname_to_sec_uid.put.assert_not_awaited()
         video_q.enqueue_many.assert_not_awaited()
         # Parked as a terminal state instead of being released.
         q.park_low_subs.assert_awaited_once_with(

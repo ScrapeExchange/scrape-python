@@ -171,7 +171,6 @@ class TestAttemptsMetric(unittest.IsolatedAsyncioTestCase):
         maps: MagicMock = MagicMock()
         maps.user_id_to_username.put = AsyncMock()
         maps.username_to_user_id.put = AsyncMock()
-        maps.nickname_to_sec_uid.put = AsyncMock()
         with patch.object(
             creator_tool, 'classify_tiktok_error', return_value=reason,
         ):

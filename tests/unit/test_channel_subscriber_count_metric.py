@@ -202,7 +202,6 @@ class TestRssUpdateChannelRecordsMetric(
                 channel_handle='inputhandle',
                 channel_id='UC_xyz',
                 creator_map_backend=mock.AsyncMock(),
-                name_map_backend=mock.AsyncMock(),
                 validator=validator,
                 proxy=None,
                 settings=settings,
