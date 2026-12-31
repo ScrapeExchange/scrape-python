@@ -69,10 +69,6 @@ from scrape_exchange.handle_map import (
     HandleMap,
     RedisHandleMap,
 )
-from scrape_exchange.name_map import (
-    NameMap,
-    RedisNameMap,
-)
 from scrape_exchange.proxy_phase_metrics import (
     TransferMetricsCurlTransport,
 )
@@ -195,7 +191,6 @@ class CreatorIdentityMaps:
 
     user_id_to_username: CreatorMap
     username_to_user_id: HandleMap
-    nickname_to_sec_uid: NameMap
 
 
 class TikTokProfileResponseError(TikTokResponseValidationError):
@@ -692,9 +687,8 @@ def _build_creator_identity_maps(
     Build Redis-backed TikTok creator identity maps.
 
     Redis keys mirror the YouTube channel identity maps:
-    ``tiktok:creator_map`` stores user_id -> username,
-    ``tiktok:handle_map`` stores username -> user_id, and
-    ``tiktok:name_map`` stores nickname -> sec_uid.
+    ``tiktok:creator_map`` stores user_id -> username and
+    ``tiktok:handle_map`` stores username -> user_id.
     '''
     user_id_to_username: RedisCreatorMap = RedisCreatorMap(
         settings.redis_dsn, platform=PLATFORM,
@@ -704,9 +698,6 @@ def _build_creator_identity_maps(
         username_to_user_id=RedisHandleMap(
             user_id_to_username.redis_client,
             platform=PLATFORM,
-        ),
-        nickname_to_sec_uid=RedisNameMap(
-            settings.redis_dsn, platform=PLATFORM,
         ),
     )
 
@@ -724,10 +715,6 @@ async def _persist_creator_identity(
     await identity_maps.username_to_user_id.put(
         creator.username, creator.user_id,
     )
-    if creator.nickname:
-        await identity_maps.nickname_to_sec_uid.put(
-            creator.nickname, creator.sec_uid,
-        )
 
 
 def _creator_video_ids(creator: TikTokCreator) -> list[str]:

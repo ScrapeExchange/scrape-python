@@ -219,7 +219,6 @@ class TestUpdateChannelWritesPriority(
         settings.channel_privacy_subscribers = 0
         settings.channel_views_per_subscriber = 100
         creator_map: mock.AsyncMock = mock.AsyncMock()
-        name_map: mock.AsyncMock = mock.AsyncMock()
         validator: mock.MagicMock = mock.MagicMock()
         validator.validate.return_value = None
 
@@ -258,7 +257,6 @@ class TestUpdateChannelWritesPriority(
                     channel_handle='inputhandle',
                     channel_id='UC_xyz',
                     creator_map_backend=creator_map,
-                    name_map_backend=name_map,
                     validator=validator,
                     proxy=None,
                     settings=settings,
@@ -294,7 +292,6 @@ class TestUpdateChannelWritesPriority(
         settings.channel_privacy_subscribers = 0
         settings.channel_views_per_subscriber = 100
         creator_map: mock.AsyncMock = mock.AsyncMock()
-        name_map: mock.AsyncMock = mock.AsyncMock()
         validator: mock.MagicMock = mock.MagicMock()
         validator.validate.return_value = None
 
@@ -333,7 +330,6 @@ class TestUpdateChannelWritesPriority(
                     channel_handle='noviews',
                     channel_id='UC_nv',
                     creator_map_backend=creator_map,
-                    name_map_backend=name_map,
                     validator=validator,
                     proxy=None,
                     settings=settings,
@@ -408,7 +404,6 @@ class TestUnknownSubscriberCountOmitsField(
                 channel_handle='inputhandle',
                 channel_id='UC_subs',
                 creator_map_backend=mock.AsyncMock(),
-                name_map_backend=mock.AsyncMock(),
                 validator=validator,
                 proxy=None,
                 settings=settings,
@@ -582,7 +577,6 @@ class TestUpdateChannelTopicFlag(unittest.IsolatedAsyncioTestCase):
                 channel_handle='artist-topic',
                 channel_id='UC_topic0',
                 creator_map_backend=mock.AsyncMock(),
-                name_map_backend=mock.AsyncMock(),
                 validator=validator,
                 proxy=None,
                 settings=settings,

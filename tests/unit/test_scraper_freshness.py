@@ -322,7 +322,7 @@ class TestRssScraper(FreshnessTestCase):
             parse_video_count=MagicMock(return_value=1),
         ):
             self.assertTrue((await yt_rss_scrape.update_channel(
-                't', CHANNEL_ID, AsyncMock(), AsyncMock(), validator,
+                't', CHANNEL_ID, AsyncMock(), validator,
                 settings=self.settings,
             ))[0])
         validator.validate.assert_called_once()

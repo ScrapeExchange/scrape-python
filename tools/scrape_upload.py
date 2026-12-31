@@ -96,7 +96,6 @@ from scrape_exchange.logging import (
 )
 from scrape_exchange.memory_profiler import run_memory_profiler
 from scrape_exchange.metrics_server import start_metrics_server
-from scrape_exchange.name_map import NameMap, NullNameMap, RedisNameMap
 from scrape_exchange.onlyfans.onlyfans_creator import OnlyFansCreator
 from scrape_exchange.redis_client import redis_from_url
 from scrape_exchange.schema_validator import SchemaValidator, fetch_schema_dict
@@ -920,7 +919,6 @@ class AssetProcessor:
 @dataclass(frozen=True)
 class YouTubeChannelProcessorState:
     creator_map: CreatorMap
-    name_map: NameMap
     scrape_queue: ChannelScrapeQueue | None
     exchange_set: RedisExchangeChannelsSet | None
 
@@ -938,14 +936,9 @@ class YouTubeChannelProcessor(AssetProcessor):
         del fm
         del descriptor
         creator_map: CreatorMap
-        name_map: NameMap
         redis_client: aioredis.Redis | None = None
         if settings.redis_dsn:
             creator_map = RedisCreatorMap(
-                settings.redis_dsn,
-                platform='youtube',
-            )
-            name_map = RedisNameMap(
                 settings.redis_dsn,
                 platform='youtube',
             )
@@ -954,10 +947,8 @@ class YouTubeChannelProcessor(AssetProcessor):
             creator_map = FileCreatorMap(
                 settings.youtube_channel_map_file,
             )
-            name_map = NullNameMap()
         return YouTubeChannelProcessorState(
             creator_map=creator_map,
-            name_map=name_map,
             scrape_queue=(
                 channel_queue_from_settings(
                     ChannelScrapeQueueSettings(), redis_client,
@@ -993,11 +984,6 @@ class YouTubeChannelProcessor(AssetProcessor):
             return None
         if handle is not None:
             await state.creator_map.put(channel.channel_id, handle)
-            if channel.title:
-                await state.name_map.put(
-                    asset_title=channel.title,
-                    asset_id=channel.channel_id,
-                )
         if os.path.basename(filename).startswith(CHANNEL_RSS_FILE_PREFIX):
             # An RSS record carries only the stats the RSS scraper read.
             # The server merges uploads field by field, so send it as-is:

@@ -8,7 +8,7 @@ Two callers, same rules:
 * :mod:`tools.yt_channel_scrape` reads the file and turns each
   surviving line into a candidate handle to scrape.
 * :mod:`tools.cleanup_channel_list` rewrites the file in place,
-  resolving display names via the NameMap, dropping duplicates,
+  dropping duplicates,
   and replacing channel IDs with handles where the CreatorMap
   knows the mapping.
 
@@ -421,13 +421,9 @@ def parse_channel_handle(
 
 def looks_like_display_name(entry: str) -> bool:
     '''
-    Return True when *entry* should be looked up in the NameMap
-    rather than treated as a handle or channel id. Whitespace
-    and runs of four or more dots both indicate a free-text
-    display name rather than a YouTube handle. Used by
-    :mod:`tools.cleanup_channel_list` to decide whether to feed
-    a line through the NameMap resolver, and internally by
-    :func:`parse_channel_handle` to skip display-name lines
-    when reading the same file.
+    Return True when *entry* is a free-text display name rather
+    than a handle or channel id. Whitespace and runs of four or
+    more dots both indicate a display name. Used by
+    :func:`parse_channel_handle` to skip display-name lines.
     '''
     return any(c.isspace() for c in entry) or '....' in entry

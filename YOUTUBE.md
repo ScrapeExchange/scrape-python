@@ -816,7 +816,7 @@ spread load evenly without contention on shared buckets.
 Every video and every channel file the scrapers write
 carries a canonical `(creator_id, handle)` derived from
 the same Redis identity maps (`youtube:creator_map`,
-`youtube:handle_map`, `youtube:name_map`). The RSS
+`youtube:handle_map`). The RSS
 scraper trusts the channel scraper to populate these
 maps; the video scraper trusts the RSS scraper to stamp
 them onto each video. The uploaders trust whatever is on

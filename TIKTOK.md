@@ -149,7 +149,6 @@ The creator scraper also maintains TikTok identity maps:
 
 - `tiktok:creator_map` stores `user_id -> username`.
 - `tiktok:handle_map` stores `username -> user_id`.
-- `tiktok:name_map` stores `nickname -> sec_uid`.
 
 These maps mirror the YouTube identity-map pattern, but TikTok
 identity is handle-centric. A username can rename over time, while

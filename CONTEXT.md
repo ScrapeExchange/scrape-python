@@ -182,23 +182,16 @@ with `yt_channel_queue unmark` or `yt_channel_queue rescrape`.
 
 ### Redis identity maps
 
-Three Redis hashes give every direction of lookup between the identity
-properties. Each is keyed by *the thing in its name* and stores the
+Two Redis hashes give both directions of lookup between a channel's id
+and its handle. Each is keyed by *the thing in its name* and stores the
 *other* property as the value.
-
-**name_map** (`youtube:name_map`):
-`title → channel_id`. Keyed by display name. Lookup: "given this title,
-what's the channel?"
-_Note_: Misleadingly named — the key is what we call `title`, not
-`name`. Rename deferred.
 
 **creator_map** (`youtube:creator_map`):
 `channel_id → channel_handle`. Lookup: "given this id, what's the
 current handle?"
 
 **handle_map** (`youtube:handle_map`):
-`channel_handle → channel_id`. **Newly added** to close the lookup
-triangle. Persisted alongside `creator_map` whenever the scraper
+`channel_handle → channel_id`. Persisted alongside `creator_map` whenever the scraper
 resolves a handle. Kept as a denormalised reverse rather than
 inverting `creator_map` on demand because both maps are expected to
 grow to millions of entries — inversion would dominate cleanup-tool
@@ -211,9 +204,6 @@ runtimes.
 - **creator_map** ↔ **handle_map** are *inverses* and must stay
   consistent — every `(id, handle)` in creator_map must appear as
   `(handle, id)` in handle_map.
-- **name_map** is many-to-one in principle (two channels can share a
-  title) but in our data we treat it as one-to-one and surface
-  collisions as conflicts.
 
 ### Deduplication
 
@@ -221,8 +211,7 @@ Two intake entries refer to the same **Channel** when:
 
 1. **By id** — both resolve to the same `channel_id`. Resolution
    pipeline: take the entry's own `channel_id` if present, else look up
-   `handle_map[handle]`, else look up `name_map[title]`. Redis lookups
-   only — no HTTP resolution from the cleanup tool (too slow).
+   `handle_map[handle]`. Redis lookups only — no HTTP resolution from the cleanup tool (too slow).
 2. **By normalized handle** (only when both sides still lack id) —
    their handles match case-insensitively after stripping leading `@`
    and surrounding whitespace. When grouped this way, the canonical
@@ -241,7 +230,7 @@ A "conflict" is a disagreement between two sources of the kind
 captured under "Source precedence". Conflicts between levels 1–4 are
 resolved automatically. Conflicts involving **`channels.lst`** OR
 between Redis identity maps (e.g.
-`name_map[title]` ≠ `handle_map[handle]^-1` for the same channel) are
+`creator_map[id]` ≠ `handle_map[handle]^-1` for the same channel) are
 surfaced interactively. Each conflict carries a **type tag** (e.g.
 "`channels.lst` handle differs from creator_map handle"); every
 interactive prompt offers a "**skip all mismatches of this type**"
@@ -262,7 +251,7 @@ order applies (highest authority first):
    scrape.exchange database.
 3. **Legacy scraped file** — a `channel-*.json.br` file that uses the
    legacy `channel` field or whose handle value fails the hard rules.
-4. **Redis identity maps** — `creator_map`, `handle_map`, `name_map`.
+4. **Redis identity maps** — `creator_map`, `handle_map`.
 5. **channels.lst** — export/backup snapshot; historically the intake
    list, but post-2026-05 the Redis channel scrape queue takes that
    role. Treated as the lowest-trust source on the rare occasions it

@@ -121,7 +121,6 @@ async def _process(
                 creator_queue=creator_queue,
                 settings=settings,
                 creator_map_backend=AsyncMock(),
-                name_map_backend=AsyncMock(),
                 channel_validator=MagicMock(),
                 tier=1,
                 video_queue=video_queue,

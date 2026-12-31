@@ -81,11 +81,6 @@ from scrape_exchange.freshness import (
     save_scrape,
 )
 from scrape_exchange.handle_map import NullHandleMap, RedisHandleMap
-from scrape_exchange.name_map import (
-    NameMap,
-    NullNameMap,
-    RedisNameMap,
-)
 from scrape_exchange.proxy_loader import proxy_file_label
 from scrape_exchange.redis_claim import RedisClaim
 from scrape_exchange.redis_client import redis_from_url
@@ -761,14 +756,12 @@ def _validate_settings(settings: ChannelSettings) -> None:
 
 def _build_identity_maps(
     settings: ChannelSettings,
-) -> tuple[CreatorMap, NullHandleMap | RedisHandleMap, NameMap]:
-    '''Build the creator / handle / name map backends.
+) -> tuple[CreatorMap, NullHandleMap | RedisHandleMap]:
+    '''Build the creator / handle map backends.
 
     Constructor contracts differ and are easy to get wrong:
-    ``RedisCreatorMap`` and ``RedisNameMap`` take a **DSN string** and
-    build their own client, while ``RedisHandleMap`` takes a
-    **pre-built** client. Passing a client to ``RedisNameMap`` crashes
-    the worker at startup.
+    ``RedisCreatorMap`` takes a **DSN string** and builds its own
+    client, while ``RedisHandleMap`` takes a **pre-built** client.
     '''
     if settings.redis_dsn:
         creator_map_backend: CreatorMap = RedisCreatorMap(
@@ -780,20 +773,12 @@ def _build_identity_maps(
                 platform='youtube',
             )
         )
-        name_map_backend: NameMap = RedisNameMap(
-            settings.redis_dsn, platform='youtube',
-        )
     else:
         creator_map_backend = FileCreatorMap(
             settings.channel_map_file,
         )
         handle_map_backend = NullHandleMap()
-        name_map_backend = NullNameMap()
-    return (
-        creator_map_backend,
-        handle_map_backend,
-        name_map_backend,
-    )
+    return creator_map_backend, handle_map_backend
 
 
 def _build_channel_queue(
@@ -1018,11 +1003,9 @@ async def _run_worker(
 
     creator_map_backend: CreatorMap
     handle_map_backend: NullHandleMap | RedisHandleMap
-    name_map_backend: NameMap
     (
         creator_map_backend,
         handle_map_backend,
-        name_map_backend,
     ) = _build_identity_maps(settings)
 
     identity_store: ChannelIdentityStore = ChannelIdentityStore(
@@ -1100,7 +1083,6 @@ async def _run_worker(
                             is_reap_worker=True,
                             shutdown_event=shutdown_event,
                             http_client=http_client,
-                            name_map=name_map_backend,
                             exchange_client=ctx.client,
                         ),
                     )
@@ -1143,7 +1125,6 @@ async def _run_worker(
                     is_reap_worker=False,
                     shutdown_event=shutdown_event,
                     http_client=http_client,
-                    name_map=name_map_backend,
                     exchange_client=ctx.client,
                 )
         finally:
@@ -1774,7 +1755,6 @@ async def _queue_driven_loop(
     is_reap_worker: bool,
     shutdown_event: asyncio.Event,
     http_client: httpx.AsyncClient,
-    name_map: NameMap | None = None,
     exchange_client: ExchangeClient | None = None,
 ) -> None:
     '''Queue-driven main loop.
@@ -1809,7 +1789,6 @@ async def _queue_driven_loop(
                 creator_map_backend=creator_map_backend,
                 http_client=http_client,
                 identity=identity,
-                name_map=name_map,
                 shutdown_event=shutdown_event,
                 active_started_at=active_started_at,
                 record_completed=record_completed,
@@ -2079,7 +2058,6 @@ async def _scrape_scheduled_worker(
     active_started_at: dict[str, float],
     record_completed: Callable[[], None],
     identity: ChannelIdentityStore | None = None,
-    name_map: NameMap | None = None,
     exchange_client: ExchangeClient | None = None,
 ) -> None:
     '''Continuously claim and scrape scheduled channel IDs.'''
@@ -2146,7 +2124,6 @@ async def _scrape_scheduled_worker(
                 creator_map_backend=creator_map_backend,
                 http_client=http_client,
                 identity=identity,
-                name_map=name_map,
                 worker_index=worker_index,
                 exchange_client=exchange_client,
             )
@@ -2490,11 +2467,10 @@ async def _channel_exists_on_exchange(
 async def _self_heal_identity(
     channel: YouTubeChannel,
     identity: ChannelIdentityStore | None,
-    name_map: NameMap | None,
 ) -> None:
-    '''Best-effort write-back of the canonical handle and title
-    discovered during a successful scrape, so creator_map / name_map
-    self-heal. Never raises into the scrape outcome: an
+    '''Best-effort write-back of the canonical handle
+    discovered during a successful scrape, so creator_map and
+    handle_map self-heal. Never raises into the scrape outcome: an
     ``InconsistentIdentityError`` or a backend error is logged and
     swallowed.'''
     cid: str | None = channel.channel_id
@@ -2512,15 +2488,6 @@ async def _self_heal_identity(
             logging.debug(
                 'self-heal identity.bind skipped: not a handle',
                 extra={'channel_id': cid, 'error': str(exc)},
-            )
-    if name_map is not None and cid and channel.title:
-        try:
-            await name_map.put(channel.title, cid)
-        except Exception:
-            logging.warning(
-                'self-heal name_map.put failed',
-                exc_info=True,
-                extra={'channel_id': cid},
             )
 
 
@@ -2763,7 +2730,6 @@ async def _scrape_one_queued(
     creator_map_backend: CreatorMap,
     http_client: httpx.AsyncClient,
     identity: ChannelIdentityStore | None = None,
-    name_map: NameMap | None = None,
     worker_index: int = 0,
     exchange_client: ExchangeClient | None = None,
 ) -> None:
@@ -2774,9 +2740,8 @@ async def _scrape_one_queued(
     ``/channel/<id>``), so a missing creator_map handle does
     not block or divert it. The handle, when present, is only
     a logging label. On a successful scrape the discovered
-    canonical handle and title are bound back into the
-    identity / name maps (best-effort self-heal) when
-    ``identity`` / ``name_map`` are supplied.
+    canonical handle is bound back into the identity maps
+    (best-effort self-heal) when ``identity`` is supplied.
     '''
     member: str = f'i:{channel_id}'
     meta: dict[str, str] = await queue.get_meta(member)
@@ -3076,7 +3041,7 @@ async def _scrape_one_queued(
                 ).inc()
             return
         summary.video_ids_found = len(channel.video_ids)
-        await _self_heal_identity(channel, identity, name_map)
+        await _self_heal_identity(channel, identity)
         try:
             await _enqueue_discovered_channel_links(
                 channel,

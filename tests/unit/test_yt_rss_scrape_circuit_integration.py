@@ -79,7 +79,6 @@ class TestProcessChannelCircuitContract(unittest.TestCase):
             client = MagicMock()
             creator_map = MagicMock()
             creator_map.get = AsyncMock(return_value='handle')
-            name_map = MagicMock()
             channel_validator = MagicMock()
             video_queue = MagicMock()
 
@@ -90,7 +89,6 @@ class TestProcessChannelCircuitContract(unittest.TestCase):
                 creator_queue=creator_queue,
                 settings=settings,
                 creator_map_backend=creator_map,
-                name_map_backend=name_map,
                 channel_validator=channel_validator,
                 tier=1,
                 video_queue=video_queue,
@@ -154,7 +152,6 @@ class TestProcessChannelNon404Errors(unittest.TestCase):
             client = MagicMock()
             creator_map = MagicMock()
             creator_map.get = AsyncMock(return_value='handle')
-            name_map = MagicMock()
             channel_validator = MagicMock()
             video_queue = MagicMock()
 
@@ -165,7 +162,6 @@ class TestProcessChannelNon404Errors(unittest.TestCase):
                 creator_queue=creator_queue,
                 settings=settings,
                 creator_map_backend=creator_map,
-                name_map_backend=name_map,
                 channel_validator=channel_validator,
                 tier=1,
                 video_queue=video_queue,
