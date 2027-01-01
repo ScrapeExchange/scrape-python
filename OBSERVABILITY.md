@@ -65,10 +65,59 @@ scrape_configs:
 4. Access Grafana at `http://localhost:3000` and log in with the default credentials (username: `admin`, password: `admin`).
 5. Import the provided Grafana dashboard by going to "Create" -> "Import" and uploading the `grafana-youtube.json` file. You should now see the metrics from the scrapers visualized in Grafana.
 
-The OnlyFans creator scraper's metrics, including the
-`onlyfans_unavailable_breaker_open` gauge and the `unavailable*` failure
-reasons, are described in
+The OnlyFans creator scraper's metrics are described in
 [docs/onlyfans-creator-scraper.md](docs/onlyfans-creator-scraper.md).
+
+## Missing creators
+
+The TikTok, Instagram, Twitch and OnlyFans creator scrapers treat a
+profile that does not exist the same way:
+
+| Miss in a row | State | Next try |
+| --- | --- | --- |
+| 1st | `soft_unavailable` | after 1 day |
+| 2nd | `soft_unavailable` | after 7 days |
+| 3rd or later | `hard_unavailable` | none, until you requeue it |
+
+Blocks, timeouts and other failures neither count nor reset the count. A
+successful scrape resets it.
+
+**Circuit breaker.** When too many profiles are missing at once, the
+platform or the proxies are the likely cause. Each scraper process looks
+at its last 200 results. It stops making creators `hard_unavailable`
+while more than 20% of the creators it scraped before, or more than 80%
+of all creators, are missing. Those creators are retried after 7 days.
+The breaker needs 50 results before it can open.
+
+| Setting | Default |
+| --- | --- |
+| `CREATOR_UNAVAILABLE_RETRY_INTERVALS` | `86400,604800` seconds |
+| `CREATOR_UNAVAILABLE_BREAKER_WINDOW` | 200 results |
+| `CREATOR_UNAVAILABLE_BREAKER_MIN_SAMPLES` | 50 results |
+| `CREATOR_UNAVAILABLE_BREAKER_THRESHOLD` | 0.2, scraped before |
+| `CREATOR_UNAVAILABLE_BREAKER_OVERALL_THRESHOLD` | 0.8, all |
+
+TikTok and Instagram share these names. For Twitch and OnlyFans, put
+`TWITCH_` or `ONLYFANS_` in front.
+
+**Metrics.** `creator_unavailable_total{platform,state}` counts misses by
+the state they led to: `soft_unavailable`, `hard_unavailable` or
+`held_back` (kept soft by the breaker).
+`creator_unavailable_breaker_open{platform,worker_id}` is 1 while the
+breaker is open. The alerts in `files/prometheus-alerts-scrapers.yml`
+fire when the breaker stays open, or when far more creators than usual
+become `hard_unavailable` in a day.
+
+**Requeueing.** If creators were dropped by mistake, requeue them by
+period. Each gets three new tries:
+
+```bash
+PYTHONPATH=. uv run tools/scrape_queue.py --platform tiktok rescrape \
+    --state hard_unavailable --since 2027-01-31T18:00 --dry-run
+```
+
+Leave out `--dry-run` to requeue them. They become due at random moments
+within an hour; change that with `--spread SECONDS`.
 
 ## Logs
 The scrapers emit logs in a structured JSON format by default, which can be easily ingested by log management systems such as Elasticsearch or Splunk. If you want to read the logs in a more human-readable format, you can use the following command to de-jsonify the logs:

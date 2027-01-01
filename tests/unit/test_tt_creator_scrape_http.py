@@ -226,6 +226,7 @@ class TestProcessCreatorHttp(unittest.IsolatedAsyncioTestCase):
             queue: MagicMock = MagicMock()
             queue.update_tier = AsyncMock()
             queue.release = AsyncMock()
+            queue.forget_unavailable = AsyncMock()
             maps: MagicMock = MagicMock()
             maps.user_id_to_username.put = AsyncMock()
             maps.username_to_user_id.put = AsyncMock()

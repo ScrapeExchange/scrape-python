@@ -67,7 +67,7 @@ def probe_outcome_from_response(outcome: ResponseOutcome) -> ProbeOutcome:
     '''Map a validated response to a probe outcome.'''
     if outcome in (ResponseOutcome.OK, ResponseOutcome.VALID_EMPTY):
         return ProbeOutcome.OK
-    if outcome == ResponseOutcome.FINAL:
+    if outcome in (ResponseOutcome.FINAL, ResponseOutcome.RESTRICTED):
         return ProbeOutcome.TARGET_GONE
     return ProbeOutcome.FAILED
 

@@ -22,12 +22,17 @@ def _user_detail_error(status: int | None) -> TikTokProfileResponseError:
 class TestClassifier(unittest.TestCase):
 
     def test_account_statuses_are_unavailable(self) -> None:
-        for status in (10221, 10202, 209002):
+        for status in (10221, 10202):
             with self.subTest(status=status):
                 self.assertEqual(
                     classify_tiktok_error(_user_detail_error(status)),
                     'unavailable',
                 )
+
+    def test_restricted_account_is_not_unavailable(self) -> None:
+        self.assertEqual(
+            classify_tiktok_error(_user_detail_error(209002)), 'restricted',
+        )
 
     def test_unknown_user_detail_status_is_transient(self) -> None:
         for status in (10201, 102210):

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from scrape_exchange.creator_queue import MissResult
 from scrape_exchange.file_management import (
     AssetFileManagement,
 )
@@ -176,6 +177,11 @@ def _settings(**overrides: object) -> MagicMock:
         '168:1000000,336:100000,720:10000,4320:0',
     )
     s.min_subs = overrides.get('min_subs', 0)
+    s.creator_unavailable_retry_intervals = '86400,604800'
+    s.creator_unavailable_breaker_window = 200
+    s.creator_unavailable_breaker_min_samples = 50
+    s.creator_unavailable_breaker_threshold = 0.2
+    s.creator_unavailable_breaker_overall_threshold = 0.8
     return s
 
 
@@ -423,6 +429,11 @@ class TestHandleFailure(unittest.IsolatedAsyncioTestCase):
         q: MagicMock = MagicMock()
         q.release = AsyncMock()
         q.remove = AsyncMock()
+        q.forget_unavailable = AsyncMock()
+        q.record_unavailable = AsyncMock(return_value=MissResult(
+            availability='soft_unavailable', count=1,
+            delay_seconds=86400.0,
+        ))
         return q
 
     async def test_transient_releases_with_retry(self) -> None:
@@ -474,28 +485,46 @@ class TestHandleFailure(unittest.IsolatedAsyncioTestCase):
             1800,
         )
 
-    async def test_banned_account_is_removed(self) -> None:
+    async def test_banned_account_is_a_miss(self) -> None:
         q: MagicMock = self._queue()
         s: MagicMock = _settings()
         reason: str = await tool._handle_failure(
             tool.TikTokProfileResponseError(
                 {'statusCode': 10221}, 'empty userInfo payload',
             ),
-            'u', q, s,
+            'u', q, s, claim='w:1',
         )
         self.assertEqual(reason, 'unavailable')
-        q.remove.assert_awaited_once_with('u')
+        self.assertEqual(
+            q.record_unavailable.await_args.args,
+            ('u', 'w:1', [86400.0, 604800.0]),
+        )
+        q.remove.assert_not_awaited()
         q.release.assert_not_awaited()
 
-    async def test_unavailable_removes(self) -> None:
+    async def test_restricted_account_keeps_its_normal_interval(
+        self,
+    ) -> None:
+        q: MagicMock = self._queue()
+        reason: str = await tool._handle_failure(
+            tool.TikTokProfileResponseError(
+                {'statusCode': 209002}, 'empty userInfo payload',
+            ),
+            'u', q, _settings(),
+        )
+        self.assertEqual(reason, 'restricted')
+        q.release.assert_awaited_once_with('u')
+        q.record_unavailable.assert_not_awaited()
+
+    async def test_error_text_is_no_proof_of_a_missing_account(self) -> None:
         q: MagicMock = self._queue()
         s: MagicMock = _settings()
         reason: str = await tool._handle_failure(
             RuntimeError('user not found'), 'u', q, s,
         )
-        self.assertEqual(reason, 'unavailable')
-        q.remove.assert_awaited_once_with('u')
-        q.release.assert_not_awaited()
+        self.assertEqual(reason, 'other')
+        q.record_unavailable.assert_not_awaited()
+        q.release.assert_awaited_once_with('u')
 
     async def test_other_releases_normally(self) -> None:
         q: MagicMock = self._queue()
@@ -870,6 +899,11 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
         q: MagicMock = MagicMock()
         q.release = AsyncMock()
         q.remove = AsyncMock()
+        q.forget_unavailable = AsyncMock()
+        q.record_unavailable = AsyncMock(return_value=MissResult(
+            availability='soft_unavailable', count=1,
+            delay_seconds=86400.0,
+        ))
         q.park_low_subs = AsyncMock()
         q.update_tier = AsyncMock()
         return q
@@ -1017,14 +1051,15 @@ class TestProcessCreator(unittest.IsolatedAsyncioTestCase):
         s: MagicMock = _settings()
         with patch.object(
             tool, '_load_profile_page',
-            AsyncMock(side_effect=RuntimeError('user not found')),
+            AsyncMock(return_value=({'statusCode': 10202}, {})),
         ):
             await tool._process_creator(
                 'ghost', 'http://p:8080',
                 tool.BrowserCreatorFetcher(pool), q, video_q, self.fm, s,
                 '0', 'p', self._identity_maps(),
             )
-        q.remove.assert_awaited_once_with('ghost')
+        q.record_unavailable.assert_awaited_once()
+        q.remove.assert_not_awaited()
         q.update_tier.assert_not_awaited()
 
     async def test_below_min_subs_is_parked_and_not_persisted(

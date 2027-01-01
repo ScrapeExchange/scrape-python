@@ -21,7 +21,8 @@ from scrape_exchange.asset_names import (
 from scrape_exchange.async_scope import run_async
 from scrape_exchange.browser_tmpdir import isolate_browser_tmpdir
 from scrape_exchange.connectivity import log_failure
-from scrape_exchange.creator_queue import RedisCreatorQueue
+from scrape_exchange.creator_queue import MissResult, RedisCreatorQueue
+from scrape_exchange.creator_unavailable import build_breaker, record_miss
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.freshness import (
     FreshnessIndex,
@@ -45,7 +46,6 @@ from scrape_exchange.onlyfans.settings import (
     OnlyFansScraperSettings,
     parse_like_priority_queues,
 )
-from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.proxy_loader import proxy_file_label
 from scrape_exchange.retry_jitter import delay_after, jittered_retry_delay
 from scrape_exchange.scraper_metrics import (
@@ -62,6 +62,7 @@ from scrape_exchange.scraper_supervisor import (
     METRIC_CONCURRENCY,
     METRIC_NUM_PROCESSES,
 )
+from scrape_exchange.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.wait_tracking import ScrapeTimer
 
@@ -142,92 +143,80 @@ async def _owns_claim(
 async def _retry_creator(
     username: str, queue: RedisCreatorQueue, settings: OnlyFansScraperSettings,
     owner: str, exc: Exception, *, startup: bool = False,
-    startup_backoff_seconds: float = 0.0, removal_allowed: bool = True,
+    startup_backoff_seconds: float = 0.0,
     breaker: UnavailableBreaker | None = None,
     previously_scraped: bool = False,
 ) -> str:
     '''Reschedule or retire a creator after a failed scrape.
 
-    404/410 profiles are re-checked a day apart and excluded after
-    ``creator_unavailable_max_attempts`` consecutive misses. Exclusion,
-    not ``remove()``: orphan recovery would re-queue a removed member.
-    The outcome is recorded in *breaker* before the removal decision, so
-    the 404 that opens the breaker cannot itself retire a creator.
+    404/410 profiles go through the soft and hard unavailable states.
     '''
     if not await _owns_claim(queue, username, owner):
         return 'claim_lost'
     fraction: float = settings.creator_retry_jitter_fraction
-    unavailable: bool = (
-        isinstance(exc, ProfileUnavailableError) and not startup
-    )
-    if breaker is not None and not startup:
-        breaker.record(
-            previously_scraped=previously_scraped, unavailable=unavailable,
-        )
-        removal_allowed = removal_allowed and not breaker.is_open
-    evidence: dict[str, Any] = {}
-    removed: bool = False
-    count: int = 0
     outcome: str
-    delay: float = 0.0
-    if unavailable:
-        state: dict[str, Any] = await queue.get_scrape_state(username)
-        count = int(state.get('unavailable_count') or 0) + 1
-        status: str = 'unavailable'
-        if count >= settings.creator_unavailable_max_attempts:
-            if removal_allowed:
-                removed = True
-                outcome = 'unavailable_removed'
-            else:
-                outcome = 'unavailable_deferred'
+    delay: float | None
+    extra: dict[str, Any] = {}
+    if isinstance(exc, ProfileUnavailableError) and not startup:
+        miss: MissResult = await record_miss(
+            queue, username, owner, settings, 'onlyfans',
+            breaker=breaker, previously_scraped=previously_scraped,
+            jitter_fraction=fraction, error=type(exc).__name__,
+            worker_id=owner,
+        )
+        if miss.availability is None:
+            return 'claim_lost'
+        delay = miss.delay_seconds
+        outcome = (
+            'unavailable_removed' if delay is None
+            else 'unavailable_deferred' if miss.held_back
+            else 'unavailable'
+        )
+        extra = {
+            'availability': miss.availability,
+            'unavailable_count': miss.count,
+        }
+    else:
+        if breaker is not None and not startup:
+            breaker.record(
+                previously_scraped=previously_scraped, unavailable=False,
+            )
+        if startup:
+            outcome = 'failed'
+            delay = delay_after(startup_backoff_seconds, fraction)
+        elif isinstance(exc, ProfileBlockedError):
+            outcome = 'rate_limit'
+            delay = delay_after(
+                max(settings.creator_retry_interval_seconds,
+                    settings.blocked_cooldown_seconds),
+                fraction,
+            )
         else:
-            outcome = 'unavailable'
-        evidence['unavailable_count'] = 0 if removed else count
-        delay = jittered_retry_delay(
-            settings.creator_unavailable_retry_interval_seconds, fraction,
+            outcome = 'failed'
+            delay = jittered_retry_delay(
+                settings.creator_retry_interval_seconds, fraction,
+            )
+        await queue.record_scrape_failure(
+            username, status=outcome, error=type(exc).__name__,
+            worker_id=owner,
         )
-    elif isinstance(exc, ProfileBlockedError) and not startup:
-        status = outcome = 'rate_limit'
-        evidence['unavailable_count'] = 0
-        delay = delay_after(
-            max(settings.creator_retry_interval_seconds,
-                settings.blocked_cooldown_seconds),
-            fraction,
-        )
-    elif startup:
-        status = outcome = 'failed'
-        delay = delay_after(startup_backoff_seconds, fraction)
-    else:
-        status = outcome = 'failed'
-        evidence['unavailable_count'] = 0
-        delay = jittered_retry_delay(
-            settings.creator_retry_interval_seconds, fraction,
-        )
-    await queue.record_scrape_failure(
-        username, status=status, error=type(exc).__name__, worker_id=owner,
-        evidence=evidence or None,
-    )
-    if not await _owns_claim(queue, username, owner):
-        return 'claim_lost'
-    if removed:
-        await queue.exclude(username)
-    else:
+        if not await _owns_claim(queue, username, owner):
+            return 'claim_lost'
         await queue.reschedule_in(username, delay)
+    if delay is not None:
         METRIC_SCRAPE_RETRIES.labels(
             **LABELS, api='browser', reason=outcome,
         ).inc()
-    retry_text: str = 'removed from queue' if removed else (
+    retry_text: str = 'removed from queue' if delay is None else (
         f'retry in {delay:.0f}s'
     )
     log_failure(
         _LOGGER, exc,
         f'Creator @{username}: {outcome}; {retry_text}',
         extra={**LABELS, 'username': username, 'reason': outcome,
-               'retry_seconds': None if removed else delay,
-               'removed': removed,
-               'unavailable_count': count if unavailable else None,
+               'retry_seconds': delay, 'removed': delay is None,
                'error_type': type(exc).__name__,
-               'worker_id': str(settings.worker_id)},
+               'worker_id': str(settings.worker_id), **extra},
     )
     return outcome
 
@@ -466,14 +455,8 @@ async def run_daemon(settings: OnlyFansScraperSettings) -> None:
         )
         proxies: list[str | None] = list(settings.proxies) or [None]
         count: int = min(settings.concurrency, len(proxies))
-        breaker: UnavailableBreaker = UnavailableBreaker(
-            window=settings.creator_unavailable_breaker_window,
-            min_samples=settings.creator_unavailable_breaker_min_samples,
-            threshold=settings.creator_unavailable_breaker_threshold,
-            overall_threshold=(
-                settings.creator_unavailable_breaker_overall_threshold
-            ),
-            worker_id=str(settings.worker_id),
+        breaker: UnavailableBreaker = build_breaker(
+            settings, 'onlyfans', str(settings.worker_id),
         )
         async with asyncio.TaskGroup() as group:
             group.create_task(_queue_maintenance(queue))

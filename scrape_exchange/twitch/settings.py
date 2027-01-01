@@ -10,11 +10,12 @@ from pydantic_settings import (
 )
 
 from scrape_exchange.creator_queue import parse_priority_queues
+from scrape_exchange.creator_unavailable import CreatorUnavailableSettings
 from scrape_exchange.proxy_loader import ProxyCatalog, set_active_catalog
-from scrape_exchange.settings import ScraperSettings, normalize_log_level
+from scrape_exchange.settings import normalize_log_level
 
 
-class TwitchScraperSettings(ScraperSettings):
+class TwitchScraperSettings(CreatorUnavailableSettings):
     model_config = SettingsConfigDict(env_prefix='TWITCH_')
 
     username: str | None = Field(

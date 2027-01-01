@@ -22,8 +22,14 @@ from scrape_exchange.asset_names import (
 )
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import (
+    MissResult,
     RedisCreatorQueue,
     parse_priority_queues,
+)
+from scrape_exchange.creator_unavailable import (
+    STATE_COUNT_INTERVAL_SECONDS,
+    build_breaker,
+    record_miss,
 )
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.freshness import (
@@ -61,6 +67,7 @@ from scrape_exchange.twitch.twitch_session_pool import (
     DIRECT_PROXY,
     TwitchSessionPool,
 )
+from scrape_exchange.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.wait_tracking import ScrapeTimer
 from scrape_exchange.watchdog import Watchdog
@@ -140,12 +147,15 @@ async def process_creator(
     username: str, proxy: str, pool: TwitchSessionPool,
     queue: RedisCreatorQueue, fm: AssetFileManagement,
     settings: TwitchScraperSettings, worker_id: str, claim_owner: str,
+    breaker: UnavailableBreaker | None = None,
 ) -> str | None:
     timer: ScrapeTimer = ScrapeTimer.start()
     labels: dict[str, str] = _labels(proxy, worker_id)
     outcome: str = 'failure'
     if not await _owns_claim(queue, username, claim_owner):
         return 'claim_lost'
+    prior: dict = await queue.get_scrape_state(username)
+    previously_scraped: bool = bool(prior.get('last_success_at'))
     await queue.record_scrape_attempt(username, worker_id=worker_id)
     try:
         # fetch_profile bounds its Playwright calls with Playwright's own
@@ -179,6 +189,10 @@ async def process_creator(
             },
         )
         await queue.release(username)
+        if breaker is not None:
+            breaker.record(
+                previously_scraped=previously_scraped, unavailable=False,
+            )
         METRIC_SCRAPES_COMPLETED.labels(
             **labels, channel_status='none',
         ).inc()
@@ -191,13 +205,34 @@ async def process_creator(
         reason: str = classify_twitch_error(exc)
         if not await _owns_claim(queue, username, claim_owner):
             return 'claim_lost'
-        await queue.record_scrape_failure(
-            username, status=reason, error=type(exc).__name__,
-            worker_id=worker_id,
-        )
-        if reason in ('unavailable', 'identity_conflict'):
-            await queue.exclude(username)
+        extra: dict[str, object] = {}
+        if reason == 'unavailable':
+            miss: MissResult = await record_miss(
+                queue, username, claim_owner, settings, PLATFORM,
+                breaker=breaker, previously_scraped=previously_scraped,
+                jitter_fraction=0.25, error=type(exc).__name__,
+                worker_id=worker_id,
+            )
+            if miss.availability is None:
+                return 'claim_lost'
+            extra = {
+                'availability': miss.availability,
+                'unavailable_count': miss.count,
+                'retry_seconds': miss.delay_seconds,
+            }
         else:
+            if breaker is not None:
+                breaker.record(
+                    previously_scraped=previously_scraped,
+                    unavailable=False,
+                )
+            await queue.record_scrape_failure(
+                username, status=reason, error=type(exc).__name__,
+                worker_id=worker_id,
+            )
+        if reason == 'identity_conflict':
+            await queue.exclude(username)
+        elif reason != 'unavailable':
             delay: float = (
                 settings.creator_bot_cooldown_seconds
                 if reason == 'rate_limit'
@@ -212,6 +247,7 @@ async def process_creator(
         log_failure(
             _LOGGER, exc,
             f'Twitch profile {username}: {reason}',
+            extra=extra,
         )
         return reason
     finally:
@@ -226,6 +262,7 @@ async def process_creator(
 async def _proxy_task(
     proxy: str, pool: TwitchSessionPool, queue: RedisCreatorQueue,
     fm: AssetFileManagement, settings: TwitchScraperSettings, worker_id: str,
+    breaker: UnavailableBreaker | None = None,
 ) -> None:
     claim_owner: str = f'{worker_id}:{uuid4().hex}'
     cooldown: float = settings.creator_bot_cooldown_seconds
@@ -241,7 +278,7 @@ async def _proxy_task(
             continue
         result: str | None = await process_creator(
             batch[0][0], proxy, pool, queue, fm, settings,
-            worker_id, claim_owner,
+            worker_id, claim_owner, breaker,
         )
         if result not in ('rate_limit', 'transient'):
             cooldown = settings.creator_bot_cooldown_seconds
@@ -271,6 +308,7 @@ async def _maintenance(
     queue: RedisCreatorQueue, settings: TwitchScraperSettings, worker_id: str,
 ) -> None:
     next_recovery: float = 0
+    next_state_count: float = 0
     statuses: set[str] = set()
     while True:
         Watchdog.get().touch_work()
@@ -290,13 +328,18 @@ async def _maintenance(
             platform=PLATFORM, scraper=SCRAPER, entity='creator',
             state='queued', worker_id=worker_id,
         ).set(sum(sizes.values()))
-        counts: dict[str, int] = await queue.count_by_scrape_status()
-        statuses.update(counts)
-        for status in statuses:
-            METRIC_CREATOR_SCRAPE_STATE_SIZE.labels(
-                platform=PLATFORM, scraper=SCRAPER, worker_id=worker_id,
-                status=status,
-            ).set(counts.get(status, 0))
+        if time.monotonic() >= next_state_count:
+            # Reads every state record, so not on every pass.
+            counts: dict[str, int] = await queue.count_by_scrape_status()
+            statuses.update(counts)
+            for status in statuses:
+                METRIC_CREATOR_SCRAPE_STATE_SIZE.labels(
+                    platform=PLATFORM, scraper=SCRAPER,
+                    worker_id=worker_id, status=status,
+                ).set(counts.get(status, 0))
+            next_state_count = (
+                time.monotonic() + STATE_COUNT_INTERVAL_SECONDS
+            )
         await asyncio.sleep(settings.creator_queue_idle_poll_seconds)
 
 
@@ -333,11 +376,14 @@ async def run_worker(ctx: ScraperRunContext) -> None:
             _LOGGER.info(f'Saved {filename}')
             return
         queue = build_queue(settings, worker_id)
+        breaker: UnavailableBreaker = build_breaker(
+            settings, PLATFORM, worker_id,
+        )
         async with asyncio.TaskGroup() as group:
             group.create_task(_maintenance(queue, settings, worker_id))
             for proxy in proxies:
                 group.create_task(_proxy_task(
-                    proxy, pool, queue, fm, settings, worker_id,
+                    proxy, pool, queue, fm, settings, worker_id, breaker,
                 ))
     finally:
         try:

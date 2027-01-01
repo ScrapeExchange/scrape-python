@@ -24,6 +24,7 @@ import time
 
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import (
@@ -42,9 +43,16 @@ from scrape_exchange.asset_names import (
 from scrape_exchange.connectivity import log_failure
 from scrape_exchange.creator_queue import (
     DEFAULT_ORPHAN_RECOVERY_INTERVAL_SECONDS,
+    MissResult,
     RedisCreatorQueue,
     TierConfig,
     parse_priority_queues,
+)
+from scrape_exchange.creator_unavailable import (
+    STATE_COUNT_INTERVAL_SECONDS,
+    CreatorUnavailableSettings,
+    build_breaker,
+    record_miss,
 )
 from scrape_exchange.file_management import AssetFileManagement
 from scrape_exchange.freshness import (
@@ -92,6 +100,7 @@ from scrape_exchange.settings import (
     ScraperSettings,
     normalize_log_level,
 )
+from scrape_exchange.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.watchdog import Watchdog
 from scrape_exchange.worker_id import get_worker_id
@@ -131,7 +140,7 @@ class InstagramProfileJsonTimeoutError(RuntimeError):
         self.evidence: dict = evidence
 
 
-class CreatorSettings(InstagramScraperSettings):
+class CreatorSettings(CreatorUnavailableSettings, InstagramScraperSettings):
     '''Configuration for ``ig_creator_scrape.py``.'''
 
     metrics_port: int = Field(
@@ -597,15 +606,30 @@ async def _handle_failure(
     proxy_ip: str,
     proxy_port: str,
     evidence: dict | None = None,
+    *,
+    claim: str | None = None,
+    breaker: UnavailableBreaker | None = None,
+    previously_scraped: bool = False,
 ) -> str:
     reason: str = classify_instagram_error(exc)
     exception_evidence: dict | None = getattr(exc, 'evidence', None)
     if exception_evidence is not None:
         evidence = exception_evidence
     retry_interval: float | None = None
+    miss: MissResult | None = None
     if reason == 'unavailable':
-        await queue.remove(username)
-    elif reason == 'unknown_followers':
+        miss = await record_miss(
+            queue, username, claim or worker_id, settings, PLATFORM,
+            breaker=breaker, previously_scraped=previously_scraped,
+            jitter_fraction=settings.creator_retry_jitter_fraction,
+            error=str(exc), worker_id=worker_id, proxy_ip=proxy_ip,
+            evidence=evidence,
+        )
+    elif breaker is not None:
+        breaker.record(
+            previously_scraped=previously_scraped, unavailable=False,
+        )
+    if reason == 'unknown_followers':
         retry_interval = (
             settings.creator_unknown_followers_retry_interval_seconds
         )
@@ -636,14 +660,15 @@ async def _handle_failure(
     )
     failure_evidence: dict = dict(evidence or {})
     failure_evidence['next_due_at'] = next_due_at
-    await queue.record_scrape_failure(
-        username,
-        status=reason,
-        error=str(exc),
-        worker_id=worker_id,
-        proxy_ip=proxy_ip,
-        evidence=failure_evidence,
-    )
+    if miss is None:
+        await queue.record_scrape_failure(
+            username,
+            status=reason,
+            error=str(exc),
+            worker_id=worker_id,
+            proxy_ip=proxy_ip,
+            evidence=failure_evidence,
+        )
     log_failure(
         _LOGGER, exc,
         'Instagram creator scrape failed',
@@ -668,6 +693,8 @@ async def _handle_failure(
                 list(failure_evidence.get('detected_markers') or []),
             ),
             'next_due_at': next_due_at,
+            'availability': miss.availability if miss else None,
+            'unavailable_count': miss.count if miss else None,
         },
     )
     return reason
@@ -682,10 +709,16 @@ async def _process_creator(
     settings: CreatorSettings,
     worker_id: str,
     proxy_ip: str,
+    claim: str | None = None,
+    breaker: UnavailableBreaker | None = None,
 ) -> str | None:
     timer: ScrapeTimer = ScrapeTimer.start()
     proxy_port: str = extract_proxy_port(proxy)
     evidence: dict | None = None
+    previously_scraped: bool = False
+    if breaker is not None:
+        prior: dict = await queue.get_scrape_state(username)
+        previously_scraped = bool(prior.get('last_success_at'))
     await queue.record_scrape_attempt(
         username, worker_id=worker_id, proxy_ip=proxy_ip,
     )
@@ -718,6 +751,10 @@ async def _process_creator(
             proxy_ip=proxy_ip,
             evidence=success_evidence,
         )
+        if breaker is not None:
+            breaker.record(
+                previously_scraped=previously_scraped, unavailable=False,
+            )
         METRIC_SCRAPES_COMPLETED.labels(
             platform=PLATFORM,
             scraper=SCRAPER_LABEL,
@@ -743,7 +780,8 @@ async def _process_creator(
     except Exception as exc:
         reason: str = await _handle_failure(
             exc, username, queue, settings, worker_id, proxy_ip,
-            proxy_port, evidence,
+            proxy_port, evidence, claim=claim, breaker=breaker,
+            previously_scraped=previously_scraped,
         )
         METRIC_SCRAPE_FAILURES.labels(
             platform=PLATFORM,
@@ -777,6 +815,7 @@ async def _proxy_worker(
     settings: CreatorSettings,
     shutdown_event: asyncio.Event,
     worker_id: str,
+    breaker: UnavailableBreaker | None = None,
 ) -> None:
     proxy_ip: str = extract_proxy_ip(proxy)
     proxy_port: str = extract_proxy_port(proxy)
@@ -784,12 +823,16 @@ async def _proxy_worker(
     circuit_events: int = 0
     while not shutdown_event.is_set():
         Watchdog.get().touch_work()
+        # Every task here shares worker_id, so that cannot tell claims
+        # apart.
+        claim: str = f'{worker_id}:{uuid4().hex}'
         try:
             batch: list[tuple[str, str, float]] = (
                 await queue.claim_batch(
                     1,
                     worker_id,
                     claim_ttl=settings.creator_claim_ttl_seconds,
+                    claim_identity=claim,
                 )
             )
         except Exception as exc:
@@ -814,7 +857,7 @@ async def _proxy_worker(
         username: str = batch[0][0]
         outcome: str | None = await _process_creator(
             username, proxy, pool, queue, fm, settings,
-            worker_id, proxy_ip,
+            worker_id, proxy_ip, claim, breaker,
         )
         if outcome != 'rate_limit':
             consecutive_bot_failures = 0
@@ -879,6 +922,7 @@ async def _maintenance_loop(
 ) -> None:
     loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
     next_orphan_recovery_at: float = 0.0
+    next_state_count_at: float = 0.0
     while not shutdown_event.is_set():
         Watchdog.get().touch_work()
         try:
@@ -905,16 +949,19 @@ async def _maintenance_loop(
                     state=f'tier:{tier}',
                     worker_id=worker_id,
                 ).set(count)
-            state_counts: dict[str, int] = (
-                await queue.count_by_scrape_status()
-            )
-            for status, count in state_counts.items():
-                METRIC_CREATOR_SCRAPE_STATE_SIZE.labels(
-                    platform=PLATFORM,
-                    scraper=SCRAPER_LABEL,
-                    status=status,
-                    worker_id=worker_id,
-                ).set(count)
+            if now >= next_state_count_at:
+                # Reads every state record, so not on every pass.
+                state_counts: dict[str, int] = (
+                    await queue.count_by_scrape_status()
+                )
+                for status, count in state_counts.items():
+                    METRIC_CREATOR_SCRAPE_STATE_SIZE.labels(
+                        platform=PLATFORM,
+                        scraper=SCRAPER_LABEL,
+                        status=status,
+                        worker_id=worker_id,
+                    ).set(count)
+                next_state_count_at = now + STATE_COUNT_INTERVAL_SECONDS
         except Exception as exc:
             _LOGGER.warning(
                 'Instagram maintenance loop pass failed',
@@ -988,11 +1035,14 @@ async def _run_worker(ctx: ScraperRunContext) -> None:
     active_proxies: list[str] = ready[
         :_effective_creator_concurrency(settings, len(ready))
     ]
+    breaker: UnavailableBreaker = build_breaker(
+        settings, PLATFORM, worker_id,
+    )
     worker_tasks: list[asyncio.Task] = [
         asyncio.create_task(
             _proxy_worker(
                 proxy, pool, queue, fm, settings,
-                shutdown_event, worker_id,
+                shutdown_event, worker_id, breaker,
             ),
         )
         for proxy in active_proxies

@@ -72,8 +72,14 @@ class TestUserDetail(unittest.TestCase):
             validate_user_detail(200, _user(0, user={})), SOFT,
         )
 
+    def test_restricted_account_status(self) -> None:
+        self.assertEqual(
+            validate_user_detail(200, {'statusCode': 209002}),
+            ResponseOutcome.RESTRICTED,
+        )
+
     def test_final_account_statuses(self) -> None:
-        for code in (10221, 10202, 209002):
+        for code in (10221, 10202):
             with self.subTest(code=code):
                 self.assertEqual(
                     validate_user_detail(
@@ -617,7 +623,7 @@ class TestFixes(unittest.IsolatedAsyncioTestCase):
             side_effect=redis_exceptions.ConnectionError('redis down'),
         )
         queue.update_tier = AsyncMock()
-        queue.remove = AsyncMock()
+        queue.forget_unavailable = AsyncMock()
         fetcher: MagicMock = MagicMock()
         fetcher.scrape = AsyncMock(return_value=creator)
         fm: MagicMock = MagicMock()

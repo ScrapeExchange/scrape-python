@@ -239,10 +239,15 @@ re-tiered after their first successful profile scrape.
 
 Creator failures are classified by `classify_tiktok_error()`:
 
-- `unavailable` creators are removed from the queue. This includes
-  accounts TikTok reports as banned, missing or unavailable
-  (user-detail status 10221, 10202 or 209002), which do not feed the
-  bot-detection circuit.
+- `unavailable` means TikTok reports the account as banned or missing
+  (user-detail status 10221 or 10202). The creator is retried after 1
+  day and then 7 days (`soft_unavailable`). The third miss in a row
+  takes it out of the queue (`hard_unavailable`) until you requeue it.
+  See [OBSERVABILITY.md](OBSERVABILITY.md#missing-creators) for the
+  settings and the circuit breaker.
+- `restricted` accounts (status 209002) exist, but the anonymous
+  profile page does not show them. They are released at the normal tier
+  interval and never leave the queue.
 - `transient`, `auth`, and `rate_limit` failures are released with a
   retry floor and jitter.
 - `local` failures (our own disk, storage or queue failed, not
@@ -531,7 +536,7 @@ Important signals include:
   `tiktok_session_probe_all_failed`
 
 `scrape_failures_total` reasons are `rate_limit`, `unavailable`,
-`auth`, `signing`, `transient`, `local` (our own disk, storage or
+`restricted`, `auth`, `signing`, `transient`, `local` (our own disk, storage or
 queue failed) and `other`.
 
 For the creator scraper, queue growth with rising `rate_limit` or

@@ -740,10 +740,19 @@ METRIC_QUEUE_CONNECTION_ERRORS: Counter = Counter(
     ['platform', 'scraper', 'operation'],
 )
 
-METRIC_ONLYFANS_UNAVAILABLE_BREAKER_OPEN: Gauge = Gauge(
-    'onlyfans_unavailable_breaker_open',
-    '1 while the OnlyFans creator scraper holds back removals of 404 '
-    'profiles because 404s look systemic, else 0.',
-    ['worker_id'],
+METRIC_CREATOR_UNAVAILABLE_BREAKER_OPEN: Gauge = Gauge(
+    'creator_unavailable_breaker_open',
+    '1 while a creator scraper holds back removals of missing '
+    'profiles because misses look systemic, else 0.',
+    ['platform', 'worker_id'],
     multiprocess_mode='livemostrecent',
+)
+
+# ``state``: ``soft_unavailable`` (will be retried), ``held_back``
+# (also retried: due to become hard while the breaker was open) or
+# ``hard_unavailable`` (left the queue until an operator requeues it).
+METRIC_CREATOR_UNAVAILABLE: Counter = Counter(
+    'creator_unavailable_total',
+    'Missing creator profiles, by the state the miss led to.',
+    ['platform', 'state'],
 )

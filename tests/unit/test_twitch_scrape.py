@@ -246,10 +246,28 @@ class TestTwitchScrape(unittest.IsolatedAsyncioTestCase):
             await self.process()
         self.assertEqual(cancelled, [])
 
-    async def test_only_definitive_unavailable_is_terminal(self) -> None:
+    async def test_third_miss_is_hard_and_keeps_user_id(self) -> None:
+        await self.queue.record_scrape_success(
+            'example', follower_count=0, evidence={'user_id': '123'},
+        )
+        state: str
+        for state in ('queued', 'queued', 'hard_unavailable'):
+            await self.queue.reschedule('example')
+            await self.queue.claim_batch(1, 'test')
+            with patch('tools.tw_creator_scrape.fetch_profile',
+                       AsyncMock(side_effect=ProfileUnavailableError())):
+                self.assertEqual(await self.process(), 'unavailable')
+            self.assertEqual(
+                (await self.queue.show_member('example'))['state'], state,
+            )
+        self.assertEqual(
+            (await self.queue.get_scrape_state('example'))['user_id'], '123',
+        )
+
+    async def test_one_failure_keeps_creator_queued(self) -> None:
         for error, reason, expected_state in (
             (ProfileRateLimitError(), 'rate_limit', 'queued'),
-            (ProfileUnavailableError(), 'unavailable', 'removed'),
+            (ProfileUnavailableError(), 'unavailable', 'queued'),
         ):
             with self.subTest(reason=reason):
                 await self.queue.reschedule('example')

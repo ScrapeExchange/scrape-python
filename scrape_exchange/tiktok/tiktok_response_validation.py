@@ -31,15 +31,16 @@ class ResponseOutcome(StrEnum):
     HTTP_ERROR = 'http_error'
     SOFT_BLOCK = 'soft_block'
     FINAL = 'final'
+    RESTRICTED = 'restricted'
     MALFORMED = 'malformed'
 
 
 # User-detail statuses that belong to the account, not the session:
-# 10221 (banned), 10202 (does not exist), 209002 (unavailable;
-# meaning unconfirmed). Other endpoints have no known final codes.
-USER_DETAIL_FINAL_STATUSES: frozenset[int] = frozenset(
-    {10221, 10202, 209002},
-)
+# 10221 (banned) and 10202 (does not exist). Other endpoints have no
+# known final codes.
+USER_DETAIL_FINAL_STATUSES: frozenset[int] = frozenset({10221, 10202})
+# The account exists, but the anonymous profile page does not show it.
+USER_DETAIL_RESTRICTED_STATUS: int = 209002
 
 ENDPOINT_USER_DETAIL: str = 'user_detail'
 ENDPOINT_ITEM_LIST: str = 'item_list'
@@ -96,6 +97,8 @@ def validate_user_detail(
     code: int | None = internal_status(body)
     if code in USER_DETAIL_FINAL_STATUSES:
         return ResponseOutcome.FINAL
+    if code == USER_DETAIL_RESTRICTED_STATUS:
+        return ResponseOutcome.RESTRICTED
     if code not in (None, 0):
         return ResponseOutcome.MALFORMED
     user_info: Any = body.get('userInfo')

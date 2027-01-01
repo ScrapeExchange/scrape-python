@@ -1,15 +1,15 @@
-'''Unit tests for the OnlyFans mass-removal circuit breaker.'''
+'''Unit tests for the creator mass-removal circuit breaker.'''
 
 import logging
 import unittest
 
-from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
+from scrape_exchange.unavailable_breaker import UnavailableBreaker
 
 
 def make_breaker() -> UnavailableBreaker:
     return UnavailableBreaker(
         window=200, min_samples=50, threshold=0.2, overall_threshold=0.8,
-        worker_id='test',
+        platform='test', worker_id='test',
     )
 
 
@@ -69,7 +69,7 @@ class TestUnavailableBreaker(unittest.TestCase):
     def test_logs_once_per_transition(self) -> None:
         breaker: UnavailableBreaker = make_breaker()
         with self.assertLogs(
-            'scrape_exchange.onlyfans.unavailable_breaker', logging.WARNING,
+            'scrape_exchange.unavailable_breaker', logging.WARNING,
         ) as logs:
             new(breaker, True, 60)
             known(breaker, False, 200)
