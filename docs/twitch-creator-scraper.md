@@ -169,7 +169,8 @@ RFC 3339 format checking enabled.
 The queue also retains the last account ID across hosts. If the same
 username now resolves to another ID, the scraper preserves existing
 files and parks the creator with `identity_conflict`. A missing ID after
-a previously identified scrape causes a retry. Renames are not inferred
+a previously identified scrape causes a retry, and so do responses that
+name two different IDs for the username. Renames are not inferred
 from display names. Account conflicts need operator investigation before
 replacing old data; `rescrape` alone does not bypass the identity check.
 

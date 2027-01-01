@@ -494,15 +494,20 @@ def extract_profile_data(
     html: str,
     requested_username: str,
 ) -> InstagramProfileData:
-    '''Extract public profile metadata from an Instagram HTML page.'''
-    lowered: str = html.lower()
-    if (
-        'sorry, this page isn' in lowered
-        or 'link you followed may be broken' in lowered
-    ):
-        raise InstagramProfileUnavailableError(requested_username)
+    '''Extract public profile metadata from an Instagram HTML page.
 
+    The missing-page text only counts when it is in the page's text,
+    not its scripts, and the page holds no profile for the requested
+    user.
+    '''
+    lowered: str = html.lower()
     soup: BeautifulSoup = BeautifulSoup(html, 'html.parser')
+    # get_text() leaves out script and style contents.
+    text: str = soup.get_text(' ').lower()
+    missing: bool = (
+        'sorry, this page isn' in text
+        or 'link you followed may be broken' in text
+    )
     meta_profile: InstagramProfileData | None = _profile_from_meta(
         soup, requested_username,
     )
@@ -515,6 +520,9 @@ def extract_profile_data(
             if profile is None:
                 continue
             if profile.username.casefold() != requested_username.casefold():
+                if missing:
+                    # Someone else's profile on a missing page.
+                    continue
                 raise InstagramIdentityError(
                     f'requested={requested_username!r} '
                     f'returned={profile.username!r}',
@@ -527,8 +535,12 @@ def extract_profile_data(
 
     if fallback_profile is not None:
         return _apply_meta_fallback(fallback_profile, meta_profile)
-    if meta_profile is not None:
+    if meta_profile is not None and (
+        not missing or meta_profile.follower_count is not None
+    ):
         return meta_profile
+    if missing:
+        raise InstagramProfileUnavailableError(requested_username)
     if (
         '/accounts/login/' in lowered
         or '/challenge/' in lowered

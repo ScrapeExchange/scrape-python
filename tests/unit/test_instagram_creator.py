@@ -11,6 +11,9 @@ from scrape_exchange.instagram.instagram_creator import (
     extract_profile_data,
     parse_count,
 )
+from scrape_exchange.instagram.instagram_error_classification import (
+    classify_instagram_error,
+)
 
 
 class TestInstagramCountParsing(unittest.TestCase):
@@ -211,6 +214,47 @@ class TestInstagramProfileExtraction(unittest.TestCase):
                 "Sorry, this page isn't available.",
                 'missing',
             )
+
+    def test_missing_text_does_not_hide_a_profile(self) -> None:
+        html: str = '''
+        <html><head>
+        <meta property="og:description"
+              content="1.2M Followers, 50 Following, 12 Posts">
+        <meta property="og:title" content="Example Profile">
+        </head><body>Sorry, this page isn't available.</body></html>
+        '''
+        profile = extract_profile_data(html, 'example')
+        self.assertEqual(profile.follower_count, 1_200_000)
+
+    def test_missing_text_in_a_script_is_not_a_verdict(self) -> None:
+        with self.assertRaises(RuntimeError) as caught:
+            extract_profile_data(
+                '<html><body><script>var t = "Sorry, this page isn\'t '
+                'available.";</script></body></html>',
+                'example',
+            )
+        self.assertEqual(
+            classify_instagram_error(caught.exception), 'other',
+        )
+
+    def test_other_profile_on_a_missing_page_is_still_missing(
+        self,
+    ) -> None:
+        html: str = '''
+        <html><head><script type="application/ld+json">
+        {"@type": "Person", "alternateName": "other", "name": "Other"}
+        </script></head><body>
+        Sorry, this page isn't available.</body></html>
+        '''
+        with self.assertRaises(InstagramProfileUnavailableError):
+            extract_profile_data(html, 'example')
+
+    def test_unparseable_page_is_not_unavailable(self) -> None:
+        with self.assertRaises(RuntimeError) as caught:
+            extract_profile_data('<html><body>new</body></html>', 'example')
+        self.assertEqual(
+            classify_instagram_error(caught.exception), 'other',
+        )
 
     def test_creator_requires_follower_count(self) -> None:
         profile = extract_profile_data(

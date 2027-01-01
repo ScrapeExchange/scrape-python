@@ -109,14 +109,26 @@ def _request_json(raw: str | None) -> object:
         return None
 
 
-def _check_response(payload: dict[str, Any]) -> None:
+def _reports_missing(payload: dict[str, Any]) -> bool:
     data: object = payload.get('data')
-    if isinstance(data, dict):
-        user: object = data.get('userOrError')
-        if isinstance(user, dict) and user.get('__typename') in (
-            'UserDoesNotExist', 'UserDoesNotExistError',
-        ):
-            raise ProfileUnavailableError('Website reports no such user')
+    user: object = data.get('userOrError') if isinstance(data, dict) else None
+    return isinstance(user, dict) and user.get('__typename') in (
+        'UserDoesNotExist', 'UserDoesNotExistError',
+    )
+
+
+def _has_user(payload: object, username: str) -> bool:
+    data: object = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return False
+    return any(
+        isinstance(user, dict)
+        and str(user.get('login', '')).casefold() == username
+        for user in (data.get('user'), data.get('userOrError'))
+    )
+
+
+def _check_blocked(payload: dict[str, Any]) -> None:
     errors: object = payload.get('errors')
     if isinstance(errors, list):
         for error in errors:
@@ -187,8 +199,18 @@ async def fetch_profile(
             selected: list[dict[str, Any]] = select_profile_responses(
                 requests, data, username,
             )
+            # A block anywhere in the batch wins over "no such user".
             for item in selected:
-                _check_response(item)
+                _check_blocked(item)
+            if any(_reports_missing(item) for item in selected):
+                if any(
+                    _has_user(item, username)
+                    for item in (*payloads, *selected)
+                ):
+                    raise ProfileExtractionError(
+                        'Website reports the user both present and missing',
+                    )
+                raise ProfileUnavailableError('Website reports no such user')
             if selected:
                 payloads.extend(selected[:_MAX_RESPONSES - len(payloads)])
                 completed.update(profile_operations(requests, username))
@@ -242,10 +264,15 @@ async def fetch_profile(
                 ready.wait(),
                 max(min(settings.creator_data_wait_seconds, remaining()), 0),
             )
-        if failures:
-            raise failures[0]
+        # A login wall wins over whatever the page's requests returned.
         if urlsplit(page.url).path.startswith(('/login', '/challenge')):
             raise ProfileRateLimitError('Anonymous access requires login')
+        if failures:
+            # Likewise, any other failure wins over "no such user".
+            raise next((
+                exc for exc in failures
+                if not isinstance(exc, ProfileUnavailableError)
+            ), failures[0])
         if remaining() <= 0:
             raise TimeoutError('Twitch profile deadline exceeded')
         html: str = await page.content()

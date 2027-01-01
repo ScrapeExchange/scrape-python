@@ -15,7 +15,9 @@ from scrape_exchange.twitch.twitch_browser import (
     select_profile_responses,
 )
 from scrape_exchange.twitch.twitch_error_classification import (
+    ProfileExtractionError,
     ProfileRateLimitError,
+    ProfileUnavailableError,
 )
 
 
@@ -119,6 +121,60 @@ class TestBrowserCollection(unittest.IsolatedAsyncioTestCase):
             'response', page.on.call_args.args[1],
         )
         page.unroute.assert_awaited_once()
+
+    async def fetch_with(
+        self, responses: list[dict], url: str = '/example/about',
+    ) -> Any:
+        '''Run fetch_profile on a page whose profile request returns
+        *responses* as one batch.'''
+        page: MagicMock = MagicMock()
+        page.url = f'https://localhost{url}'
+        page.route = AsyncMock()
+        page.unroute = AsyncMock()
+        page.content = AsyncMock(return_value='')
+        response: MagicMock = MagicMock()
+        response.url = 'https://localhost/gql'
+        response.status = 200
+        response.headers = {}
+        response.request.post_data = json.dumps([
+            {'operationName': 'ChannelShell',
+             'variables': {'login': 'example'}} for _ in responses
+        ])
+        response.body = AsyncMock(
+            return_value=json.dumps(responses).encode(),
+        )
+
+        async def navigate(*args: Any, **kwargs: Any) -> MagicMock:
+            page.on.call_args.args[1](response)
+            await asyncio.sleep(0)
+            return MagicMock(status=200)
+
+        page.goto = AsyncMock(side_effect=navigate)
+        return await fetch_profile(
+            page, 'example', self.settings(),
+            MagicMock(acquire=AsyncMock()), 'direct',
+        )
+
+    async def test_missing_user_needs_uncontradicted_evidence(
+        self,
+    ) -> None:
+        missing: dict = {
+            'data': {'userOrError': {'__typename': 'UserDoesNotExist'}},
+        }
+        denied: dict = {'errors': [{'extensions': {'code': 'FORBIDDEN'}}]}
+        present: dict = {
+            'data': {'userOrError': {'id': '123', 'login': 'example'}},
+        }
+        with self.assertRaises(ProfileUnavailableError):
+            await self.fetch_with([missing])
+        with self.assertRaises(ProfileRateLimitError):
+            await self.fetch_with([missing, denied])
+        with self.assertRaises(ProfileRateLimitError):
+            await self.fetch_with([{**missing, **denied}])
+        with self.assertRaises(ProfileRateLimitError):
+            await self.fetch_with([missing], url='/login')
+        with self.assertRaises(ProfileExtractionError):
+            await self.fetch_with([present, missing])
 
     async def test_blocked_navigation_is_not_missing_profile(self) -> None:
         page: MagicMock = MagicMock()

@@ -293,6 +293,50 @@ class TestOnlyFansBrowser(unittest.IsolatedAsyncioTestCase):
             )
         self.assertFalse(self.limiter.penalise.called)
 
+    async def test_404_after_a_redirect_is_blocked_not_missing(
+        self,
+    ) -> None:
+        '''Both the profile request and the page itself can 404.'''
+        path: str
+        for path in ('/login', '/somewhere-else'):
+            self.page.url = f'{PROFILE_BASE_URL}{path}'
+            with self.subTest(path=path, source='api'):
+                self.status = 404
+                self.page.goto.side_effect = self.navigate
+                with self.assertRaises(ProfileBlockedError):
+                    await fetch_profile(
+                        self.context, 'example', self.limiter, self.proxy,
+                        settings(),
+                    )
+            with self.subTest(path=path, source='page'):
+                self.page.goto.side_effect = None
+                self.page.goto.return_value = SimpleNamespace(status=404)
+                with self.assertRaises(ProfileBlockedError):
+                    await fetch_profile(
+                        self.context, 'example', self.limiter, self.proxy,
+                        settings(),
+                    )
+
+    async def test_page_404_on_the_profile_itself_is_missing(self) -> None:
+        self.page.goto.side_effect = None
+        self.page.goto.return_value = SimpleNamespace(status=404)
+        with self.assertRaises(ProfileUnavailableError):
+            await fetch_profile(
+                self.context, 'example', self.limiter, self.proxy, settings(),
+            )
+
+    async def test_captured_profile_wins_over_page_404(self) -> None:
+        async def navigate(url: str, **kwargs: Any) -> SimpleNamespace:
+            await self.navigate(url, **kwargs)
+            await asyncio.sleep(0.01)
+            return SimpleNamespace(status=404)
+
+        self.page.goto.side_effect = navigate
+        creator: OnlyFansCreator = await fetch_profile(
+            self.context, 'example', self.limiter, self.proxy, settings(),
+        )
+        self.assertEqual(creator.like_count, 500)
+
     async def test_timeout_closes_page_without_a_profile(self) -> None:
         self.page.goto.side_effect = None
         self.page.goto.return_value = SimpleNamespace(status=200)

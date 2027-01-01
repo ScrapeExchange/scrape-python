@@ -162,7 +162,9 @@ def extract_profile(
         and not isinstance(item['id'], bool)
     }
     if len(ids) > 1:
-        raise ProfileIdentityError('Conflicting account IDs in responses')
+        # Ambiguous, not proof of a new owner: retry. A change of the
+        # stored ID is what parks a creator.
+        raise ProfileExtractionError('Conflicting account IDs in responses')
     creator: TwitchCreator = TwitchCreator(
         username=username, url=f'{base_url.rstrip("/")}/{username}',
         scraped_timestamp=datetime.now(UTC),

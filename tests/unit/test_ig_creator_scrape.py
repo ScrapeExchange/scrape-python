@@ -248,6 +248,33 @@ class TestInstagramCreatorFailureHandling(unittest.IsolatedAsyncioTestCase):
             ['structured_profile'],
         )
 
+    async def test_missing_page_counts_only_on_the_profile_itself(
+        self,
+    ) -> None:
+        pool: MagicMock = MagicMock()
+        pool.gate_profile_request = AsyncMock()
+        settings: MagicMock = MagicMock()
+        path: str
+        error: type[Exception]
+        for path, error in (
+            ('/therock/', tool.InstagramProfileUnavailableError),
+            ('/accounts/login/', tool.InstagramRateLimitError),
+            ('/challenge/', tool.InstagramRateLimitError),
+        ):
+            page: MagicMock = MagicMock()
+            page.url = f'https://localhost{path}'
+            page.goto = AsyncMock(return_value=SimpleNamespace(status=200))
+            page.title = AsyncMock(return_value='Instagram')
+            page.wait_for_function = AsyncMock()
+            page.content = AsyncMock(
+                return_value="<p>Sorry, this page isn't available.</p>",
+            )
+            pool.session_for.return_value = _AsyncSession(page)
+            with self.subTest(path=path), self.assertRaises(error):
+                await tool._fetch_profile_data(
+                    pool, '__direct__', 'therock', settings,
+                )
+
     async def test_fetch_fails_when_hydrated_profile_json_is_missing(
         self,
     ) -> None:

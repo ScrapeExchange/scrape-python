@@ -1509,6 +1509,44 @@ return 1
 '''
 
 
+# Re-queue an orphan found by the periodic scan. The scan reads and
+# writes in separate steps, so everything it saw is checked again
+# here: a creator excluded, claimed or queued in between stays as it
+# is. All keys are declared for Dragonfly.
+#
+# KEYS[1..N]   = queue:1..queue:N
+# KEYS[N+1]    = claims hash
+# KEYS[N+2]    = excluded set
+# KEYS[N+3]    = the creator's no_feeds key
+# KEYS[N+4]    = queue of the creator's tier
+# ARGV[1]      = creator id
+# ARGV[2]      = score
+# ARGV[3]      = number of tier queues (N)
+#
+# Returns 1 when re-queued, else 0.
+
+_LUA_RECOVER_ORPHAN: str = '''\
+local num_q = tonumber(ARGV[3])
+local cid = ARGV[1]
+if redis.call('SISMEMBER', KEYS[num_q + 2], cid) == 1 then
+    return 0
+end
+if redis.call('HEXISTS', KEYS[num_q + 1], cid) == 1 then
+    return 0
+end
+if redis.call('EXISTS', KEYS[num_q + 3]) == 1 then
+    return 0
+end
+for i = 1, num_q do
+    if redis.call('ZSCORE', KEYS[i], cid) then
+        return 0
+    end
+end
+redis.call('ZADD', KEYS[num_q + 4], ARGV[2], cid)
+return 1
+'''
+
+
 # Reschedule a claimed creator at its claim expiry without
 # releasing the claim, for a worker whose required state read
 # failed. Guards against stale writes and never overwrites an
@@ -1680,6 +1718,7 @@ class RedisCreatorQueue(CreatorQueue):
         self._claim_script: Any = None
         self._schedule_script: Any = None
         self._recover_script: Any = None
+        self._recover_orphan_script: Any = None
 
     def use_queue_keys(self, keys: list[str]) -> None:
         '''Use *keys* as the tier queues for operations that must drop
@@ -1777,6 +1816,11 @@ class RedisCreatorQueue(CreatorQueue):
         self._recover_script = (
             self._redis.register_script(
                 _LUA_RECOVER_CLAIM,
+            )
+        )
+        self._recover_orphan_script = (
+            self._redis.register_script(
+                _LUA_RECOVER_ORPHAN,
             )
         )
 
@@ -2711,17 +2755,24 @@ class RedisCreatorQueue(CreatorQueue):
                         breakdown[tier][state] += 1
 
                     if recover and orphans:
-                        rec_pipe = self._redis.pipeline()
+                        self._ensure_lua_scripts()
+                        # One script per creator; no transaction
+                        # around the batch, so other clients are
+                        # served in between.
+                        rec_pipe = self._redis.pipeline(
+                            transaction=False,
+                        )
                         for cid, tier in orphans:
-                            # nx=True so a concurrent release()
-                            # that runs between scan and recovery
-                            # (writing a future next_check score)
-                            # is preserved — we only want to
-                            # re-enqueue truly absent creators.
-                            rec_pipe.zadd(
-                                self._queue_key(tier),
-                                {cid: now},
-                                nx=True,
+                            await self._recover_orphan_script(
+                                keys=[
+                                    *self._key_queues,
+                                    self._key_claims,
+                                    self._key_excluded,
+                                    f'{self._no_feeds_prefix}{cid}',
+                                    self._queue_key(tier),
+                                ],
+                                args=[cid, str(now), str(num_queues)],
+                                client=rec_pipe,
                             )
                         rec_results: list = (
                             await rec_pipe.execute()
