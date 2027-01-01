@@ -2222,6 +2222,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl", hash = "sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0", size = 73075, upload-time = "2026-05-14T19:25:26.443Z" },
 ]
 
+[package.optional-dependencies]
+socks = [
+    { name = "pysocks" },
+]
+
 [[package]]
 name = "rfc3986"
 version = "1.5.0"
@@ -2405,7 +2410,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.16.0" },
     { name = "pymongo", marker = "extra == 'migration'", specifier = ">=4.19.0" },
     { name = "redis", extras = ["hiredis"], specifier = ">=8.1.0" },
-    { name = "tiktokapi", specifier = "==7.5.0" },
+    { name = "tiktokapi", specifier = "==7.6.0" },
     { name = "untangle", specifier = ">=1.3.0" },
     { name = "websockets", specifier = ">=17.3" },
     { name = "yt-dlp", extras = ["curl-cffi", "default"], specifier = ">=2026.8.19" },
@@ -2482,17 +2487,17 @@ wheels = [
 
 [[package]]
 name = "tiktokapi"
-version = "7.5.0"
+version = "7.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx", extra = ["http2", "socks"] },
     { name = "playwright" },
     { name = "proxyproviders" },
-    { name = "requests" },
+    { name = "requests", extra = ["socks"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/45/db/7c89e674daed5c52bbbad5390811db5e0fa052c753527a09ec7271f71b01/tiktokapi-7.5.0.tar.gz", hash = "sha256:35421cc164add11a00b182c83880d4f3c3c93dcf0353146b06500b8c13bb5925", size = 46795, upload-time = "2026-12-31T22:02:10.242Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0e/ed/8f0cef8109f92f80413b985636fa64d8701bcbc902c4f5303c48e873f736/tiktokapi-7.6.0.tar.gz", hash = "sha256:f8ee374362c62fa77c1cfad2270b3a1a63183d39ebcbf5060f806232024a6399", size = 49355, upload-time = "2027-01-01T15:48:21.891Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9e/2d/6549420e9aebd1f829fb94be4e2e04aa17dea5facdfa38eaba96a2b8bbec/tiktokapi-7.5.0-py3-none-any.whl", hash = "sha256:017b40e100c331ab06c6b48ee2cb6f811ae9f0af901a05cecd37608f03888fc7", size = 62998, upload-time = "2026-12-31T22:02:09.206Z" },
+    { url = "https://files.pythonhosted.org/packages/31/e6/df664cf9e6422bdec710dfa0b9edf7e914702691f7e54d4afadc2f1b8653/tiktokapi-7.6.0-py3-none-any.whl", hash = "sha256:bf0dc78d336f4744f70f39e5dfb71d2f40d313dd23c491bba422d4096a34475b", size = 64929, upload-time = "2027-01-01T15:48:20.872Z" },
 ]
 
 [[package]]

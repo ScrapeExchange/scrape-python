@@ -343,7 +343,10 @@ is handed back to the queue instead.
 `Video.info` raises TikTokApi's `InvalidResponseException` on a
 non-200 response and on a page state with a bad structure or a
 non-zero `statusCode`. HTTP 403 and 429 are classified `rate_limit`,
-other HTTP errors and bad page states `transient`.
+other HTTP errors and bad page states `transient`. The page is fetched
+through the session's proxy (TikTokApi before 7.6.0 ignored the proxy
+and used the host's own address); proxy and connection errors are
+`transient` too.
 
 With `TIKTOK_VIDEO_RATE_LIMIT_DEFER_ENABLED=true` (default false) a
 `rate_limit` video is not retried on the same proxy. It is never marked

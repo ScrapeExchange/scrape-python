@@ -4,12 +4,17 @@ real classifier as typed validation errors, so HTTP blocks are
 rate limits and bad page states are transient.
 '''
 
+import socket
+import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from TikTokApi.exceptions import InvalidResponseException
+from TikTokApi.tiktok import TikTokPlaywrightSession
 
+from scrape_exchange.connectivity import is_connectivity_error
 from scrape_exchange.tiktok import classify_tiktok_error
+from scrape_exchange.tiktok.tiktok_camoufox_api import CamoufoxTikTokApi
 from scrape_exchange.tiktok.tiktok_response_validation import (
     ResponseOutcome,
     TikTokResponseValidationError,
@@ -101,6 +106,66 @@ class TestFetchMapsTikTokApiErrors(unittest.IsolatedAsyncioTestCase):
             _invalid(429),
         )
         self.assertNotIn(_RAW_BODY, str(err))
+
+
+class TestInfoUsesProxy(unittest.IsolatedAsyncioTestCase):
+    '''The real ``Video.info()`` goes through the session's proxy, and
+    a failing proxy is retried instead of failing the video.'''
+
+    async def _fetch_through(
+        self, proxy_reply: bytes,
+    ) -> tuple[Exception, list[bytes]]:
+        seen: list[bytes] = []
+        server: socket.socket = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(server.close)
+
+        def serve() -> None:
+            connection: socket.socket
+            connection, _ = server.accept()
+            with connection:
+                seen.append(connection.recv(4096))
+                connection.sendall(proxy_reply)
+
+        thread: threading.Thread = threading.Thread(
+            target=serve, daemon=True,
+        )
+        thread.start()
+        api: CamoufoxTikTokApi = CamoufoxTikTokApi()
+        self.addCleanup(api.sessions.clear)
+        api.sessions.append(TikTokPlaywrightSession(
+            context=MagicMock(),
+            page=MagicMock(),
+            proxy={
+                'server': f'http://127.0.0.1:{server.getsockname()[1]}',
+                'username': 'user',
+                'password': 'pass-word',
+            },
+            headers={},
+        ))
+        with self.assertRaises(Exception) as ctx:
+            await tool._fetch_video_payload(api, VIDEO_ID)
+        thread.join(timeout=5)
+        return ctx.exception, seen
+
+    async def test_proxy_error_is_transient(self) -> None:
+        exc: Exception
+        seen: list[bytes]
+        exc, seen = await self._fetch_through(
+            b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n',
+        )
+        self.assertTrue(
+            seen[0].startswith(b'CONNECT www.tiktok.com:443 '),
+        )
+        self.assertIn(b'Proxy-Authorization: Basic ', seen[0])
+        self.assertEqual(classify_tiktok_error(exc), 'transient')
+        self.assertTrue(is_connectivity_error(exc))
+        self.assertNotIn('pass-word', str(exc))
+
+    async def test_dropped_connection_is_transient(self) -> None:
+        exc: Exception
+        exc, _ = await self._fetch_through(b'')
+        self.assertEqual(classify_tiktok_error(exc), 'transient')
+        self.assertTrue(is_connectivity_error(exc))
 
 
 class TestQueueActionForTikTokApiErrors(

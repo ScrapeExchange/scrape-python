@@ -282,7 +282,7 @@ class CamoufoxTikTokApi(TikTokApi):
         playwright: Any | None = None,
     ) -> None:
         '''
-        TikTokApi 7.5.0 launches Firefox with only ``headless``,
+        TikTokApi 7.6.0 launches Firefox with only ``headless``,
         ``args``, ``proxy`` and ``executable_path``, so the
         ``firefox_user_prefs`` Camoufox builds (WebGL, autoplay) never
         reach the browser, and it starts a Playwright driver (a ~75 MiB
@@ -382,7 +382,7 @@ class CamoufoxTikTokApi(TikTokApi):
         replaces: Any | None = None,
     ) -> None:
         '''
-        TikTokApi 7.5.0 waits for ``networkidle`` during bootstrap.
+        TikTokApi 7.6.0 waits for ``networkidle`` during bootstrap.
         TikTok often keeps background requests open, especially behind
         slower proxies, so Camoufox sessions use ``domcontentloaded``
         as the readiness gate and let msToken capture / API calls prove
