@@ -32,8 +32,8 @@ dependencies = [
     # Pins are coupled and load-bearing (see the camoufox
     # anti-detection design spec): Camoufox's Firefox 135 build
     # crashes on Playwright 1.60, and the CamoufoxTikTokApi subclass
-    # depends on TikTokApi 7.1.0 internals. Do not float these.
-    "tiktokapi==7.1.0",
+    # depends on TikTokApi 7.5.0 internals. Do not float these.
+    "tiktokapi==7.5.0",
     "playwright==1.51.0",
     "camoufox[geoip]>=0.4.11,<0.5",
     "bgutil-ytdlp-pot-provider==1.3.1",
@@ -56,7 +56,14 @@ package = true
 # h11<0.15. Verified empirically (2026-09-25): httpcore 0.16.3 works
 # against h11 0.16 for HTTP/1.1 GET + keep-alive, so force the newer
 # h11 for both stacks until innertube relaxes its httpx pin.
-override-dependencies = ["h11>=0.16.0"]
+#
+# tiktokapi 7.5.0 declares httpx>=0.27, which conflicts with the same
+# innertube pin. Its only httpx use is Video.bytes(stream=True), with
+# calls that 0.23.3 also has, and we do not call it.
+override-dependencies = [
+    "h11>=0.16.0",
+    "httpx[http2,socks]==0.23.3",
+]
 
 [tool.setuptools.packages.find]
 include = ["scrape_exchange*", "tools*"]

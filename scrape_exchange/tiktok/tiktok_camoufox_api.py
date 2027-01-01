@@ -1,17 +1,16 @@
 '''
-CamoufoxTikTokApi — a TikTokApi subclass that runs both the X-Bogus
-signing and the data fetch in Camoufox's *main* world.
+CamoufoxTikTokApi — a TikTokApi subclass that runs both the signer
+check and the data fetch in Camoufox's *main* world.
 
-Camoufox isolates page scripts from the main world. TikTokApi signs
-with ``window.byted_acrawler.frontierSign`` (a main-world global) and
-fetches data with the page's ``fetch`` — and the live site's webmssdk
-hooks that ``fetch`` to inject the ``X-Gnarly`` signature every data
-endpoint now requires. Run in Camoufox's *isolated* world (the
-default for ``page.evaluate``), the signer is invisible and the fetch
-bypasses the hook, so ``X-Gnarly`` is missing and TikTok returns an
-empty ``userInfo``. Both overrides below move execution into the main
-world (Camoufox's ``mw:`` prefix) to restore correct, fully-signed
-requests.
+Camoufox isolates page scripts from the main world. TikTokApi waits
+for ``window.byted_acrawler`` (a main-world global) and then fetches
+data with the page's ``fetch``, which the live site's webmssdk hooks
+to sign the request (``X-Bogus``, ``X-Gnarly``). Run in Camoufox's
+*isolated* world (the default for ``page.evaluate``), the signer is
+invisible, so the wait never ends, and the fetch bypasses the hook,
+so TikTok returns an empty ``userInfo``. The overrides below move
+execution into the main world (Camoufox's ``mw:`` prefix) to restore
+correct, fully-signed requests.
 
 This module imports TikTokApi at import time (the ``tiktok`` extra);
 import it lazily from callers that must stay usable without the
@@ -231,7 +230,7 @@ class CamoufoxTikTokApi(TikTokApi):
     ) -> Any:
         '''Create an entity whose requests stay on this API instance.
 
-        TikTokApi 7.1.0 stores each entity's ``parent`` as a class
+        TikTokApi's entity classes keep ``parent`` as a class
         variable. Constructing another API therefore redirects all
         existing entities to the newest API and browser session.
         An instance attribute shadows that global class variable.
@@ -283,7 +282,7 @@ class CamoufoxTikTokApi(TikTokApi):
         playwright: Any | None = None,
     ) -> None:
         '''
-        TikTokApi 7.1.0 launches Firefox with only ``headless``,
+        TikTokApi 7.5.0 launches Firefox with only ``headless``,
         ``args``, ``proxy`` and ``executable_path``, so the
         ``firefox_user_prefs`` Camoufox builds (WebGL, autoplay) never
         reach the browser, and it starts a Playwright driver (a ~75 MiB
@@ -291,6 +290,10 @@ class CamoufoxTikTokApi(TikTokApi):
         shared *playwright* driver, launch Firefox here; otherwise
         defer to TikTokApi. A shared driver is left running by
         :meth:`stop_playwright`; its owner stops it.
+
+        TikTokApi's own session recovery is off on both paths: the
+        session pool replaces failed sessions, and it must keep each
+        browser on its own proxy and launch config.
         '''
         if browser != 'firefox' or (
             firefox_user_prefs is None and playwright is None
@@ -309,8 +312,10 @@ class CamoufoxTikTokApi(TikTokApi):
                 browser=browser,
                 executable_path=executable_path,
                 timeout=timeout,
+                enable_session_recovery=False,
             )
             return
+        self._session_recovery_enabled = False
         self._shared_playwright = playwright is not None
         self.playwright = (
             playwright if playwright is not None
@@ -372,13 +377,20 @@ class CamoufoxTikTokApi(TikTokApi):
         cookies: dict | None = None,
         suppress_resource_load_types: list[str] | None = None,
         timeout: int = 30000,
+        page_factory: Any | None = None,
+        browser_context_factory: Any | None = None,
+        replaces: Any | None = None,
     ) -> None:
         '''
-        TikTokApi 7.1.0 waits for ``networkidle`` during bootstrap.
+        TikTokApi 7.5.0 waits for ``networkidle`` during bootstrap.
         TikTok often keeps background requests open, especially behind
         slower proxies, so Camoufox sessions use ``domcontentloaded``
         as the readiness gate and let msToken capture / API calls prove
         the session is usable.
+
+        TikTokApi passes the last three arguments on every call.
+        :meth:`create_sessions` offers no factories and turns session
+        recovery off, so they are always None here.
         '''
         context_options = context_options or {}
         context: Any | None = None
@@ -466,13 +478,14 @@ class CamoufoxTikTokApi(TikTokApi):
                 await context.close()
             raise
 
-    async def generate_x_bogus(self, url: str, **kwargs: Any) -> Any:
+    async def _wait_for_page_signing(self, session: Any) -> None:
         '''
-        Evaluate ``byted_acrawler.frontierSign`` in the main world,
-        where the signer lives. Retries by navigating to a real
-        TikTok page until the signer is present.
+        Wait for the signer in the main world, where it lives. Every
+        ``make_request`` calls this before its fetch; TikTokApi's own
+        version looks in the isolated world and never finds it.
+        Retries by navigating to a real TikTok page until the signer
+        is present.
         '''
-        _, session = self._get_session(**kwargs)
         for _ in range(5):
             ready: Any = await session.page.evaluate(
                 'mw:typeof window.byted_acrawler !== "undefined" '
@@ -480,12 +493,18 @@ class CamoufoxTikTokApi(TikTokApi):
                 '=== "function"',
             )
             if ready:
-                break
+                return
             await session.page.goto(random.choice(_TRY_URLS))
-        else:
-            raise TimeoutError(
-                'window.byted_acrawler never appeared',
-            )
+        raise TimeoutError('window.byted_acrawler never appeared')
+
+    async def generate_x_bogus(self, url: str, **kwargs: Any) -> Any:
+        '''
+        Evaluate ``byted_acrawler.frontierSign`` in the main world.
+        ``make_request`` no longer calls this (the page's own hooked
+        ``fetch`` signs); ``sign_url`` still does.
+        '''
+        _, session = self._get_session(**kwargs)
+        await self._wait_for_page_signing(session)
         return await session.page.evaluate(
             f'mw:window.byted_acrawler.frontierSign('
             f'{json.dumps(url)})',

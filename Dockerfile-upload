@@ -38,7 +38,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # (which would otherwise reinstall them from the lockfile). The
 # browser assets are never fetched.
 RUN uv pip uninstall --python /app/.venv/bin/python \
-        camoufox playwright tiktokapi \
+        camoufox playwright tiktokapi proxyproviders \
         browserforge apify-fingerprint-datapoints geoip2 maxminddb \
         country-converter pandas pyarrow numpy \
     && rm -rf /root/.cache/camoufox

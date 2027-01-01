@@ -48,7 +48,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # would otherwise reinstall them from the lockfile); their browser
 # assets are never fetched, so the YouTube image stays lean.
 RUN uv pip uninstall --python /app/.venv/bin/python \
-        camoufox playwright tiktokapi \
+        camoufox playwright tiktokapi proxyproviders \
     && rm -rf /root/.cache/camoufox /app/.venv/lib/python3.14/site-packages/playwright/driver
 
 # Wheels often include caches, test suites, development headers and
