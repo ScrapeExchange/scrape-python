@@ -789,7 +789,7 @@
                 "wideLayout": true
               }
             },
-            "version": "12.3.0"
+            "version": "13.3.0"
           }
         }
       },
@@ -1616,7 +1616,7 @@
                 "wideLayout": true
               }
             },
-            "version": "12.3.0"
+            "version": "13.3.0"
           }
         }
       },
@@ -2792,7 +2792,7 @@
                 "wideLayout": true
               }
             },
-            "version": "12.3.0"
+            "version": "13.3.0"
           }
         }
       },
@@ -4653,7 +4653,7 @@
           {
             "kind": "RowsLayoutRow",
             "spec": {
-              "collapse": true,
+              "collapse": false,
               "layout": {
                 "kind": "GridLayout",
                 "spec": {
@@ -4796,7 +4796,7 @@
                           "kind": "ElementReference",
                           "name": "panel-66"
                         },
-                        "height": 7,
+                        "height": 8,
                         "width": 12,
                         "x": 0,
                         "y": 12
@@ -4825,7 +4825,7 @@
                         "height": 8,
                         "width": 12,
                         "x": 0,
-                        "y": 19
+                        "y": 20
                       }
                     },
                     {
@@ -4850,7 +4850,7 @@
           {
             "kind": "RowsLayoutRow",
             "spec": {
-              "collapse": false,
+              "collapse": true,
               "layout": {
                 "kind": "GridLayout",
                 "spec": {
@@ -4968,7 +4968,7 @@
           {
             "kind": "RowsLayoutRow",
             "spec": {
-              "collapse": false,
+              "collapse": true,
               "layout": {
                 "kind": "GridLayout",
                 "spec": {
