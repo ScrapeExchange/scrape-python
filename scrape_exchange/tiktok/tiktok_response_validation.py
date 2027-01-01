@@ -41,6 +41,8 @@ class ResponseOutcome(StrEnum):
 USER_DETAIL_FINAL_STATUSES: frozenset[int] = frozenset({10221, 10202})
 # The account exists, but the anonymous profile page does not show it.
 USER_DETAIL_RESTRICTED_STATUS: int = 209002
+# A private account. The response still carries the whole profile.
+USER_DETAIL_PRIVATE_STATUS: int = 10222
 
 ENDPOINT_USER_DETAIL: str = 'user_detail'
 ENDPOINT_ITEM_LIST: str = 'item_list'
@@ -99,13 +101,15 @@ def validate_user_detail(
         return ResponseOutcome.FINAL
     if code == USER_DETAIL_RESTRICTED_STATUS:
         return ResponseOutcome.RESTRICTED
-    if code not in (None, 0):
+    if code not in (None, 0, USER_DETAIL_PRIVATE_STATUS):
         return ResponseOutcome.MALFORMED
     user_info: Any = body.get('userInfo')
     if not isinstance(user_info, dict):
         return ResponseOutcome.MALFORMED
     user: Any = user_info.get('user')
     if not isinstance(user, dict):
+        return ResponseOutcome.MALFORMED
+    if not user and code == USER_DETAIL_PRIVATE_STATUS:
         return ResponseOutcome.MALFORMED
     if not user:
         # TikTok's signature for a request it chose not to serve.

@@ -57,6 +57,15 @@ MS_TOKEN_AGE_SECONDS: Gauge = Gauge(
     ),
 )
 
+# Creators the profile page hides (status 209002), looked up through
+# TikTok's API. outcome: success|missing|blocked|busy|timeout|
+# browser_down|unusable
+API_FALLBACK_TOTAL: Counter = Counter(
+    'tiktok_creator_api_fallback_total',
+    'Lookups of restricted creators through the TikTok API',
+    labelnames=('platform', 'scraper', 'outcome', 'worker_id'),
+)
+
 API_CALL_TOTAL: Counter = Counter(
     'tiktok_api_call_total',
     'TikTokApi calls by endpoint and outcome',

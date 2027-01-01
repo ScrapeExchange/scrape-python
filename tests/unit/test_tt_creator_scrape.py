@@ -129,6 +129,7 @@ def _settings(**overrides: object) -> MagicMock:
     s.creator_max_browsers = overrides.get('creator_max_browsers', 12)
     s.creator_fetch_mode = overrides.get('creator_fetch_mode', 'browser')
     s.creator_num_processes = overrides.get('creator_num_processes', 1)
+    s._api_fallback_proxy = overrides.get('api_fallback_proxy')
     s.creator_retry_interval_seconds = overrides.get(
         'creator_retry_interval_seconds', 300,
     )

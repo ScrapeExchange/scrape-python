@@ -23,7 +23,6 @@ proxy in the list is used; select another with ``--proxy-index``.
 
 import asyncio
 import json
-import logging
 import sys
 import time
 from collections import Counter
@@ -33,6 +32,9 @@ from typing import Any, Awaitable, Callable
 from pydantic import AliasChoices, Field
 
 from scrape_exchange.tiktok.settings import TikTokScraperSettings
+from scrape_exchange.tiktok.tiktok_api_fallback import (
+    CamoufoxLookupBrowser,
+)
 from scrape_exchange.tiktok.tiktok_error_classification import (
     classify_tiktok_error,
 )
@@ -41,13 +43,7 @@ from scrape_exchange.tiktok.tiktok_response_validation import (
     internal_status,
     validate_user_detail,
 )
-from scrape_exchange.tiktok.tiktok_session_pool import (
-    _load_camoufox,
-    _to_session_proxy,
-)
 from scrape_exchange.util import extract_proxy_ip
-
-USER_DETAIL_URL: str = 'https://www.tiktok.com/api/user/detail/'
 
 FOUND: str = 'found'
 MISSING: str = 'missing'
@@ -194,36 +190,17 @@ async def check(settings: LookupCheckSettings) -> dict[str, Any]:
         settings.usernames_file, settings.limit,
     )
     proxy: str = list(settings.proxies)[settings.proxy_index]
-    proxy_options: dict[str, str] | None = _to_session_proxy(proxy)
     print(json.dumps({
         'proxy': extract_proxy_ip(proxy), 'usernames': len(usernames),
     }), flush=True)
-    api_class, apply_env, launch_options = _load_camoufox()
-    options: dict[str, Any] = await asyncio.to_thread(
-        launch_options, proxy_options,
+    browser: CamoufoxLookupBrowser = await asyncio.wait_for(
+        CamoufoxLookupBrowser.open(proxy, 'lookup_check', '0'), 180,
     )
-    apply_env(options.get('env') or {})
-    api: Any = api_class(logging_level=logging.CRITICAL)
+
+    async def fetch(username: str) -> tuple[int | None, dict]:
+        return await asyncio.wait_for(browser.fetch(username), 50)
+
     try:
-        await asyncio.wait_for(api.create_sessions(
-            num_sessions=1,
-            browser='firefox',
-            executable_path=str(options['executable_path']),
-            override_browser_args=options.get('args'),
-            firefox_user_prefs=options.get('firefox_user_prefs') or {},
-            proxies=[proxy_options],
-            sleep_after=2,
-            timeout=60000,
-        ), 180)
-
-        async def fetch(username: str) -> tuple[int | None, dict]:
-            body: dict = await asyncio.wait_for(api.make_request(
-                url=USER_DETAIL_URL,
-                params={'secUid': '', 'uniqueId': username},
-                retries=1,
-            ), 50)
-            return api.last_http_status, body
-
         return await run_check(
             usernames, fetch,
             interval_seconds=settings.interval_seconds,
@@ -231,7 +208,7 @@ async def check(settings: LookupCheckSettings) -> dict[str, Any]:
             max_failures=settings.max_failures,
         )
     finally:
-        await api.close_sessions()
+        await browser.close()
 
 
 def main() -> None:

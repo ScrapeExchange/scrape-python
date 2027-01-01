@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import resource
 import sys
 import time
@@ -37,7 +38,7 @@ from uuid import uuid4
 # Stays on httpx (0.23): httpx_curl_cffi's transport is built on it.
 import httpx
 from playwright.async_api import Error as PlaywrightError
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, PrivateAttr, field_validator
 from pydantic_settings import NoDecode
 from redis import exceptions as redis_exceptions
 
@@ -122,6 +123,11 @@ from scrape_exchange.tiktok.short_url import (
     is_tiktok_short_url,
     resolve_creator_short_url,
 )
+from scrape_exchange.tiktok.tiktok_api_fallback import (
+    ApiFallback,
+    ApiFallbackError,
+    CamoufoxLookupBrowser,
+)
 from scrape_exchange.tiktok.tiktok_error_classification import (
     TikTokLocalError,
 )
@@ -174,6 +180,13 @@ REPOST_ITEM_LIST_URL: str = (
 # Default fd-heavy ceiling when the hard limit is unbounded.
 _FD_TARGET: int = 1_048_576
 
+# When to ask again about a restricted creator whose API lookup gave
+# no answer. Long enough that an outage does not flood the queue.
+API_FALLBACK_RETRY_SECONDS: float = 86400.0
+# The lookup ends this long before the claim expires, which leaves time
+# to store the result.
+API_FALLBACK_CLAIM_MARGIN_SECONDS: float = 120.0
+
 FETCH_MODE_HTTP: str = 'http'
 FETCH_MODE_BROWSER: str = 'browser'
 PROFILE_URL_TEMPLATE: str = 'https://www.tiktok.com/@{username}'
@@ -221,7 +234,7 @@ class TikTokProfileResponseError(TikTokResponseValidationError):
         status: object = None
         if isinstance(response, dict):
             status = response.get(
-                'status_code', response.get('statusCode'),
+                'statusCode', response.get('status_code'),
             )
         super().__init__(
             'invalid TikTok user detail response: '
@@ -326,6 +339,21 @@ class CreatorSettings(CreatorUnavailableSettings, TikTokScraperSettings):
             'collects video, repost and playlist refs.'
         ),
     )
+    creator_api_fallback: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            'TIKTOK_CREATOR_API_FALLBACK', 'creator_api_fallback',
+        ),
+        description=(
+            'Look up creators whose profile page TikTok hides (status '
+            "209002) through TikTok's API instead. Runs one browser "
+            '(about 1.2 GB of RAM) on a proxy set aside for it. Works '
+            "in 'http' fetch mode with one process and at least two "
+            'proxies.'
+        ),
+    )
+    # The proxy set aside for the API lookups; None when they are off.
+    _api_fallback_proxy: str | None = PrivateAttr(default=None)
     creator_max_browsers: int = Field(
         default=12,
         validation_alias=AliasChoices(
@@ -812,6 +840,15 @@ async def _handle_failure(
         )
     if miss is not None:
         pass
+    elif isinstance(exc, ApiFallbackError):
+        # A fixed delay: the tier interval can be half a year.
+        await queue.release(
+            username,
+            delay_seconds=jittered_retry_delay(
+                API_FALLBACK_RETRY_SECONDS,
+                settings.creator_retry_jitter_fraction,
+            ),
+        )
     elif reason in ('transient', 'rate_limit', 'auth'):
         retry_interval: float = settings.creator_retry_interval_seconds
         if reason == 'rate_limit':
@@ -1494,9 +1531,13 @@ class HttpCreatorFetcher(CreatorFetcher):
 
     def __init__(
         self, rate_limiter: TikTokRateLimiter, worker_id: str,
+        api_fallback: ApiFallback[TikTokCreator] | None = None,
     ) -> None:
         self._rate_limiter: TikTokRateLimiter = rate_limiter
         self._worker_id: str = worker_id
+        self._api_fallback: ApiFallback[TikTokCreator] | None = (
+            api_fallback
+        )
         self._clients: dict[str, httpx.AsyncClient] = {}
 
     def _client(self, proxy: str) -> httpx.AsyncClient:
@@ -1553,6 +1594,25 @@ class HttpCreatorFetcher(CreatorFetcher):
     async def scrape(
         self, proxy: str, username: str, settings: CreatorSettings,
     ) -> TikTokCreator:
+        claimed: float = time.monotonic()
+        try:
+            return await self._scrape_page(proxy, username)
+        except TikTokProfileResponseError as exc:
+            if (
+                self._api_fallback is None
+                or exc.outcome is not ResponseOutcome.RESTRICTED
+            ):
+                raise
+        return await self._api_fallback.lookup(
+            username,
+            settings.creator_claim_ttl_seconds
+            - API_FALLBACK_CLAIM_MARGIN_SECONDS
+            - (time.monotonic() - claimed),
+        )
+
+    async def _scrape_page(
+        self, proxy: str, username: str,
+    ) -> TikTokCreator:
         await self._rate_limiter.acquire(
             TikTokCallType.CREATOR_API, proxy=proxy,
         )
@@ -1598,6 +1658,8 @@ class HttpCreatorFetcher(CreatorFetcher):
         return True
 
     async def close(self) -> None:
+        if self._api_fallback is not None:
+            await self._api_fallback.close()
         clients: list[httpx.AsyncClient] = list(self._clients.values())
         self._clients.clear()
         for client in clients:
@@ -2189,9 +2251,35 @@ def _start_http_fetcher(
             extra={'requested': len(ctx.proxies)},
         )
     fetcher: HttpCreatorFetcher = HttpCreatorFetcher(
-        ctx.rate_limiter, worker_id,
+        ctx.rate_limiter, worker_id, _build_api_fallback(ctx, worker_id),
     )
     return fetcher, usable
+
+
+def _build_api_fallback(
+    ctx: ScraperRunContext, worker_id: str,
+) -> ApiFallback[TikTokCreator] | None:
+    '''The API lookup for restricted creators, or None when off.'''
+    settings: CreatorSettings = ctx.settings  # type: ignore[assignment]
+    proxy: str | None = settings._api_fallback_proxy
+    if proxy is None:
+        return None
+    _LOGGER.info(
+        'Looking up restricted creators through the TikTok API',
+        extra={'proxy_endpoint': _proxy_endpoint(proxy)},
+    )
+    return ApiFallback(
+        proxy,
+        ctx.rate_limiter,
+        lambda: CamoufoxLookupBrowser.open(
+            proxy, SCRAPER_LABEL, worker_id,
+        ),
+        _creator_from_detail,
+        platform=PLATFORM,
+        scraper_label=SCRAPER_LABEL,
+        worker_id=worker_id,
+        max_age_seconds=settings.browser_max_age_seconds,
+    )
 
 
 async def _run_worker(ctx: ScraperRunContext) -> None:
@@ -2309,11 +2397,45 @@ def _build_tiktok_rate_limiter(
     )
 
 
+def _reserve_api_fallback_proxy(settings: CreatorSettings) -> None:
+    '''Set a proxy aside for the API lookups, when they are on and can
+    run; say why when they cannot.'''
+    if not settings.creator_api_fallback:
+        return
+    usable: list[str] = [
+        proxy for proxy in settings.proxies
+        if not proxy.startswith('local://')
+    ]
+    problem: str | None = None
+    if settings.creator_fetch_mode != FETCH_MODE_HTTP:
+        problem = "TIKTOK_CREATOR_FETCH_MODE is not 'http'"
+    elif settings.creator_num_processes > 1:
+        problem = 'TIKTOK_CREATOR_NUM_PROCESSES is more than 1'
+        # Child processes inherit the environment; they must not each
+        # start a browser.
+        os.environ['TIKTOK_CREATOR_API_FALLBACK'] = 'false'
+    elif len(usable) < 2:
+        problem = 'it needs at least two proxies'
+    if problem is not None:
+        print(
+            f'Warning: TIKTOK_CREATOR_API_FALLBACK is off: {problem}',
+            file=sys.stderr,
+        )
+        return
+    reserved: str = random.choice(usable)
+    settings._api_fallback_proxy = reserved
+    object.__setattr__(
+        settings, 'proxies',
+        [proxy for proxy in settings.proxies if proxy != reserved],
+    )
+
+
 def main() -> None:
     '''Entry point: validate, then dispatch through ScraperRunner
     (supervisor when ``creator_num_processes > 1``, else worker).'''
     settings: CreatorSettings = CreatorSettings()
     _validate_settings(settings)
+    _reserve_api_fallback_proxy(settings)
     proxy_count: int = len(settings.proxies)
     resolved_concurrency: int = _resolve_creator_concurrency(
         settings, len(settings.proxies),
@@ -2359,6 +2481,7 @@ def main() -> None:
         child_concurrencies=child_concurrencies,
         browser_tmpdir=(
             settings.creator_fetch_mode == FETCH_MODE_BROWSER
+            or settings._api_fallback_proxy is not None
         ),
     )
     sys.exit(runner.run_sync(_run_worker))
