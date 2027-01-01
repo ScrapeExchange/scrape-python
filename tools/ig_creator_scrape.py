@@ -23,6 +23,7 @@ import sys
 import time
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import (
@@ -59,6 +60,7 @@ from scrape_exchange.instagram import (
 )
 from scrape_exchange.instagram.instagram_creator import (
     EXTRACTOR_VERSION,
+    InstagramProfileUnavailableError,
     InstagramRateLimitError,
     extract_profile_data,
 )
@@ -505,10 +507,19 @@ async def _wait_for_profile_data(
     timeout_ms: int,
     evidence: dict,
 ) -> None:
+    '''Wait until the page holds profile data or visibly says that
+    the profile does not exist.'''
     try:
         await page.wait_for_function(
             '''
             () => {
+                const text = (
+                    document.body ? document.body.innerText : ''
+                ).toLowerCase();
+                if (text.includes('sorry, this page isn')
+                    || text.includes('link you followed may be broken')) {
+                    return true;
+                }
                 const html = document.documentElement.innerHTML;
                 return html.includes('"xig_user_by_username"')
                     || html.includes('"biography"')
@@ -561,9 +572,18 @@ async def _fetch_profile_data(
             evidence,
         )
         html: str = await page.content()
-        profile: InstagramProfileData = extract_profile_data(
-            html, username,
-        )
+        try:
+            profile: InstagramProfileData = extract_profile_data(
+                html, username,
+            )
+        except InstagramProfileUnavailableError as exc:
+            path: str = urlsplit(page.url).path
+            if path.startswith(('/accounts/login', '/challenge')):
+                # Sent elsewhere: says nothing about the profile.
+                raise InstagramRateLimitError(
+                    f'redirected to {path}',
+                ) from exc
+            raise
         evidence['detected_markers'] = profile.detected_markers
         return profile, evidence
 

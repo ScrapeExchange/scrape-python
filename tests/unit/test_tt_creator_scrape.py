@@ -556,6 +556,37 @@ class TestScrapeOne(unittest.IsolatedAsyncioTestCase):
             'unavailable',
         )
 
+    async def test_unusable_follower_count_is_transient(self) -> None:
+        '''Retried, not read as 0 and parked as low_subs.'''
+        value: object
+        for value in (None, '', 'n/a', -1, True):
+            detail: dict = _raw_user('someone')
+            detail['userInfo']['stats']['followerCount'] = value
+            with self.subTest(value=value), patch.object(
+                tool, '_load_profile_page',
+                AsyncMock(return_value=self._page(detail)),
+            ), self.assertRaises(
+                tool.TikTokProfileResponseError,
+            ) as ctx:
+                await tool._scrape_one(
+                    MagicMock(), 'someone', _settings(),
+                )
+            self.assertEqual(
+                tool.classify_tiktok_error(ctx.exception), 'transient',
+            )
+        detail = _raw_user('someone')
+        del detail['userInfo']['stats']['followerCount']
+        with self.assertRaises(tool.TikTokProfileResponseError):
+            tool._creator_from_detail(detail, 'someone')
+
+    def test_zero_followers_is_a_valid_count(self) -> None:
+        self.assertEqual(
+            tool._creator_from_detail(
+                _raw_user('someone', followers=0), 'someone',
+            ).follower_count,
+            0,
+        )
+
     async def test_empty_user_info_is_rate_limit(self) -> None:
         detail: dict = {
             'userInfo': {'user': {}, 'stats': {}, 'shareMeta': {}},

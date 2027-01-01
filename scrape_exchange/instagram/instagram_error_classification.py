@@ -51,7 +51,11 @@ def _has_rate_limit_marker(values: list[str]) -> bool:
 
 
 def classify_instagram_error(exc: BaseException) -> str:
-    '''Return one of the fixed scraper failure reasons.'''
+    '''Return one of the fixed scraper failure reasons.
+
+    Only InstagramProfileUnavailableError means the account is gone.
+    Error text never does: "profile metadata not found" is what a page
+    we failed to parse raises.'''
     if isinstance(exc, InstagramProfileUnavailableError):
         return 'unavailable'
     if isinstance(exc, InstagramRateLimitError):
@@ -74,6 +78,4 @@ def classify_instagram_error(exc: BaseException) -> str:
         )
     ):
         return 'transient'
-    if 'not found' in text or 'page is not available' in text:
-        return 'unavailable'
     return 'other'

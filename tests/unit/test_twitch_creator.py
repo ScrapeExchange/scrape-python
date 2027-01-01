@@ -6,7 +6,6 @@ from scrape_exchange.twitch.normalization import normalize_creator
 from scrape_exchange.twitch.twitch_creator import TwitchCreator
 from scrape_exchange.twitch.twitch_error_classification import (
     ProfileExtractionError,
-    ProfileIdentityError,
 )
 from scrape_exchange.twitch.twitch_profile_extractor import extract_profile
 
@@ -64,7 +63,8 @@ class TestTwitchCreator(unittest.TestCase):
         self.assertFalse(creator.partner)
 
     def test_conflicting_identity_is_not_merged(self) -> None:
-        with self.assertRaises(ProfileIdentityError):
+        '''Retried, not parked: one mixed response proves nothing.'''
+        with self.assertRaises(ProfileExtractionError):
             extract_profile([
                 {'data': {'user': {'login': 'example', 'id': '123'}}},
                 {'data': {'user': {'login': 'example', 'id': '456'}}},

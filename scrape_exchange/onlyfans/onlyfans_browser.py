@@ -104,6 +104,16 @@ def _website_url(url: str) -> bool:
     )
 
 
+def _check_location(url: str, username: str) -> None:
+    '''Raise when the browser is no longer on the public profile. A
+    404 there says nothing about the profile.'''
+    path: str = urlsplit(url).path
+    if path.startswith(('/login', '/challenge')):
+        raise ProfileBlockedError('Anonymous access requires login')
+    if not _website_url(url) or path.rstrip('/') != f'/{username}':
+        raise ProfileBlockedError('Public profile redirected')
+
+
 def _check_status(status: int) -> None:
     if status in (401, 403, 429):
         raise ProfileBlockedError(f'Anonymous access blocked (HTTP {status})')
@@ -191,6 +201,11 @@ async def fetch_profile(
         pending.add(task)
         task.add_done_callback(pending.discard)
 
+    def raise_failure() -> None:
+        if isinstance(failures[0], ProfileUnavailableError):
+            _check_location(page.url, username)
+        raise failures[0]
+
     page.on('response', on_response)
     loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
     deadline: float = loop.time() + settings.profile_timeout_seconds
@@ -211,19 +226,20 @@ async def fetch_profile(
                 raise failures[0]
             raise
         if failures:
-            raise failures[0]
-        if response is not None:
+            raise_failure()
+        if response is not None and not (
+            creators and response.status in (404, 410)
+        ):
+            if response.status in (404, 410):
+                _check_location(page.url, username)
             _check_status(response.status)
         if urlsplit(page.url).path.startswith(('/login', '/challenge')):
             raise ProfileBlockedError('Anonymous access requires login')
         async with asyncio.timeout_at(deadline):
             await ready.wait()
         if failures:
-            raise failures[0]
-        if not _website_url(page.url) or (
-            urlsplit(page.url).path.rstrip('/') != f'/{username}'
-        ):
-            raise ProfileBlockedError('Public profile redirected')
+            raise_failure()
+        _check_location(page.url, username)
         if not creators:
             raise ValueError('No public profile response received')
         return creators[0]

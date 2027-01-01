@@ -619,8 +619,9 @@ def _below_min_subs(
     creator: TikTokCreator, settings: CreatorSettings,
 ) -> bool:
     '''True when the ``MIN_SUBS`` filter is enabled (a positive
-    threshold) and *creator* reports fewer followers than it. A
-    profile that reports no follower count reads as 0.'''
+    threshold) and *creator* reports fewer followers than it.
+    Profiles without a follower count never get here: see
+    ``_creator_from_detail``.'''
     minimum: int = max(settings.min_subs, 0)
     return minimum > 0 and creator.follower_count < minimum
 
@@ -1304,13 +1305,30 @@ def _playlist_refs_from_payloads(
     return refs
 
 
+def _has_follower_count(detail: dict) -> bool:
+    '''True when a validated user detail reports a usable follower
+    count. ``TikTokCreator`` reads a missing one as 0, which would
+    park the creator as ``low_subs``.'''
+    user_info: dict = detail['userInfo']
+    value: Any = {
+        **(user_info.get('stats') or {}),
+        **(user_info.get('statsV2') or {}),
+    }.get('followerCount')
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return int(value) >= 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _creator_from_detail(
     detail: dict, username: str, http_status: int | None = None,
 ) -> TikTokCreator:
     '''
     Build the creator from a profile's ``webapp.user-detail`` scope,
-    raising when the response does not validate or TikTok returned a
-    different user.
+    raising when the response does not validate, has no follower
+    count, or TikTok returned a different user.
     '''
     outcome: ResponseOutcome = validate_user_detail(http_status, detail)
     if outcome != ResponseOutcome.OK:
@@ -1318,6 +1336,12 @@ def _creator_from_detail(
             detail,
             detail.get('statusMsg') or 'empty userInfo payload',
             outcome=outcome,
+            http_status=http_status,
+        )
+    if not _has_follower_count(detail):
+        raise TikTokProfileResponseError(
+            detail, 'followerCount',
+            outcome=ResponseOutcome.MALFORMED,
             http_status=http_status,
         )
     creator: TikTokCreator = TikTokCreator.from_user_info(detail)

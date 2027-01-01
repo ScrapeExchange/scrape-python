@@ -167,6 +167,42 @@ class TestOperatorQueue(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self._zscore_any(q, 'gone'))
         self.assertGreaterEqual(recovered, 1)
 
+    async def test_recovery_rechecks_what_changed_after_the_scan(
+        self,
+    ) -> None:
+        '''A creator excluded, claimed, held back or queued between
+        the scan and the recovery write must be left alone.'''
+        q: RedisCreatorQueue = await self._queue()
+        names: tuple[str, ...] = (
+            'excluded', 'claimed', 'nofeeds', 'queued', 'orphan',
+        )
+        for name in names:
+            await q._redis.hset(q._key_tiers, name, '3')
+        q._ensure_lua_scripts()
+        script = q._recover_orphan_script
+        changed: bool = False
+
+        async def change_then_recover(**kwargs: object) -> object:
+            nonlocal changed
+            if not changed:
+                changed = True
+                await q.exclude('excluded')
+                await q._redis.hset(q._key_claims, 'claimed', 'w2')
+                await q._redis.set(f'{q._no_feeds_prefix}nofeeds', '1')
+                await q._redis.zadd(q._queue_key(1), {'queued': 9e9})
+            return await script(**kwargs)
+
+        q._recover_orphan_script = change_then_recover
+        recovered: int
+        _, recovered = await q._scan_and_recover_orphans(recover=True)
+        self.assertEqual(recovered, 1)
+        self.assertIsNotNone(await self._zscore_any(q, 'orphan'))
+        for name in ('excluded', 'claimed', 'nofeeds'):
+            self.assertIsNone(await self._zscore_any(q, name), name)
+        self.assertIsNone(
+            await q._redis.zscore(q._queue_key(3), 'queued'),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
