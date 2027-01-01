@@ -23,8 +23,8 @@ from scrape_exchange.onlyfans.onlyfans_browser import (
 )
 from scrape_exchange.onlyfans.onlyfans_creator import extract_profile
 from scrape_exchange.onlyfans.settings import OnlyFansScraperSettings
-from scrape_exchange.onlyfans.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.queue_admin import OperatorQueue, get_adapter
+from scrape_exchange.unavailable_breaker import UnavailableBreaker
 from tests.unit._fake_freshness import (
     fake_freshness,
     published,
@@ -162,7 +162,10 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
     async def seed_unavailable_count(self, count: int) -> None:
         await self.queue.record_scrape_failure(
             'example', status='unavailable', error='seed',
-            evidence={'unavailable_count': count},
+            evidence={
+                'unavailable_count': count,
+                'availability': 'soft_unavailable',
+            },
         )
 
     async def fail_with(
@@ -185,13 +188,14 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         return await self.queue.get_scrape_state('example')
 
     async def reclaim(self) -> None:
+        '''Claim again as if the retry had come due.'''
         await self.queue.reschedule('example')
         claimed: list[tuple[str, str, float]] = await self.queue.claim_batch(
             1, self.owner,
         )
         self.assertEqual(claimed[0][0], 'example')
 
-    async def test_first_and_second_404_reschedule_about_a_day_out(
+    async def test_first_and_second_404_wait_a_day_then_a_week(
         self,
     ) -> None:
         now: float = time.time()
@@ -200,6 +204,9 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
             'unavailable',
         )
         self.assertEqual((await self.scrape_state())['unavailable_count'], 1)
+        record: dict[str, Any] = await self.queue.show_member('example')
+        self.assertGreaterEqual(record['score'], now + 86400)
+        self.assertLessEqual(record['score'], time.time() + 108000)
         await self.reclaim()
         self.assertEqual(
             await self.fail_with(ProfileUnavailableError('gone'), False),
@@ -208,12 +215,13 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         state: dict[str, Any] = await self.scrape_state()
         self.assertEqual(state['unavailable_count'], 2)
         self.assertEqual(state['scrape_status'], 'unavailable')
-        record: dict[str, Any] = await self.queue.show_member('example')
+        record = await self.queue.show_member('example')
         self.assertEqual(record['state'], 'queued')
-        self.assertGreaterEqual(record['score'], now + 64800)
-        self.assertLessEqual(record['score'], time.time() + 108000)
+        self.assertEqual(record['availability'], 'soft_unavailable')
+        self.assertGreaterEqual(record['score'], now + 604800)
+        self.assertLessEqual(record['score'], time.time() + 756000)
 
-    async def test_third_404_excludes_and_resets_count(self) -> None:
+    async def test_third_404_is_hard_unavailable(self) -> None:
         await self.claim()
         await self.seed_unavailable_count(2)
         self.assertEqual(
@@ -221,9 +229,9 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
             'unavailable_removed',
         )
         record: dict[str, Any] = await self.queue.show_member('example')
-        self.assertEqual(record['state'], 'removed')
+        self.assertEqual(record['state'], 'hard_unavailable')
         state: dict[str, Any] = await self.scrape_state()
-        self.assertEqual(state['unavailable_count'], 0)
+        self.assertEqual(state['unavailable_count'], 3)
         self.assertEqual(state['scrape_status'], 'unavailable')
 
     async def test_excluded_creator_survives_orphan_recovery(self) -> None:
@@ -232,14 +240,15 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         await self.fail_with(ProfileUnavailableError('gone'), False)
         await self.queue.scan_and_recover_orphans_with_fleet_lock()
         record: dict[str, Any] = await self.queue.show_member('example')
-        self.assertEqual(record['state'], 'removed')
+        self.assertEqual(record['state'], 'hard_unavailable')
         self.assertEqual(await self.queue.claim_batch(1, 'x'), [])
 
     async def test_rescrape_after_removal_gives_fresh_window(self) -> None:
         await self.claim()
         await self.seed_unavailable_count(2)
         await self.fail_with(ProfileUnavailableError('gone'), False)
-        await self.reclaim()
+        await self.queue.requeue('example')
+        await self.queue.claim_batch(1, self.owner)
         self.assertEqual(
             await self.fail_with(ProfileUnavailableError('gone'), False),
             'unavailable',
@@ -248,26 +257,14 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         record: dict[str, Any] = await self.queue.show_member('example')
         self.assertEqual(record['state'], 'queued')
 
-    async def test_removal_blocked_defers(self) -> None:
-        await self.claim()
-        await self.seed_unavailable_count(2)
-        outcome: str = await _retry_creator(
-            'example', self.queue, self.settings, self.owner,
-            ProfileUnavailableError('gone'), removal_allowed=False,
-        )
-        self.assertEqual(outcome, 'unavailable_deferred')
-        self.assertEqual((await self.scrape_state())['unavailable_count'], 3)
-        record: dict[str, Any] = await self.queue.show_member('example')
-        self.assertEqual(record['state'], 'queued')
-
-    async def test_other_failure_resets_streak(self) -> None:
+    async def test_other_failure_keeps_miss_count(self) -> None:
         await self.claim()
         await self.seed_unavailable_count(2)
         now: float = time.time()
         self.assertEqual(
             await self.fail_with(RuntimeError('boom'), False), 'failed',
         )
-        self.assertEqual((await self.scrape_state())['unavailable_count'], 0)
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 2)
         record: dict[str, Any] = await self.queue.show_member('example')
         self.assertGreaterEqual(record['score'], now + 225)
         self.assertLessEqual(record['score'], time.time() + 375)
@@ -309,7 +306,7 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
         )
         record: dict[str, Any] = await self.queue.show_member('example')
         self.assertGreaterEqual(record['score'], now + 301)
-        self.assertEqual((await self.scrape_state())['unavailable_count'], 0)
+        self.assertEqual((await self.scrape_state())['unavailable_count'], 1)
 
     async def test_claim_lost_before_retry_leaves_state(self) -> None:
         await self.claim()
@@ -335,7 +332,7 @@ class TestOnlyFansQueue(unittest.IsolatedAsyncioTestCase):
     ) -> UnavailableBreaker:
         breaker: UnavailableBreaker = UnavailableBreaker(
             window=200, min_samples=50, threshold=0.2,
-            overall_threshold=0.8, worker_id='test',
+            overall_threshold=0.8, platform='onlyfans', worker_id='test',
         )
         for _ in range(known_ok):
             breaker.record(previously_scraped=True, unavailable=False)

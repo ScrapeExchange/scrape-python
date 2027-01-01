@@ -9,6 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from prometheus_client import REGISTRY
 
+from scrape_exchange.creator_queue import MissResult
+from scrape_exchange.tiktok.tiktok_response_validation import (
+    ResponseOutcome,
+    TikTokResponseValidationError,
+)
 from tests.unit.test_tt_attempt_trail import _PROXY
 from tests.unit.test_tt_creator_scrape import _settings as _creator_settings
 from tests.unit.test_tt_video_rate_limit_defer import (
@@ -162,10 +167,17 @@ class TestAttemptsMetric(unittest.IsolatedAsyncioTestCase):
         creator: MagicMock = MagicMock(username='charli', follower_count=42)
         fetcher: MagicMock = MagicMock(scrape=AsyncMock(return_value=creator))
         if reason is not None:
-            fetcher.scrape.side_effect = RuntimeError('scrape error')
+            fetcher.scrape.side_effect = TikTokResponseValidationError(
+                'scrape error', outcome=ResponseOutcome.FINAL,
+                endpoint='user_detail',
+            )
         queue: MagicMock = MagicMock(
             release=AsyncMock(), update_tier=AsyncMock(),
-            park_low_subs=AsyncMock(), remove=AsyncMock(),
+            park_low_subs=AsyncMock(), forget_unavailable=AsyncMock(),
+            record_unavailable=AsyncMock(return_value=MissResult(
+                availability='soft_unavailable', count=1,
+                delay_seconds=86400.0,
+            )),
         )
         fm: MagicMock = MagicMock(write_file=AsyncMock())
         maps: MagicMock = MagicMock()

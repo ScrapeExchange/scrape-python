@@ -93,12 +93,14 @@ def _classify_validation_error(
         return 'transient'
     if outcome == ResponseOutcome.FINAL:
         return 'unavailable'
+    if outcome == ResponseOutcome.RESTRICTED:
+        return 'restricted'
     return 'transient'
 
 
 def classify_tiktok_error(exc: BaseException) -> str:
-    '''Return one of: rate_limit, unavailable, auth, signing,
-    transient, local, other.
+    '''Return one of: rate_limit, unavailable, restricted, auth,
+    signing, transient, local, other.
 
     Typed exceptions are mapped first; the substring table is only
     the fallback for untyped ones.'''

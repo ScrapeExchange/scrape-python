@@ -68,7 +68,10 @@ class TestTikTokCreatorAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.entity, 'creator')
         self.assertEqual(a.member_label, 'username')
         self.assertEqual(
-            a.states(), ['queued', 'claimed', 'removed'],
+            a.states(), [
+                'queued', 'claimed', 'hard_unavailable', 'removed',
+                'soft_unavailable',
+            ],
         )
 
     async def test_add_then_count_and_show(self) -> None:

@@ -292,18 +292,15 @@ rotation through the shared watched-file handler.
 
 ## Failures, missing profiles and retries
 
-- A creator whose profile returns HTTP 404 or 410 is re-checked about a
-  day later (`ONLYFANS_CREATOR_UNAVAILABLE_RETRY_INTERVAL_SECONDS`). After
-  `ONLYFANS_CREATOR_UNAVAILABLE_MAX_ATTEMPTS` consecutive misses it leaves
-  the queue and shows as `removed` in `scrape_queue show`, with
-  `scrape_status=unavailable`. `scrape_queue rescrape <username>` brings
-  it back with a fresh set of attempts.
-- A circuit breaker holds back those removals while 404s look systemic:
-  more than 20% of recent outcomes for creators scraped successfully
-  before, or more than 80% of all recent outcomes (each needs at least 50
-  outcomes). 404s keep being counted and retried; removals resume once
-  the breaker closes. It logs one ERROR when it opens and one WARNING when
-  it closes.
+- A creator whose profile returns HTTP 404 or 410 is retried after 1 day
+  and then 7 days. The third miss in a row makes it `hard_unavailable`:
+  it leaves the queue until you run `scrape_queue rescrape <username>`,
+  which gives it three new tries. Other failures in between do not reset
+  the count; a successful scrape does.
+- A circuit breaker holds back those removals while missing profiles look
+  systemic. See [Missing creators](../OBSERVABILITY.md#missing-creators)
+  for how it works and for the settings, which take the `ONLYFANS_`
+  prefix.
 - Other failures retry the creator in about 5 minutes without pausing the
   worker, which moves on to the next creator. Rate limits (HTTP 401, 403,
   429) pause the worker for the cooldown, and the creator is retried after
@@ -323,8 +320,10 @@ series use `platform="onlyfans"`, `scraper="onlyfans_creator"`,
   `failed`, `rate_limit`, `unavailable` (404, will be re-checked),
   `unavailable_deferred` (removal held back by the breaker) and
   `unavailable_removed` (failures only: the creator left the queue).
-- `onlyfans_unavailable_breaker_open`: 1 while the 404 breaker holds back
-  removals, else 0.
+- `creator_unavailable_breaker_open{platform="onlyfans"}`: 1 while the
+  breaker holds back removals, else 0.
+- `creator_unavailable_total{platform="onlyfans"}`: missing profiles by
+  `state`.
 - `scrape_records_written_total`: metadata records successfully saved.
 - `scrape_queue_size`: queued creators, refreshed every 60 seconds.
 - `worker_sleep_seconds`: pending sleep per stable task ID; resets to

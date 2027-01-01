@@ -228,6 +228,25 @@ def _should_skip_creator(
 # Abstract base
 # -----------------------------------------------------------
 
+SOFT_UNAVAILABLE: str = 'soft_unavailable'
+HARD_UNAVAILABLE: str = 'hard_unavailable'
+
+
+@dataclass(frozen=True)
+class MissResult:
+    '''What :meth:`RedisCreatorQueue.record_unavailable` did.'''
+
+    # SOFT_UNAVAILABLE or HARD_UNAVAILABLE; None when the claim was
+    # lost and nothing was written.
+    availability: str | None
+    # Misses in a row, this one included.
+    count: int = 0
+    # Seconds until the next try; None when there is none.
+    delay_seconds: float | None = None
+    # Due to become hard, but hard removals were not allowed.
+    held_back: bool = False
+
+
 class CreatorQueue(ABC):
     '''
     Abstract base for the RSS creator priority queue.
@@ -1547,6 +1566,48 @@ return 1
 '''
 
 
+# Finish a claim after a missing profile: store the state record and
+# either reschedule or exclude the creator, all in one step. Nothing
+# changes when the claim is no longer held under this identity, so a
+# late result cannot drop a creator another worker has claimed, or an
+# operator has requeued, since.
+#
+# KEYS[1..N]   = queue:1..queue:N
+# KEYS[N+1]    = tiers hash
+# KEYS[N+2]    = claims hash
+# KEYS[N+3]    = excluded set
+# KEYS[N+4]    = creator state hash
+# KEYS[N+5]    = queue of the creator's tier
+# ARGV[1]      = creator id
+# ARGV[2]      = claim identity
+# ARGV[3]      = state record (json)
+# ARGV[4]      = score, or '' to exclude the creator
+# ARGV[5]      = number of tier queues (N)
+# ARGV[6]      = the creator's tier
+#
+# Returns 1 when applied, 0 when the claim is stale.
+
+_LUA_FINISH_MISS: str = '''\
+local num_q = tonumber(ARGV[5])
+local cid = ARGV[1]
+if redis.call('HGET', KEYS[num_q + 2], cid) ~= ARGV[2] then
+    return 0
+end
+redis.call('HSET', KEYS[num_q + 4], cid, ARGV[3])
+redis.call('HDEL', KEYS[num_q + 2], cid)
+for i = 1, num_q do
+    redis.call('ZREM', KEYS[i], cid)
+end
+if ARGV[4] == '' then
+    redis.call('SADD', KEYS[num_q + 3], cid)
+else
+    redis.call('ZADD', KEYS[num_q + 5], ARGV[4], cid)
+    redis.call('HSETNX', KEYS[num_q + 1], cid, ARGV[6])
+end
+return 1
+'''
+
+
 # Reschedule a claimed creator at its claim expiry without
 # releasing the claim, for a worker whose required state read
 # failed. Guards against stale writes and never overwrites an
@@ -1719,6 +1780,7 @@ class RedisCreatorQueue(CreatorQueue):
         self._schedule_script: Any = None
         self._recover_script: Any = None
         self._recover_orphan_script: Any = None
+        self._finish_miss_script: Any = None
 
     def use_queue_keys(self, keys: list[str]) -> None:
         '''Use *keys* as the tier queues for operations that must drop
@@ -1821,6 +1883,11 @@ class RedisCreatorQueue(CreatorQueue):
         self._recover_orphan_script = (
             self._redis.register_script(
                 _LUA_RECOVER_ORPHAN,
+            )
+        )
+        self._finish_miss_script = (
+            self._redis.register_script(
+                _LUA_FINISH_MISS,
             )
         )
 
@@ -2530,10 +2597,10 @@ class RedisCreatorQueue(CreatorQueue):
             'last_attempt_at': now,
             'last_success_at': now,
             'failure_count': 0,
-            'unavailable_count': 0,
             'worker_id': worker_id,
             'proxy_ip': proxy_ip,
         })
+        self._clear_availability(state)
         if follower_count is not None:
             state['last_follower_count'] = int(follower_count)
         state.pop('last_error', None)
@@ -2947,10 +3014,10 @@ class RedisCreatorQueue(CreatorQueue):
             'last_attempt_at': now,
             'last_success_at': now,
             'failure_count': 0,
-            'unavailable_count': 0,
             'worker_id': worker_id,
             'proxy_ip': proxy_ip,
         })
+        self._clear_availability(state)
         if follower_count is not None:
             state['last_follower_count'] = int(follower_count)
         state.pop('last_error', None)
@@ -2990,6 +3057,237 @@ class RedisCreatorQueue(CreatorQueue):
             creator_id,
             orjson.dumps(state).decode('utf-8'),
         )
+
+    @staticmethod
+    def _clear_availability(state: dict[str, Any]) -> None:
+        '''Forget earlier misses in *state*.'''
+        state['unavailable_count'] = 0
+        for key in (
+            'availability', 'first_missed_at', 'hard_unavailable_at',
+        ):
+            state.pop(key, None)
+
+    @staticmethod
+    def _miss_count(state: dict[str, Any]) -> int:
+        '''Misses in a row so far. Counts without ``availability``
+        predate the soft and hard states and start again.'''
+        count: object = state.get('unavailable_count')
+        if (
+            state.get('availability')
+            not in (SOFT_UNAVAILABLE, HARD_UNAVAILABLE)
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+        ):
+            return 0
+        return max(count, 0)
+
+    async def record_unavailable(
+        self,
+        creator_id: str,
+        claim: str,
+        retry_intervals: list[float],
+        *,
+        allow_hard: bool = True,
+        jitter_fraction: float = 0.0,
+        error: str = '',
+        worker_id: str = '',
+        proxy_ip: str = '',
+        evidence: dict[str, Any] | None = None,
+    ) -> MissResult:
+        '''Finish a claim on a creator whose profile does not exist.
+
+        Each miss in a row waits for the next of *retry_intervals* as
+        ``soft_unavailable``. The miss after the last interval makes
+        the creator ``hard_unavailable``: it leaves the queue until an
+        operator requeues it. Other failures in between neither count
+        nor reset the count; a successful scrape resets it.
+
+        :param claim: the identity the creator was claimed with.
+        :param retry_intervals: seconds to wait after the first,
+            second, ... miss; at least one.
+        :param allow_hard: False keeps the creator soft, retried
+            after the last interval.
+        :param jitter_fraction: lengthens each delay by up to this
+            fraction; delays are never shortened.
+        '''
+        if not retry_intervals:
+            raise ValueError('retry_intervals must not be empty')
+        self._ensure_lua_scripts()
+        state: dict[str, Any] = await self.get_scrape_state(creator_id)
+        count: int = self._miss_count(state) + 1
+        due_hard: bool = count > len(retry_intervals)
+        hard: bool = due_hard and allow_hard
+        now: str = self._utc_now_iso()
+        if evidence:
+            state.update(evidence)
+        failures: object = state.get('failure_count')
+        state.update({
+            'scrape_status': 'unavailable',
+            'availability': HARD_UNAVAILABLE if hard else SOFT_UNAVAILABLE,
+            'unavailable_count': count,
+            'last_attempt_at': now,
+            'last_error': error,
+            'failure_count': (
+                failures + 1 if isinstance(failures, int) else 1
+            ),
+            'worker_id': worker_id,
+            'proxy_ip': proxy_ip,
+        })
+        if count == 1:
+            state['first_missed_at'] = now
+        state.pop('hard_unavailable_at', None)
+        delay: float | None = None
+        score: str = ''
+        if hard:
+            state['hard_unavailable_at'] = now
+        else:
+            base: float = retry_intervals[
+                min(count, len(retry_intervals)) - 1
+            ]
+            delay = base * (
+                1 + self._rng.uniform(0.0, max(jitter_fraction, 0.0))
+            )
+            score = str(datetime.now(UTC).timestamp() + delay)
+        tier: int = await self._member_tier(creator_id)
+        applied: int = int(await self._finish_miss_script(
+            keys=[
+                *self._key_queues,
+                self._key_tiers,
+                self._key_claims,
+                self._key_excluded,
+                self._key_creator_state,
+                self._queue_key(tier),
+            ],
+            args=[
+                creator_id,
+                claim,
+                orjson.dumps(state).decode('utf-8'),
+                score,
+                str(len(self._key_queues)),
+                str(tier),
+            ],
+        ))
+        if not applied:
+            return MissResult(availability=None)
+        return MissResult(
+            availability=state['availability'],
+            count=count,
+            delay_seconds=delay,
+            held_back=due_hard and not hard,
+        )
+
+    async def forget_unavailable(self, creator_id: str) -> None:
+        '''Delete the state record of a creator with earlier misses,
+        for scrapers that keep no record of healthy creators.'''
+        state: dict[str, Any] = await self.get_scrape_state(creator_id)
+        if 'availability' in state:
+            await self._redis.hdel(self._key_creator_state, creator_id)
+
+    async def reset_unavailable(self, creator_id: str) -> None:
+        '''Clear the misses of *creator_id*, keeping its record.'''
+        state: dict[str, Any] = await self.get_scrape_state(creator_id)
+        if 'availability' not in state:
+            return
+        self._clear_availability(state)
+        await self._redis.hset(
+            self._key_creator_state,
+            creator_id,
+            orjson.dumps(state).decode('utf-8'),
+        )
+
+    async def requeue(
+        self,
+        creator_id: str,
+        *,
+        delay_seconds: float = 0.0,
+        rebind: bool = False,
+    ) -> None:
+        '''Queue *creator_id* again for an operator, with its misses,
+        exclusion and any claim cleared. A worker still holding the
+        claim can no longer record a miss with it.
+
+        :param rebind: also forget the stored ``user_id``, for a name
+            that now belongs to another account.
+        '''
+        raw: str | None = await self._redis.hget(
+            self._key_creator_state, creator_id,
+        )
+        tier: int = await self._member_tier(creator_id)
+        now: float = datetime.now(UTC).timestamp()
+        pipe = self._redis.pipeline()
+        pipe.srem(self._key_excluded, creator_id)
+        pipe.hdel(self._key_claims, creator_id)
+        for key in self._key_queues:
+            pipe.zrem(key, creator_id)
+        pipe.zadd(
+            self._queue_key(tier), {creator_id: now + delay_seconds},
+        )
+        pipe.hsetnx(self._key_tiers, creator_id, str(tier))
+        if raw is not None:
+            state: dict[str, Any] = self._decode_scrape_state(raw)
+            self._clear_availability(state)
+            if rebind:
+                state.pop('user_id', None)
+            pipe.hset(
+                self._key_creator_state,
+                creator_id,
+                orjson.dumps(state).decode('utf-8'),
+            )
+        await pipe.execute()
+
+    async def is_excluded(self, creator_id: str) -> bool:
+        return bool(await self._redis.sismember(
+            self._key_excluded, creator_id,
+        ))
+
+    async def _iter_scrape_states(
+        self,
+    ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        '''Stream every state record. ``HSCAN`` can repeat a creator.'''
+        cursor: int = 0
+        while True:
+            cursor, data = await self._redis.hscan(
+                self._key_creator_state, cursor, count=500,
+            )
+            for creator_id, raw in data.items():
+                yield creator_id, self._decode_scrape_state(raw)
+            if cursor == 0:
+                break
+
+    async def iter_hard_unavailable(
+        self,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> AsyncIterator[str]:
+        '''Yield creators that became ``hard_unavailable`` from *since*
+        up to *until* (timezone-aware; None for no limit).'''
+        async for creator_id, state in self._iter_scrape_states():
+            if state.get('availability') != HARD_UNAVAILABLE:
+                continue
+            if since is not None or until is not None:
+                try:
+                    when: datetime = datetime.fromisoformat(
+                        str(state.get('hard_unavailable_at')),
+                    )
+                except ValueError:
+                    continue
+                if since is not None and when < since:
+                    continue
+                if until is not None and when > until:
+                    continue
+            yield creator_id
+
+    async def count_by_availability(self) -> dict[str, int]:
+        '''Number of soft and hard unavailable creators. Reads every
+        state record, so it is for operators, not for scrapers.'''
+        counts: dict[str, int] = {
+            SOFT_UNAVAILABLE: 0, HARD_UNAVAILABLE: 0,
+        }
+        async for _, state in self._iter_scrape_states():
+            availability: object = state.get('availability')
+            if availability in counts:
+                counts[str(availability)] += 1
+        return counts
 
     async def count_by_scrape_status(self) -> dict[str, int]:
         '''Count creators by their persisted scrape-result status.'''
@@ -3085,11 +3383,17 @@ class RedisCreatorQueue(CreatorQueue):
         scrape_state: dict[str, Any] = await self.get_scrape_state(
             creator_id,
         )
+        availability: object = scrape_state.get('availability')
         return {
             'creator_id': creator_id,
             'name': name,
-            'state': state,
+            'state': (
+                HARD_UNAVAILABLE
+                if state == 'removed' and availability == HARD_UNAVAILABLE
+                else state
+            ),
             'queue_state': state,
+            'availability': availability,
             'tier': int(tier_str) if tier_str else None,
             'score': score,
             'scrape_status': scrape_state.get('scrape_status'),

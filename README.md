@@ -692,6 +692,13 @@ PYTHONPATH=. uv run tools/scrape_queue.py search --by handle someuser
 PYTHONPATH=. uv run tools/scrape_queue.py remove @username
 PYTHONPATH=. uv run tools/scrape_queue.py rescrape @username
 
+# Count, then requeue, every creator dropped because its profile was
+# missing. Add --since, --until or --limit to select some of them.
+PYTHONPATH=. uv run tools/scrape_queue.py rescrape \
+    --state hard_unavailable --dry-run
+PYTHONPATH=. uv run tools/scrape_queue.py rescrape \
+    --state hard_unavailable
+
 # Bulk import / export
 PYTHONPATH=. uv run tools/scrape_queue.py import creators.lst
 PYTHONPATH=. uv run tools/scrape_queue.py export creators-out.lst
@@ -699,7 +706,8 @@ PYTHONPATH=. uv run tools/scrape_queue.py export creators-out.lst
 
 The tool reads `REDIS_DSN` from `.env`, so the same
 credentials and connection string used by the scrapers
-apply. Run `<subcommand> -h` for the options of each
+apply. `import` skips creators that were removed or dropped
+as unavailable, unless you add `--force`. Run `<subcommand> -h` for the options of each
 subcommand.
 
 ## Websocket listener

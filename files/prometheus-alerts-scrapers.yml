@@ -715,3 +715,56 @@ groups:
             channel_allocator_active_bytes (freed pages jemalloc keeps).
             A long scan or checkpoint explains the first; the second
             should fall within minutes.
+
+  # --- MISSING CREATORS (TikTok, Instagram, Twitch, OnlyFans) ---------
+  #
+  # A creator whose profile is missing three times in a row leaves the
+  # queue (hard_unavailable) until an operator requeues it.
+
+  - name: creator_unavailable
+    interval: 5m
+    rules:
+
+      - alert: CreatorUnavailableBreakerOpen
+        expr: max by (platform) (creator_unavailable_breaker_open) > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            {{ $labels.platform }}: too many creator profiles are missing
+          description: >-
+            The scraper keeps creators in the queue while this lasts.
+            Check whether the profiles open in a browser. If they do,
+            the platform or the proxies return false results.
+
+      # Needs 15 days of history, so a new deployment that first works
+      # through a backlog of dead accounts does not fire it.
+      - alert: CreatorHardUnavailableSpike
+        expr: |
+          sum by (platform) (increase(
+            creator_unavailable_total{state="hard_unavailable"}[1d]
+          )) > 100
+          and
+          sum by (platform) (increase(
+            creator_unavailable_total{state="hard_unavailable"}[1d]
+          ))
+          > 5 * sum by (platform) (increase(
+            creator_unavailable_total{state="hard_unavailable"}[14d]
+              offset 1d
+          )) / 14
+          and on (platform)
+          count by (platform) (
+            creator_unavailable_total{state="hard_unavailable"}
+              offset 15d
+          )
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            {{ $labels.platform }}: {{ $value | humanize }} creators left
+            the queue in a day, over 5x the usual number
+          description: >-
+            Check a few of them. If they still exist, requeue them with
+            tools/scrape_queue.py rescrape --state hard_unavailable
+            --since <time>.

@@ -173,8 +173,12 @@ a previously identified scrape causes a retry, and so do responses that
 name two different IDs for the username. Renames are not inferred
 from display names. Account conflicts need operator investigation before
 replacing old data; `rescrape` alone does not bypass the identity check.
+`rescrape --rebind <username>` accepts the new account.
 
-An explicit `UserDoesNotExist` verdict parks a creator as `unavailable`.
+After an explicit `UserDoesNotExist` verdict the creator is retried after
+1 day and then 7 days. The third verdict in a row makes it
+`hard_unavailable`: it leaves the queue until you requeue it. See
+[Missing creators](../OBSERVABILITY.md#missing-creators).
 Generic HTTP errors do not establish account deletion. Blocked requests
 and login walls trigger cooldowns; timeouts and extraction failures retry.
 Existing records survive failures. Redis errors propagate, without

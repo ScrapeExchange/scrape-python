@@ -1,14 +1,15 @@
-'''Circuit breaker against mass removal of OnlyFans creators.
+'''Circuit breaker against mass removal of creators.
 
-A creator that returns 404 several times in a row leaves the queue. If
-OnlyFans or a proxy starts answering 404 for everything, every creator
-would follow. The breaker watches recent outcomes and, while 404s look
-systemic, tells the scraper to keep retrying instead of removing.
+A creator whose profile is missing several times in a row leaves the
+queue. If a platform or proxy starts reporting every profile as missing,
+every creator would follow. The breaker watches recent outcomes and,
+while misses look systemic, tells the scraper to keep retrying instead
+of removing.
 
 Two triggers, each over its own rolling window:
 
 * known: outcomes for creators scraped successfully before; a profile
-  that was readable and now 404s is the sharpest signal.
+  that was readable and is now missing is the sharpest signal.
 * overall: all outcomes, with a much higher threshold, for when
   never-scraped imports dominate the window.
 '''
@@ -17,7 +18,7 @@ import logging
 from collections import deque
 
 from scrape_exchange.scraper_metrics import (
-    METRIC_ONLYFANS_UNAVAILABLE_BREAKER_OPEN,
+    METRIC_CREATOR_UNAVAILABLE_BREAKER_OPEN,
 )
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -32,8 +33,9 @@ class UnavailableBreaker:
 
     def __init__(
         self, window: int, min_samples: int, threshold: float,
-        overall_threshold: float, worker_id: str,
+        overall_threshold: float, platform: str, worker_id: str,
     ) -> None:
+        self._platform: str = platform
         self._min_samples: int = min_samples
         self._threshold: float = threshold
         self._overall_threshold: float = overall_threshold
@@ -41,8 +43,8 @@ class UnavailableBreaker:
         self._known: deque[bool] = deque(maxlen=window)
         self._all: deque[bool] = deque(maxlen=window)
         self._open: bool = False
-        METRIC_ONLYFANS_UNAVAILABLE_BREAKER_OPEN.labels(
-            worker_id=worker_id,
+        METRIC_CREATOR_UNAVAILABLE_BREAKER_OPEN.labels(
+            platform=platform, worker_id=worker_id,
         ).set(0)
 
     def _trigger(self) -> str | None:
@@ -68,11 +70,12 @@ class UnavailableBreaker:
         if now_open == self._open:
             return
         self._open = now_open
-        METRIC_ONLYFANS_UNAVAILABLE_BREAKER_OPEN.labels(
-            worker_id=self._worker_id,
+        METRIC_CREATOR_UNAVAILABLE_BREAKER_OPEN.labels(
+            platform=self._platform, worker_id=self._worker_id,
         ).set(1 if now_open else 0)
         extra: dict[str, object] = {
-            'platform': 'onlyfans', 'scraper': 'onlyfans_creator',
+            'platform': self._platform,
+            'scraper': f'{self._platform}_creator',
             'worker_id': self._worker_id, 'trigger': trigger,
             'known_share': round(_share(self._known), 3),
             'known_samples': len(self._known),
@@ -81,11 +84,13 @@ class UnavailableBreaker:
         }
         if now_open:
             _LOGGER.error(
-                'OnlyFans 404s look systemic; holding back creator removals',
+                'Missing profiles look systemic; holding back creator '
+                'removals',
                 extra=extra,
             )
         else:
             _LOGGER.warning(
-                'OnlyFans 404 share back to normal; creator removals resume',
+                'Share of missing profiles back to normal; creator '
+                'removals resume',
                 extra=extra,
             )

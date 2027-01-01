@@ -17,7 +17,8 @@ import asyncio
 import csv
 import json
 import sys
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentParser, ArgumentTypeError, Namespace
+from datetime import datetime
 from typing import Awaitable, Callable
 
 from pydantic import AliasChoices, Field
@@ -27,6 +28,7 @@ from pydantic_settings import (
 )
 
 from scrape_exchange.backlog_server_queue import BacklogServerUnsupported
+from scrape_exchange.creator_queue import HARD_UNAVAILABLE
 from scrape_exchange.env_files import ENV_FILES
 from scrape_exchange.onlyfans.settings import DEFAULT_PRIORITY_QUEUES
 from scrape_exchange.queue_admin import (
@@ -86,6 +88,16 @@ class QueueToolSettings(BaseSettings):
     )
 
 
+def _parse_time(value: str) -> datetime:
+    '''An ISO 8601 time; local time when it has no UTC offset.'''
+    try:
+        return datetime.fromisoformat(value).astimezone()
+    except ValueError as exc:
+        raise ArgumentTypeError(
+            f'{value!r} is not an ISO 8601 time, e.g. 2027-01-31T18:00',
+        ) from exc
+
+
 def _build_parser() -> ArgumentParser:
     p: ArgumentParser = ArgumentParser(prog='queue')
     p.add_argument('--platform', default='tiktok')
@@ -114,10 +126,46 @@ def _build_parser() -> ArgumentParser:
     c_remove.add_argument('members', nargs='+')
 
     c_rescrape: ArgumentParser = sub.add_parser('rescrape')
-    c_rescrape.add_argument('members', nargs='+')
+    c_rescrape.add_argument('members', nargs='*')
+    c_rescrape.add_argument(
+        '--state', choices=[HARD_UNAVAILABLE], default=None,
+        help='Requeue every creator in this state instead of named ones.',
+    )
+    c_rescrape.add_argument(
+        '--since', type=_parse_time, default=None,
+        help='With --state: only those dropped at or after this time '
+        '(ISO 8601, local time unless it has a UTC offset).',
+    )
+    c_rescrape.add_argument(
+        '--until', type=_parse_time, default=None,
+        help='With --state: only those dropped at or before this time.',
+    )
+    c_rescrape.add_argument(
+        '--limit', type=int, default=None,
+        help='With --state: requeue at most this many.',
+    )
+    c_rescrape.add_argument(
+        '--spread', type=float, default=3600.0,
+        help='With --state: spread them over this many seconds '
+        '(default 3600).',
+    )
+    c_rescrape.add_argument(
+        '--dry-run', action='store_true',
+        help='With --state: only count them.',
+    )
+    c_rescrape.add_argument(
+        '--rebind', action='store_true',
+        help='Twitch: accept that the name now belongs to another '
+        'account.',
+    )
 
     c_import: ArgumentParser = sub.add_parser('import')
     c_import.add_argument('path')
+    c_import.add_argument(
+        '--force', action='store_true',
+        help='Also add back members that were removed or dropped as '
+        'unavailable.',
+    )
 
     c_export: ArgumentParser = sub.add_parser('export')
     c_export.add_argument('--jsonl', action='store_true')
@@ -177,7 +225,11 @@ async def cmd_count(
     adapter: OperatorQueue, ns: Namespace,
 ) -> int:
     counts: dict[str, int] = await adapter.count_by_state()
-    print(sum(counts.values()))
+    overlapping: set[str] = adapter.overlapping_states()
+    print(sum(
+        count for state, count in counts.items()
+        if state not in overlapping
+    ))
     return 0
 
 
@@ -185,9 +237,15 @@ async def cmd_stats(
     adapter: OperatorQueue, ns: Namespace,
 ) -> int:
     counts: dict[str, int] = await adapter.count_by_state()
-    print(f'{"state":<12} {"count":>10}')
-    for state in adapter.states():
-        print(f'{state:<12} {counts.get(state, 0):>10}')
+    states: list[str] = adapter.states()
+    overlapping: set[str] = adapter.overlapping_states()
+    width: int = max(12, *(len(state) for state in states))
+    print(f'{"state":<{width}} {"count":>10}')
+    for state in states:
+        note: str = (
+            '  (also counted above)' if state in overlapping else ''
+        )
+        print(f'{state:<{width}} {counts.get(state, 0):>10}{note}')
     return 0
 
 
@@ -211,7 +269,7 @@ async def cmd_search(
     for rec in hits:
         print(
             f'{rec.get(member_key, ""):<24} '
-            f'{rec.get("state", ""):<10} '
+            f'{rec.get("availability") or rec.get("state", ""):<16} '
             f'tier={rec.get("tier")}',
         )
     print(f'({len(hits)} match(es))', file=sys.stderr)
@@ -249,19 +307,56 @@ async def cmd_remove(
 async def cmd_rescrape(
     adapter: OperatorQueue, ns: Namespace,
 ) -> int:
-    count: int = await adapter.rescrape(ns.members)
-    print(f'rescheduled {count}')
+    count: int
+    if bool(ns.members) == (ns.state is not None):
+        print(
+            'rescrape needs either member names or --state',
+            file=sys.stderr,
+        )
+        return 2
+    if ns.state is None and (
+        ns.since or ns.until or ns.dry_run or ns.limit is not None
+    ):
+        print(
+            '--since, --until, --limit and --dry-run need --state',
+            file=sys.stderr,
+        )
+        return 2
+    if ns.state is not None and (ns.rebind or ns.spread < 0):
+        print(
+            '--state takes no --rebind, and --spread must not be negative',
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        if ns.state is not None:
+            count = await adapter.rescrape_hard_unavailable(
+                since=ns.since, until=ns.until, limit=ns.limit,
+                spread_seconds=ns.spread, dry_run=ns.dry_run,
+            )
+        elif ns.rebind:
+            count = await adapter.rescrape_rebind(ns.members)
+        else:
+            count = await adapter.rescrape(ns.members)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(f'would reschedule {count}' if ns.dry_run
+          else f'rescheduled {count}')
     return 0
 
 
 async def cmd_import(
     adapter: OperatorQueue, ns: Namespace,
 ) -> int:
-    report: ImportReport = await adapter.import_members(ns.path)
+    report: ImportReport = await adapter.import_members(
+        ns.path, force=ns.force,
+    )
     print(
         f'lines={report.total_lines} added={report.added} '
         f'duplicates={report.duplicates} invalid={report.invalid} '
-        f'blank={report.blank} comments={report.comments}',
+        f'blank={report.blank} comments={report.comments} '
+        f'excluded={report.excluded}',
     )
     return 0
 
@@ -292,7 +387,9 @@ async def cmd_export(
         async for rec in adapter.export():
             if (
                 state_filter is not None
-                and rec.get('state') != state_filter
+                and state_filter not in (
+                    rec.get('state'), rec.get('availability'),
+                )
             ):
                 continue
             if ns.jsonl:

@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -33,6 +34,7 @@ def _adapter() -> MagicMock:
     a.count_by_state = AsyncMock(
         return_value={'queued': 2, 'claimed': 0, 'removed': 1},
     )
+    a.overlapping_states = MagicMock(return_value=set())
     a.show = AsyncMock(
         return_value={
             'creator_id': 'x', 'name': 'x', 'state': 'queued',
@@ -219,6 +221,48 @@ class TestQueueCli(unittest.IsolatedAsyncioTestCase):
         await self._run(['rescrape', 'alice', 'bob'], a)
         a.rescrape.assert_awaited_once_with(['alice', 'bob'])
 
+    async def test_rescrape_by_state_passes_period(self) -> None:
+        a: MagicMock = _adapter()
+        a.rescrape_hard_unavailable = AsyncMock(return_value=7)
+        stdout: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            await self._run([
+                'rescrape', '--state', 'hard_unavailable',
+                '--since', '2027-01-09T00:00:00+00:00',
+                '--limit', '10', '--spread', '60', '--dry-run',
+            ], a)
+        self.assertEqual(stdout.getvalue(), 'would reschedule 7\n')
+        a.rescrape.assert_not_awaited()
+        a.rescrape_hard_unavailable.assert_awaited_once_with(
+            since=datetime(2027, 1, 9, tzinfo=UTC), until=None, limit=10,
+            spread_seconds=60.0, dry_run=True,
+        )
+
+    async def test_rescrape_rejects_unclear_requests(self) -> None:
+        args: list[str]
+        for args in (
+            [], ['alice', '--state', 'hard_unavailable'],
+            ['alice', '--dry-run'], ['alice', '--limit', '5'],
+            ['--state', 'hard_unavailable', '--rebind'],
+        ):
+            with self.subTest(args=args), contextlib.redirect_stderr(
+                io.StringIO(),
+            ):
+                a: MagicMock = _adapter()
+                a.rescrape_hard_unavailable = AsyncMock()
+                self.assertEqual(await self._run(['rescrape', *args], a), 2)
+                a.rescrape.assert_not_awaited()
+                a.rescrape_hard_unavailable.assert_not_awaited()
+
+    async def test_count_leaves_out_overlapping_states(self) -> None:
+        a: MagicMock = _adapter()
+        a.count_by_state.return_value['soft_unavailable'] = 2
+        a.overlapping_states.return_value = {'soft_unavailable'}
+        stdout: io.StringIO = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            await self._run(['count'], a)
+        self.assertEqual(stdout.getvalue(), '3\n')
+
     async def test_import_passes_path(self) -> None:
         a: MagicMock = _adapter()
         import os as _os
@@ -230,11 +274,11 @@ class TestQueueCli(unittest.IsolatedAsyncioTestCase):
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
                 await self._run(['import', path], a)
-        a.import_members.assert_awaited_once_with(path)
+        a.import_members.assert_awaited_once_with(path, force=False)
         self.assertEqual(
             stdout.getvalue(),
             'lines=9 added=3 duplicates=2 invalid=1 '
-            'blank=2 comments=1\n',
+            'blank=2 comments=1 excluded=0\n',
         )
 
     async def test_video_import_delegates_to_adapter(self) -> None:
@@ -250,7 +294,7 @@ class TestQueueCli(unittest.IsolatedAsyncioTestCase):
                  'import', path],
                 a,
             )
-        a.import_members.assert_awaited_once_with(path)
+        a.import_members.assert_awaited_once_with(path, force=False)
         a.add.assert_not_awaited()
 
     async def test_import_normalization_lives_in_adapter(self) -> None:
@@ -262,7 +306,7 @@ class TestQueueCli(unittest.IsolatedAsyncioTestCase):
             with open(path, 'w') as fd:
                 fd.write('@charlidamelio\n@addisonre\n')
             await self._run(['import', path], a)
-        a.import_members.assert_awaited_once_with(path)
+        a.import_members.assert_awaited_once_with(path, force=False)
         a.add.assert_not_awaited()
 
     async def test_import_url_normalization_lives_in_adapter(
@@ -276,7 +320,7 @@ class TestQueueCli(unittest.IsolatedAsyncioTestCase):
             with open(path, 'w') as fd:
                 fd.write('https://www.tiktok.com/@charlidamelio?x=y\n')
             await self._run(['import', path], a)
-        a.import_members.assert_awaited_once_with(path)
+        a.import_members.assert_awaited_once_with(path, force=False)
         a.add.assert_not_awaited()
 
     async def test_non_tiktok_import_delegates_to_adapter(self) -> None:
@@ -293,7 +337,7 @@ class TestQueueCli(unittest.IsolatedAsyncioTestCase):
                  'import', path],
                 a,
             )
-        a.import_members.assert_awaited_once_with(path)
+        a.import_members.assert_awaited_once_with(path, force=False)
         a.add.assert_not_awaited()
 
     async def test_non_creator_tiktok_add_is_not_normalized(

@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any, Iterator, Literal
 from urllib.parse import urlparse
+from uuid import uuid4
 
 # Stays on httpx (0.23): httpx_curl_cffi's transport is built on it.
 import httpx
@@ -54,9 +55,15 @@ from scrape_exchange.creator_map import (
 from scrape_exchange.creator_queue import (
     DEFAULT_ORPHAN_RECOVERY_INTERVAL_SECONDS,
     CreatorQueue,
+    MissResult,
     RedisCreatorQueue,
     TierConfig,
     parse_priority_queues,
+)
+from scrape_exchange.creator_unavailable import (
+    CreatorUnavailableSettings,
+    build_breaker,
+    record_miss,
 )
 from scrape_exchange.file_management import (
     AssetFileManagement,
@@ -137,6 +144,7 @@ from scrape_exchange.tiktok.tiktok_session_probe import (
     SessionProbe,
     make_creator_session_probe,
 )
+from scrape_exchange.unavailable_breaker import UnavailableBreaker
 from scrape_exchange.util import extract_proxy_ip, extract_proxy_port
 from scrape_exchange.video_queue_factory import (
     close_backlog_clients,
@@ -278,7 +286,7 @@ def _proxy_endpoint(proxy: str) -> str:
     )
 
 
-class CreatorSettings(TikTokScraperSettings):
+class CreatorSettings(CreatorUnavailableSettings, TikTokScraperSettings):
     '''
     Configuration for ``tt_creator_scrape.py``. Adds the tool's
     process/metrics/queue knobs on top of the shared TikTok scraper
@@ -766,20 +774,44 @@ async def _enqueue_creator_videos(
 async def _handle_failure(
     exc: BaseException,
     username: str,
-    queue: CreatorQueue,
+    queue: RedisCreatorQueue,
     settings: CreatorSettings,
     proxy_endpoint: str | None = None,
+    *,
+    claim: str = '',
+    worker_id: str = '',
+    proxy_ip: str = '',
+    breaker: UnavailableBreaker | None = None,
+    previously_scraped: bool = False,
 ) -> str:
     '''
-    Classify *exc* and act: unavailable creators (including banned or
-    missing accounts) are removed from the queue (so they stop
-    re-enqueuing); transient/rate-limit/auth errors are released with
-    a retry floor; everything else is released at the normal tier
-    interval. Returns the reason.
+    Classify *exc* and act: banned or missing accounts go through the
+    soft and hard unavailable states; transient/rate-limit/auth errors
+    are released with a retry floor; everything else, including
+    ``restricted`` accounts (they exist, but the page does not show
+    them), is released at the normal tier interval. Returns the reason.
     '''
     reason: str = classify_tiktok_error(exc)
+    if reason == 'unavailable' and not isinstance(
+        exc, TikTokResponseValidationError,
+    ):
+        # Only TikTok's own account status proves that an account is
+        # gone, not the text of some other error.
+        reason = 'other'
+    miss: MissResult | None = None
     if reason == 'unavailable':
-        await queue.remove(username)
+        miss = await record_miss(
+            queue, username, claim, settings, PLATFORM,
+            breaker=breaker, previously_scraped=previously_scraped,
+            jitter_fraction=settings.creator_retry_jitter_fraction,
+            error=str(exc), worker_id=worker_id, proxy_ip=proxy_ip,
+        )
+    elif breaker is not None and reason != 'local':
+        breaker.record(
+            previously_scraped=previously_scraped, unavailable=False,
+        )
+    if miss is not None:
+        pass
     elif reason in ('transient', 'rate_limit', 'auth'):
         retry_interval: float = settings.creator_retry_interval_seconds
         if reason == 'rate_limit':
@@ -811,6 +843,9 @@ async def _handle_failure(
             'reason': reason,
             'error': str(exc),
             'proxy_endpoint': proxy_endpoint,
+            'availability': miss.availability if miss else None,
+            'unavailable_count': miss.count if miss else None,
+            'retry_seconds': miss.delay_seconds if miss else None,
         },
     )
     return reason
@@ -1588,13 +1623,15 @@ async def _process_creator(
     username: str,
     proxy: str,
     fetcher: CreatorFetcher,
-    queue: CreatorQueue,
+    queue: RedisCreatorQueue,
     video_queue: VideoScrapeQueue | None,
     fm: AssetFileManagement,
     settings: CreatorSettings,
     worker_id: str,
     proxy_ip: str,
     identity_maps: CreatorIdentityMaps,
+    claim: str = '',
+    breaker: UnavailableBreaker | None = None,
 ) -> str | None:
     '''
     Scrape one claimed creator through *proxy*, persist the record,
@@ -1608,7 +1645,17 @@ async def _process_creator(
     try:
         timer: ScrapeTimer = ScrapeTimer.start()
         proxy_port: str = extract_proxy_port(proxy)
+        previously_scraped: bool = False
         try:
+            if breaker is not None:
+                # Healthy TikTok creators have no queue state record;
+                # the handle map knows who was scraped before.
+                with _local_failures('identity maps'):
+                    previously_scraped = (
+                        await identity_maps.username_to_user_id.contains(
+                            username,
+                        )
+                    )
             creator: TikTokCreator = await fetcher.scrape(
                 proxy, username, settings,
             )
@@ -1667,7 +1714,13 @@ async def _process_creator(
                     await queue.update_tier(
                         username, creator.follower_count,
                     )
+                    await queue.forget_unavailable(username)
                     await queue.release(username)
+            if breaker is not None:
+                breaker.record(
+                    previously_scraped=previously_scraped,
+                    unavailable=False,
+                )
             METRIC_SCRAPES_COMPLETED.labels(
                 platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
                 api=API_LABEL, worker_id=worker_id, proxy_ip=proxy_ip,
@@ -1687,6 +1740,8 @@ async def _process_creator(
             reason: str = await _handle_failure(
                 exc, username, queue, settings,
                 proxy_endpoint=_proxy_endpoint(proxy),
+                claim=claim, worker_id=worker_id, proxy_ip=proxy_ip,
+                breaker=breaker, previously_scraped=previously_scraped,
             )
             METRIC_SCRAPE_FAILURES.labels(
                 platform=PLATFORM, scraper=SCRAPER_LABEL, entity=ENTITY,
@@ -1799,13 +1854,14 @@ async def _resolve_and_enqueue_short_url(
 async def _proxy_worker(
     proxy: str,
     fetcher: CreatorFetcher,
-    queue: CreatorQueue,
+    queue: RedisCreatorQueue,
     video_queue: VideoScrapeQueue | None,
     fm: AssetFileManagement,
     settings: CreatorSettings,
     shutdown_event: asyncio.Event,
     worker_id: str,
     identity_maps: CreatorIdentityMaps,
+    breaker: UnavailableBreaker | None = None,
 ) -> None:
     '''
     One async worker bound to *proxy*. Claims one due creator at a
@@ -1827,11 +1883,15 @@ async def _proxy_worker(
     )
     while not shutdown_event.is_set():
         Watchdog.get().touch_work()
+        # Every task here shares worker_id, so that cannot tell claims
+        # apart.
+        claim: str = f'{worker_id}:{uuid4().hex}'
         try:
             batch: list[tuple[str, str, float]] = (
                 await queue.claim_batch(
                     1, worker_id,
                     claim_ttl=settings.creator_claim_ttl_seconds,
+                    claim_identity=claim,
                 )
             )
         except Exception as exc:
@@ -1864,7 +1924,7 @@ async def _proxy_worker(
             continue
         outcome: str | None = await _process_creator(
             username, proxy, fetcher, queue, video_queue, fm, settings,
-            worker_id, proxy_ip, identity_maps,
+            worker_id, proxy_ip, identity_maps, claim, breaker,
         )
         if outcome != 'rate_limit':
             consecutive_bot_failures = 0
@@ -2011,7 +2071,7 @@ def _build_queue(
     settings: CreatorSettings,
     worker_id: str,
     tiers: list[TierConfig],
-) -> CreatorQueue:
+) -> RedisCreatorQueue:
     '''Build the Redis-backed creator queue.'''
     queue: RedisCreatorQueue = RedisCreatorQueue(
         settings.redis_dsn, worker_id, PLATFORM,
@@ -2172,7 +2232,7 @@ async def _run_worker(ctx: ScraperRunContext) -> None:
         await fetcher.close()
         return
 
-    queue: CreatorQueue = _build_queue(settings, worker_id, tiers)
+    queue: RedisCreatorQueue = _build_queue(settings, worker_id, tiers)
     if settings.creator_fetch_mode == FETCH_MODE_BROWSER:
         # Only the browser collects video refs worth queueing.
         video_queue_redis = redis_from_url(
@@ -2208,11 +2268,14 @@ async def _run_worker(ctx: ScraperRunContext) -> None:
             'worker_id': worker_id,
         },
     )
+    breaker: UnavailableBreaker = build_breaker(
+        settings, PLATFORM, worker_id,
+    )
     worker_tasks: list[asyncio.Task] = [
         asyncio.create_task(
             _proxy_worker(
                 proxy, fetcher, queue, video_queue, fm, settings,
-                shutdown_event, worker_id, identity_maps,
+                shutdown_event, worker_id, identity_maps, breaker,
             ),
         )
         for proxy in active_proxies

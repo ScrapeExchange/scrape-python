@@ -16,13 +16,17 @@ plus an adapter.
 import contextlib
 import dataclasses
 import json
+import random
 import re
 import sys
 from abc import ABC, abstractmethod
+from datetime import datetime
 from typing import Any, AsyncIterator, Callable
 
 from scrape_exchange.backlog_server_queue import BacklogServerUnsupported
 from scrape_exchange.creator_queue import (
+    HARD_UNAVAILABLE,
+    SOFT_UNAVAILABLE,
     RedisCreatorQueue,
     TierConfig,
     parse_priority_queues,
@@ -67,6 +71,9 @@ class ImportReport:
     invalid: int = 0
     blank: int = 0
     comments: int = 0
+    # Left out because they were excluded: hard unavailable, below the
+    # follower minimum or removed by an operator.
+    excluded: int = 0
 
 
 def normalize_tiktok_video_id(value: str) -> str | None:
@@ -318,9 +325,39 @@ class OperatorQueue(ABC):
     async def rescrape(self, member_ids: list[str]) -> int:
         '''Make members due now; return count rescheduled.'''
 
+    def overlapping_states(self) -> set[str]:
+        '''States whose members are also counted in another state.'''
+        return set()
+
+    async def rescrape_rebind(self, member_ids: list[str]) -> int:
+        '''Like :meth:`rescrape`, for names that now belong to another
+        account.'''
+        raise ValueError(
+            f'--rebind is not supported for {self.platform}/{self.entity}',
+        )
+
+    async def rescrape_hard_unavailable(
+        self,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int | None = None,
+        spread_seconds: float = 0.0,
+        dry_run: bool = False,
+    ) -> int:
+        '''Requeue creators that became ``hard_unavailable`` in the
+        period, at random times within *spread_seconds*. Return how
+        many; *dry_run* only counts them.'''
+        raise ValueError(
+            f'--state is not supported for {self.platform}/{self.entity}',
+        )
+
     @abstractmethod
-    async def import_members(self, path: str) -> ImportReport:
-        '''Bulk-add members and report every input-line outcome.'''
+    async def import_members(
+        self, path: str, force: bool = False,
+    ) -> ImportReport:
+        '''Bulk-add members and report every input-line outcome.
+        Excluded members stay excluded unless *force* is set.'''
 
     @abstractmethod
     def export(self) -> AsyncIterator[dict]:
@@ -334,7 +371,9 @@ class OperatorQueue(ABC):
 
 class TikTokCreatorQueueAdapter(OperatorQueue):
     '''Operator adapter over ``RedisCreatorQueue`` for TikTok
-    creators. States: queued | claimed | removed.'''
+    creators. States: queued | claimed | hard_unavailable | removed,
+    and soft_unavailable for creators that are also queued or
+    claimed.'''
 
     platform: str = 'tiktok'
     entity: str = 'creator'
@@ -349,7 +388,13 @@ class TikTokCreatorQueueAdapter(OperatorQueue):
         self._tiers: list[TierConfig] = tiers
 
     def states(self) -> list[str]:
-        return ['queued', 'claimed', 'removed']
+        return [
+            'queued', 'claimed', HARD_UNAVAILABLE, 'removed',
+            SOFT_UNAVAILABLE,
+        ]
+
+    def overlapping_states(self) -> set[str]:
+        return {SOFT_UNAVAILABLE}
 
     def _fallback_weight(self) -> int:
         '''Follower count that routes a member to the next-to-lowest
@@ -361,7 +406,13 @@ class TikTokCreatorQueueAdapter(OperatorQueue):
         return max(tier.min_subscribers, 0)
 
     async def count_by_state(self) -> dict[str, int]:
-        return await self._queue.count_by_state()
+        counts: dict[str, int] = await self._queue.count_by_state()
+        counts.update(await self._queue.count_by_availability())
+        # Both are in the queue's one set of excluded members.
+        counts['removed'] = max(
+            counts['removed'] - counts[HARD_UNAVAILABLE], 0,
+        )
+        return counts
 
     async def show(self, member_id: str) -> dict | None:
         return await self._queue.show_member(member_id)
@@ -376,24 +427,83 @@ class TikTokCreatorQueueAdapter(OperatorQueue):
     ) -> int:
         added: int = 0
         for member_id, weight in members:
-            if await self._queue.add_member(
-                member_id, member_id, weight,
-            ):
+            if await self._add_member(member_id, weight):
                 added += 1
         return added
 
+    async def _add_member(self, member_id: str, weight: int) -> bool:
+        '''Add one member, also when it was excluded.'''
+        if await self._queue.is_excluded(member_id):
+            # Otherwise its next miss would exclude it again.
+            await self._queue.reset_unavailable(member_id)
+        return await self._queue.add_member(member_id, member_id, weight)
+
+    async def _import_member(
+        self, member_id: str, weight: int, force: bool,
+        report: ImportReport,
+    ) -> None:
+        added: bool
+        if force:
+            added = await self._add_member(member_id, weight)
+        else:
+            added = await self._queue.schedule_if_absent(
+                member_id, member_id, weight,
+            )
+            if not added and await self._queue.is_excluded(member_id):
+                report.excluded += 1
+                return
+        if added:
+            report.added += 1
+        else:
+            report.duplicates += 1
+
     async def remove(self, member_id: str) -> bool:
         await self._queue.exclude(member_id)
+        # Removed by hand now, so requeueing by state must skip it.
+        await self._queue.reset_unavailable(member_id)
         return True
 
     async def rescrape(self, member_ids: list[str]) -> int:
         count: int = 0
         for member_id in member_ids:
-            if await self._queue.reschedule(member_id):
-                count += 1
+            await self._queue.requeue(member_id)
+            count += 1
         return count
 
-    async def import_members(self, path: str) -> ImportReport:
+    async def rescrape_hard_unavailable(
+        self,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int | None = None,
+        spread_seconds: float = 0.0,
+        dry_run: bool = False,
+    ) -> int:
+        # HSCAN can return a creator twice. Once requeued it no longer
+        # matches, so only a dry run could count it twice.
+        seen: set[str] = set()
+        count: int = 0
+        if limit is not None and limit <= 0:
+            return 0
+        async for member_id in self._queue.iter_hard_unavailable(
+            since, until,
+        ):
+            if dry_run:
+                seen.add(member_id)
+                count = len(seen)
+            else:
+                await self._queue.requeue(
+                    member_id,
+                    delay_seconds=random.uniform(0, spread_seconds),
+                )
+                count += 1
+            if limit is not None and count >= limit:
+                break
+        return count
+
+    async def import_members(
+        self, path: str, force: bool = False,
+    ) -> ImportReport:
         weight: int = self._fallback_weight()
         report = ImportReport()
         with open(path, 'r') as fd:
@@ -414,10 +524,7 @@ class TikTokCreatorQueueAdapter(OperatorQueue):
                 if handle is None:
                     report.invalid += 1
                     continue
-                if await self.add([(handle, weight)]):
-                    report.added += 1
-                else:
-                    report.duplicates += 1
+                await self._import_member(handle, weight, force, report)
         return report
 
     async def export(self) -> AsyncIterator[dict]:
@@ -522,7 +629,9 @@ class TikTokVideoQueueAdapter(OperatorQueue):
             count += 1
         return count
 
-    async def import_members(self, path: str) -> ImportReport:
+    async def import_members(
+        self, path: str, force: bool = False,
+    ) -> ImportReport:
         report = ImportReport()
         with open(path, 'r') as fd:
             for line_no, line in enumerate(fd, start=1):
@@ -581,13 +690,13 @@ class InstagramCreatorQueueAdapter(TikTokCreatorQueueAdapter):
             if handle is None:
                 continue
             member_weight: int = requested_weight or weight
-            if await self._queue.add_member(
-                handle, handle, member_weight,
-            ):
+            if await self._add_member(handle, member_weight):
                 added += 1
         return added
 
-    async def import_members(self, path: str) -> ImportReport:
+    async def import_members(
+        self, path: str, force: bool = False,
+    ) -> ImportReport:
         weight: int = self._fallback_weight()
         report = ImportReport()
         with open(path, 'r') as fd:
@@ -626,10 +735,7 @@ class InstagramCreatorQueueAdapter(TikTokCreatorQueueAdapter):
                 if handle is None:
                     report.invalid += 1
                     continue
-                if await self.add([(handle, weight)]):
-                    report.added += 1
-                else:
-                    report.duplicates += 1
+                await self._import_member(handle, weight, force, report)
         return report
 
 
@@ -656,6 +762,15 @@ class TwitchCreatorQueueAdapter(InstagramCreatorQueueAdapter):
         ]
         return await super().rescrape(handles)
 
+    async def rescrape_rebind(self, member_ids: list[str]) -> int:
+        count: int = 0
+        for value in member_ids:
+            handle: str | None = self.normalize(value)
+            if handle is not None:
+                await self._queue.requeue(handle, rebind=True)
+                count += 1
+        return count
+
 
 def _build_twitch_creator_adapter(settings: Any) -> OperatorQueue:
     tiers: list[TierConfig] = parse_priority_queues(
@@ -675,6 +790,10 @@ class OnlyFansCreatorQueueAdapter(TwitchCreatorQueueAdapter):
     '''Handle operations using like counts as the queue weight.'''
 
     platform: str = 'onlyfans'
+
+    async def rescrape_rebind(self, member_ids: list[str]) -> int:
+        # Files go by account ID here, so a new owner is no conflict.
+        return await OperatorQueue.rescrape_rebind(self, member_ids)
 
     def normalize(self, value: str) -> str | None:
         try:
