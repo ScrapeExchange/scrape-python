@@ -22,11 +22,14 @@ extra.
 '''
 
 import asyncio
+import contextlib
 import json
 import os
 import random
 import re
+import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from camoufox import launch_options
@@ -202,6 +205,116 @@ def _endpoint_label(url: str) -> str:
     return 'unknown'
 
 
+# Limit for one video page fetch. Above the 30 s connect plus 60 s read
+# limits TikTokApi sets on a proxied request, below the watchdog's
+# 180 s work timeout.
+VIDEO_PAGE_TIMEOUT_SECONDS: float = 100.0
+
+
+async def _run_in_daemon_thread[T](func: Callable[[], T]) -> T:
+    '''
+    Run blocking *func* in a thread of its own and wait for it.
+
+    Unlike ``asyncio.to_thread``, a stuck call neither takes a slot of
+    the small shared executor nor delays process exit. When the caller
+    is cancelled the thread runs on and its result is dropped.
+    '''
+    loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
+    future: asyncio.Future[T] = loop.create_future()
+
+    def finish(result: T | None, error: BaseException | None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def work() -> None:
+        result: T | None = None
+        error: BaseException | None = None
+        try:
+            result = func()
+        except BaseException as exc:
+            error = exc
+        # RuntimeError: the loop closed before the call returned.
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(finish, result, error)
+
+    threading.Thread(
+        target=work, name='tiktok-video-page', daemon=True,
+    ).start()
+    return await future
+
+
+class _PageFetchParent:
+    '''
+    Stands in for the API while ``Video.info`` runs in a thread.
+
+    Playwright objects may only be used on the loop that made them, so
+    this keeps the cookies for the caller to apply there.
+    '''
+
+    def __init__(self, api: Any, index: int, session: Any) -> None:
+        self._api: Any = api
+        self._picked: tuple[int, Any] = (index, session)
+        self.cookies: list[dict] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._api, name)
+
+    def _get_session(self, **_: Any) -> tuple[int, Any]:
+        return self._picked
+
+    async def _pick_session(self, **_: Any) -> tuple[int, Any]:
+        return self._picked
+
+    async def set_session_cookies(
+        self, session: Any, cookies: list[dict],
+    ) -> None:
+        self.cookies = cookies
+
+
+class ThreadedVideo(Video):
+    '''
+    A Video whose ``info`` is rate limited and does not block the
+    event loop.
+
+    TikTokApi 7.6.0 fetches the page with ``requests`` inside the
+    coroutine, so one slow proxy would stall every task in the process.
+    '''
+
+    async def info(self, **kwargs: Any) -> dict:
+        # Before the time limit starts: waiting for a token is normal.
+        await self.parent.take_request_token()
+        index: int
+        session: Any
+        index, session = self.parent._get_session(**kwargs)
+        parent: _PageFetchParent = _PageFetchParent(
+            self.parent, index, session,
+        )
+        # A separate object, so an abandoned fetch cannot change self.
+        page: Video = Video(id=self.id)
+        page.parent = parent
+        page.url = self.url
+        try:
+            async with asyncio.timeout(VIDEO_PAGE_TIMEOUT_SECONDS):
+                result: dict = await _run_in_daemon_thread(
+                    lambda: asyncio.run(page.info(**kwargs)),
+                )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                'video page fetch timeout: no answer within '
+                f'{VIDEO_PAGE_TIMEOUT_SECONDS:g} s',
+            ) from exc
+        vars(self).update({
+            name: value for name, value in vars(page).items()
+            if name != 'parent'
+        })
+        await self.parent.set_session_cookies(session, parent.cookies)
+        return result
+
+
 class CamoufoxTikTokApi(TikTokApi):
     '''TikTokApi that signs and fetches in Camoufox's main world.'''
 
@@ -218,6 +331,18 @@ class CamoufoxTikTokApi(TikTokApi):
         self._rate_limiter = rate_limiter
         self._rate_limit_proxy = proxy
         self._rate_limit_call_type = call_type
+
+    async def take_request_token(self) -> None:
+        '''Wait for a token from the bound bucket; no-op when no
+        rate limiter is bound.'''
+        rate_limiter: TikTokRateLimiter | None = getattr(
+            self, '_rate_limiter', None,
+        )
+        if rate_limiter is not None:
+            await rate_limiter.acquire(
+                self._rate_limit_call_type,
+                proxy=self._rate_limit_proxy,
+            )
 
     def set_metrics_context(
         self, scraper_label: str, worker_id: str,
@@ -243,7 +368,7 @@ class CamoufoxTikTokApi(TikTokApi):
         return self._owned_entity(User, *args, **kwargs)
 
     def video(self, *args: Any, **kwargs: Any) -> Any:
-        return self._owned_entity(Video, *args, **kwargs)
+        return self._owned_entity(ThreadedVideo, *args, **kwargs)
 
     def sound(self, *args: Any, **kwargs: Any) -> Any:
         return self._owned_entity(Sound, *args, **kwargs)
@@ -282,7 +407,7 @@ class CamoufoxTikTokApi(TikTokApi):
         playwright: Any | None = None,
     ) -> None:
         '''
-        TikTokApi 7.5.0 launches Firefox with only ``headless``,
+        TikTokApi 7.6.0 launches Firefox with only ``headless``,
         ``args``, ``proxy`` and ``executable_path``, so the
         ``firefox_user_prefs`` Camoufox builds (WebGL, autoplay) never
         reach the browser, and it starts a Playwright driver (a ~75 MiB
@@ -382,7 +507,7 @@ class CamoufoxTikTokApi(TikTokApi):
         replaces: Any | None = None,
     ) -> None:
         '''
-        TikTokApi 7.5.0 waits for ``networkidle`` during bootstrap.
+        TikTokApi 7.6.0 waits for ``networkidle`` during bootstrap.
         TikTok often keeps background requests open, especially behind
         slower proxies, so Camoufox sessions use ``domcontentloaded``
         as the readiness gate and let msToken capture / API calls prove
@@ -539,20 +664,10 @@ class CamoufoxTikTokApi(TikTokApi):
         result/error on main-world globals) and then polled with
         synchronous ``mw:`` reads.
         '''
-        rate_limiter: TikTokRateLimiter | None = getattr(
-            self, '_rate_limiter', None,
-        )
         endpoint: str = _endpoint_label(url)
         scraper: str = getattr(self, '_scraper_label', 'tiktok')
         worker_id: str = getattr(self, '_worker_id', '0')
-        if rate_limiter is not None:
-            await rate_limiter.acquire(
-                getattr(
-                    self, '_rate_limit_call_type',
-                    TikTokCallType.API,
-                ),
-                proxy=self._rate_limit_proxy,
-            )
+        await self.take_request_token()
         self.last_http_status = None
         # Time the call only, not the rate-limiter wait.
         started: float = time.monotonic()

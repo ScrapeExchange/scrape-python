@@ -65,6 +65,10 @@ _ERROR_PATTERNS: list[tuple[str, list[str]]] = [
         'timeout',
         'connection reset',
         'connection refused',
+        # requests, which Video.info() sends through the proxy.
+        'max retries exceeded',
+        'connection aborted',
+        'connection broken',
         'browser has been closed',
         'navigation timeout',
         'page crash',

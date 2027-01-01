@@ -39,6 +39,10 @@ _LIBRARY_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = (
         'ConnectionError', 'Timeout', 'ProxyError', 'SSLError', 'DNSError',
         'ChunkedEncodingError', 'IncompleteRead',
     )),
+    # ProxyError and SSLError are subclasses of ConnectionError.
+    ('requests.exceptions', (
+        'ConnectionError', 'Timeout', 'ChunkedEncodingError',
+    )),
     ('playwright._impl._errors', ('TimeoutError',)),
     # Camoufox's public-IP lookup through the proxy failed.
     ('camoufox.exceptions', ('InvalidIP',)),

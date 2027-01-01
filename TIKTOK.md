@@ -343,7 +343,10 @@ is handed back to the queue instead.
 `Video.info` raises TikTokApi's `InvalidResponseException` on a
 non-200 response and on a page state with a bad structure or a
 non-zero `statusCode`. HTTP 403 and 429 are classified `rate_limit`,
-other HTTP errors and bad page states `transient`.
+other HTTP errors and bad page states `transient`. The page is fetched
+through the session's proxy (TikTokApi before 7.6.0 ignored the proxy
+and used the host's own address); proxy and connection errors are
+`transient` too.
 
 With `TIKTOK_VIDEO_RATE_LIMIT_DEFER_ENABLED=true` (default false) a
 `rate_limit` video is not retried on the same proxy. It is never marked
@@ -357,12 +360,12 @@ to 20 percent); ids still held at shutdown are returned immediately.
 Each deferral costs one extra claim of the video, and on
 backlog-server a wait of up to the lease timeout (1800 s).
 
-Follow-up before turning deferral on: the video detail fetch does not
-take a rate-limit token. During a
-TikTok-wide block a worker with deferral on would pop and defer videos
-as fast as they fail, and on Redis hold many of them in memory, where
-a crash loses them. Keep `TIKTOK_VIDEO_RATE_LIMIT_DEFER_ENABLED` off
-until the video fetch is rate-limited.
+Every video page fetch takes a `VIDEO_API` token
+(`TIKTOK_VIDEO_RPM`, default 6 per minute per proxy), which also limits
+how fast videos are deferred during a TikTok-wide block. On Redis the
+deferred ids are held in memory, and a crash loses them: up to
+`TIKTOK_VIDEO_RPM` x proxies x the deferral time in minutes, so about
+180 per proxy with the defaults.
 
 `unavailable` videos are marked `UNAVAILABLE` and are not retried.
 Other non-transient failures are marked `FAILED` immediately.
@@ -379,7 +382,9 @@ processes, just like the creator scraper.
 Unlike the YouTube yt-dlp path, TikTok video scraping is async I/O
 through TikTokApi and Camoufox. The main ceilings are ready proxy
 count, TikTok API latency, session health, and the Redis-backed
-per-proxy rate-limiter buckets.
+per-proxy rate-limiter buckets. TikTokApi fetches the video page with a
+blocking call, so the scraper runs each fetch in a thread of its own,
+with a limit of 100 seconds; a slow proxy only delays its own task.
 
 ### TikTok video queue on backlog-server
 
