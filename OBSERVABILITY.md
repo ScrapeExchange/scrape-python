@@ -49,7 +49,10 @@ scrape_configs:
       - targets: ['localhost:9400', 'localhost:9401', 'localhost:9402', 'localhost:9403']
   - job_name: 'tt_creator_scrape'
     static_configs:
-      - targets: ['localhost:9300']
+      - targets: ['localhost:9930']
+  - job_name: 'ig_creator_scrape'
+    static_configs:
+      - targets: ['localhost:9900']
   - job_name: 'tt_video_scrape'
     static_configs:
       - targets: ['localhost:9700']
