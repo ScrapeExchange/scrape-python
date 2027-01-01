@@ -382,7 +382,9 @@ processes, just like the creator scraper.
 Unlike the YouTube yt-dlp path, TikTok video scraping is async I/O
 through TikTokApi and Camoufox. The main ceilings are ready proxy
 count, TikTok API latency, session health, and the Redis-backed
-per-proxy rate-limiter buckets.
+per-proxy rate-limiter buckets. TikTokApi fetches the video page with a
+blocking call, so the scraper runs each fetch in a thread of its own,
+with a limit of 100 seconds; a slow proxy only delays its own task.
 
 ### TikTok video queue on backlog-server
 
