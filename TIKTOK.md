@@ -196,6 +196,39 @@ permanently lost creator.
 Both modes use the `CREATOR_API` rate-limit bucket and the same
 `TIKTOK_CREATOR_RPM`.
 
+### Restricted creators: API lookup
+
+TikTok hides some existing accounts from the anonymous profile page
+(user-detail status 209002), but its `/api/user/detail/` endpoint still
+returns their profile to a signed-out browser. Set
+`TIKTOK_CREATOR_API_FALLBACK=true` to look those creators up there. The
+records have no videos, like all records from `http` mode.
+
+- It works in `http` mode with one process and at least two proxies.
+  Otherwise it stays off and the scraper prints why.
+- It runs one Camoufox browser (about 1.2 GB) on a proxy set aside for
+  it. The browser starts on the first restricted creator and is replaced
+  after `TIKTOK_BROWSER_MAX_AGE`.
+- Requests follow `TIKTOK_CREATOR_RPM` for that proxy. At 1 per minute
+  it handles up to 1,440 requests a day.
+- At most 3 lookups wait or run at once, each for at most 5 minutes with
+  two tries. A creator without an answer is tried again after a day.
+- After 5 failed lookups in a row the browser closes and lookups pause
+  for 5 minutes, doubling up to an hour.
+- If the API says the account is banned or missing, that counts as a
+  miss.
+
+`tiktok_creator_api_fallback_total{outcome}` counts lookups: `success`,
+`missing`, `blocked`, `busy`, `timeout`, `browser_down` and `unusable`.
+
+Before turning it on, check that your proxies get answers. Put a few
+restricted usernames from the scraper's log in a file, one per line:
+
+```bash
+PROXY_FILES=proxies.txt uv run python tools/tt_api_lookup_check.py \
+    --usernames-file names.txt
+```
+
 ### One async worker per active proxy
 
 Each worker process starts one fetcher session per selected proxy
@@ -247,7 +280,8 @@ Creator failures are classified by `classify_tiktok_error()`:
   settings and the circuit breaker.
 - `restricted` accounts (status 209002) exist, but the anonymous
   profile page does not show them. They are released at the normal tier
-  interval and never leave the queue.
+  interval and never leave the queue. To store them, turn on the
+  [API lookup](#restricted-creators-api-lookup).
 - `transient`, `auth`, and `rate_limit` failures are released with a
   retry floor and jitter.
 - `local` failures (our own disk, storage or queue failed, not
