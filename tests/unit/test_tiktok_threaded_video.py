@@ -18,6 +18,7 @@ from TikTokApi.tiktok import TikTokPlaywrightSession
 from scrape_exchange.connectivity import is_connectivity_error
 from scrape_exchange.tiktok import classify_tiktok_error
 from scrape_exchange.tiktok import tiktok_camoufox_api as module
+from scrape_exchange.tiktok.tiktok_types import TikTokCallType
 
 VIDEO_ID: str = '7106686413101468970'
 _GET: str = 'TikTokApi.api.video.requests.get'
@@ -95,6 +96,34 @@ class TestThreadedVideo(unittest.IsolatedAsyncioTestCase):
                 self._video(self._api()).info(),
             )
         self.assertEqual([r['id'] for r in results], [VIDEO_ID] * 2)
+
+    async def test_fetch_waits_for_a_video_token(self) -> None:
+        api: module.CamoufoxTikTokApi = self._api()
+        granted: asyncio.Event = asyncio.Event()
+        limiter: MagicMock = MagicMock()
+
+        async def acquire(*_: Any, **__: Any) -> None:
+            await granted.wait()
+
+        limiter.acquire = AsyncMock(side_effect=acquire)
+        proxy: str = 'http://p:8080'
+        api.set_rate_limiter(limiter, proxy, TikTokCallType.VIDEO_API)
+        with (
+            patch(_GET, return_value=_response()) as get,
+            # The wait for a token does not count against the limit.
+            patch.object(module, 'VIDEO_PAGE_TIMEOUT_SECONDS', 0.5),
+        ):
+            task: asyncio.Task = asyncio.create_task(
+                self._video(api).info(),
+            )
+            await asyncio.sleep(0.7)
+            get.assert_not_called()
+            granted.set()
+            await task
+            get.assert_called_once()
+        limiter.acquire.assert_awaited_once_with(
+            TikTokCallType.VIDEO_API, proxy=proxy,
+        )
 
     async def test_library_error_reaches_the_caller(self) -> None:
         api: module.CamoufoxTikTokApi = self._api()

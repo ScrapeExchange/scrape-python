@@ -277,13 +277,16 @@ class _PageFetchParent:
 
 class ThreadedVideo(Video):
     '''
-    A Video whose ``info`` does not block the event loop.
+    A Video whose ``info`` is rate limited and does not block the
+    event loop.
 
     TikTokApi 7.6.0 fetches the page with ``requests`` inside the
     coroutine, so one slow proxy would stall every task in the process.
     '''
 
     async def info(self, **kwargs: Any) -> dict:
+        # Before the time limit starts: waiting for a token is normal.
+        await self.parent.take_request_token()
         index: int
         session: Any
         index, session = self.parent._get_session(**kwargs)
@@ -328,6 +331,18 @@ class CamoufoxTikTokApi(TikTokApi):
         self._rate_limiter = rate_limiter
         self._rate_limit_proxy = proxy
         self._rate_limit_call_type = call_type
+
+    async def take_request_token(self) -> None:
+        '''Wait for a token from the bound bucket; no-op when no
+        rate limiter is bound.'''
+        rate_limiter: TikTokRateLimiter | None = getattr(
+            self, '_rate_limiter', None,
+        )
+        if rate_limiter is not None:
+            await rate_limiter.acquire(
+                self._rate_limit_call_type,
+                proxy=self._rate_limit_proxy,
+            )
 
     def set_metrics_context(
         self, scraper_label: str, worker_id: str,
@@ -649,20 +664,10 @@ class CamoufoxTikTokApi(TikTokApi):
         result/error on main-world globals) and then polled with
         synchronous ``mw:`` reads.
         '''
-        rate_limiter: TikTokRateLimiter | None = getattr(
-            self, '_rate_limiter', None,
-        )
         endpoint: str = _endpoint_label(url)
         scraper: str = getattr(self, '_scraper_label', 'tiktok')
         worker_id: str = getattr(self, '_worker_id', '0')
-        if rate_limiter is not None:
-            await rate_limiter.acquire(
-                getattr(
-                    self, '_rate_limit_call_type',
-                    TikTokCallType.API,
-                ),
-                proxy=self._rate_limit_proxy,
-            )
+        await self.take_request_token()
         self.last_http_status = None
         # Time the call only, not the rate-limiter wait.
         started: float = time.monotonic()

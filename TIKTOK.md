@@ -360,12 +360,12 @@ to 20 percent); ids still held at shutdown are returned immediately.
 Each deferral costs one extra claim of the video, and on
 backlog-server a wait of up to the lease timeout (1800 s).
 
-Follow-up before turning deferral on: the video detail fetch does not
-take a rate-limit token. During a
-TikTok-wide block a worker with deferral on would pop and defer videos
-as fast as they fail, and on Redis hold many of them in memory, where
-a crash loses them. Keep `TIKTOK_VIDEO_RATE_LIMIT_DEFER_ENABLED` off
-until the video fetch is rate-limited.
+Every video page fetch takes a `VIDEO_API` token
+(`TIKTOK_VIDEO_RPM`, default 6 per minute per proxy), which also limits
+how fast videos are deferred during a TikTok-wide block. On Redis the
+deferred ids are held in memory, and a crash loses them: up to
+`TIKTOK_VIDEO_RPM` x proxies x the deferral time in minutes, so about
+180 per proxy with the defaults.
 
 `unavailable` videos are marked `UNAVAILABLE` and are not retried.
 Other non-transient failures are marked `FAILED` immediately.
