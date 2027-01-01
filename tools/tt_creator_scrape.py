@@ -867,7 +867,7 @@ async def _collect_repost_refs(
 ) -> list[TikTokVideoRef]:
     '''
     Collect reposted videos via TikTok's web item-list endpoint.
-    TikTokApi 7.1.0 exposes User.videos()/liked(), but not reposts.
+    TikTokApi 7.5.0 exposes User.videos()/liked(), but not reposts.
     ``count <= 0`` means unlimited.
     '''
     limited: bool = count > 0

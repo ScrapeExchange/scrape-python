@@ -260,6 +260,72 @@ class TestGenerateXBogus(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.page.goto.await_count, 5)
 
 
+class TestMakeRequest(unittest.IsolatedAsyncioTestCase):
+
+    async def test_signer_check_and_fetch_run_in_main_world(
+        self,
+    ) -> None:
+        '''TikTokApi's make_request must go through our signer check:
+        its own looks in the isolated world, where Camoufox hides the
+        signer, and times out.'''
+        # signer ready -> kickoff -> no error -> status and body.
+        api, session = _api_with_page([
+            True, True, None, '200\x01{"status_code": 0}',
+        ])
+        session.params = {'aid': '1988'}
+        session.headers = {'user-agent': 'test'}
+        session.page.wait_for_function = AsyncMock(
+            side_effect=AssertionError('isolated-world signer check'),
+        )
+        result: dict = await api.make_request(
+            url='https://www.tiktok.com/api/repost/item_list/',
+            params={'cursor': 0},
+        )
+        self.assertEqual(result, {'status_code': 0})
+        session.page.wait_for_function.assert_not_awaited()
+        self.assertEqual(session.page.evaluate.await_count, 4)
+        for call in session.page.evaluate.await_args_list:
+            self.assertTrue(call.args[0].startswith('mw:'))
+
+
+class TestUpstreamCreateSessions(unittest.IsolatedAsyncioTestCase):
+
+    async def test_upstream_launch_path_uses_our_session_bootstrap(
+        self,
+    ) -> None:
+        '''Without prefs or a shared driver TikTokApi launches the
+        browser and calls our __create_session, whose signature must
+        accept everything it passes; recovery stays off.'''
+        api, page = _bootstrap_api([None, None])
+        browser: MagicMock = api.browser
+        driver: MagicMock = MagicMock()
+        driver.firefox.launch = AsyncMock(return_value=browser)
+        starter: MagicMock = MagicMock()
+        starter.start = AsyncMock(return_value=driver)
+        with patch(
+            'TikTokApi.tiktok.async_playwright', return_value=starter,
+        ), patch(
+            'scrape_exchange.tiktok.tiktok_camoufox_api.'
+            'stealth_async', new=AsyncMock(),
+        ), patch(
+            'scrape_exchange.tiktok.tiktok_camoufox_api.'
+            'asyncio.sleep', new=AsyncMock(),
+        ):
+            await api.create_sessions(
+                num_sessions=1, browser='firefox',
+            )
+        self.assertEqual(len(api.sessions), 1)
+        page.wait_for_load_state.assert_awaited_once_with(
+            'domcontentloaded',
+        )
+        self.assertFalse(api._session_recovery_enabled)
+        self.assertIsNone(api._replace_session)
+        # Nothing real was launched; keep __del__ from warning.
+        api.sessions.clear()
+        api.browser = None
+        api.playwright = None
+
+
 class TestRunFetchScript(unittest.IsolatedAsyncioTestCase):
 
     def test_endpoint_label_classifies_common_tiktok_urls(self) -> None:
