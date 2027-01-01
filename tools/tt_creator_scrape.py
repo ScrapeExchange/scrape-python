@@ -287,7 +287,7 @@ class CreatorSettings(TikTokScraperSettings):
     '''
 
     metrics_port: int = Field(
-        default=9300,
+        default=9930,
         validation_alias=AliasChoices(
             'TIKTOK_CREATOR_METRICS_PORT', 'metrics_port',
         ),

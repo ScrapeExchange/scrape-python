@@ -185,6 +185,14 @@ def _settings(**overrides: object) -> MagicMock:
 
 class TestCreatorSettings(unittest.TestCase):
 
+    def test_default_metrics_port_avoids_bulk_worker(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            settings: tool.CreatorSettings = tool.CreatorSettings(
+                _env_file=None,
+                _cli_parse_args=[],
+            )
+        self.assertEqual(settings.metrics_port, 9930)
+
     def test_generic_log_flags_feed_creator_logging(self) -> None:
         s = tool.CreatorSettings(
             _env_file=None,
